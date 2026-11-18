@@ -528,34 +528,17 @@ struct InboxBatchCommitTests {
     }
 }
 
-// MARK: - P2.1 the Channel header colour
+// MARK: - Channel header surface
 
 @MainActor
-struct ChannelHeaderColorTests {
-
-    private func gradient(in header: ChannelHeaderView) -> CAGradientLayer? {
-        header.layer.sublayers?.compactMap { $0 as? CAGradientLayer }.first
-    }
-
-    @Test("The first colour is set outright; a later one crossfades")
-    func crossfadeOnlyWhenColourLands() throws {
-        let header = ChannelHeaderView(frame: CGRect(x: 0, y: 0, width: 390, height: 300))
-        let channel = SubscriptionRow(rssFeedUrl: "u", title: "T")
-        let known = UIColor(red: 0.2, green: 0.5, blue: 0.3, alpha: 1)
-        header.configure(channel: channel, dominant: known)
-        let layer = try #require(gradient(in: header))
-        #expect(layer.animation(forKey: "headerColorFade") == nil, "a known colour must not fade")
-
-        header.configure(channel: channel, dominant: known)
-        #expect(layer.animation(forKey: "headerColorFade") == nil, "an unchanged colour must not fade")
-
-        header.configure(channel: channel, dominant: UIColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1))
-        if Motion.reduceMotion {
-            #expect(layer.animation(forKey: "headerColorFade") == nil)
-        } else {
-            let fade = try #require(layer.animation(forKey: "headerColorFade") as? CABasicAnimation)
-            #expect(fade.duration == Motion.standard)
-        }
+struct ChannelHeaderSurfaceTests {
+    @Test("The in-flow header uses the page surface without an artwork gradient")
+    func plainHeaderSurface() {
+        let header = ChannelHeaderCell(frame: CGRect(x: 0, y: 0, width: 390, height: 300))
+        header.configure(channel: SubscriptionRow(title: "Show"), expanded: false, subscription: .subscribe, loading: false)
+        #expect(header.contentView.backgroundColor == Theme.background)
+        #expect(header.layer.sublayers?.contains { $0 is CAGradientLayer } != true)
+        #expect(header.contentView.subviews.contains { $0 is UIImageView } == false)
     }
 }
 

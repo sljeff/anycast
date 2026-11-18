@@ -17,8 +17,38 @@ final class ChannelEpisodeListBinder {
     /// playback queue changes.
     private var playlistMembers: Set<String> = []
     private let observation = ObservationLoop()
+    private let positionObservation = ObservationLoop()
+    private let downloadObservation = ObservationLoop()
+    private let transcriptObservation = ObservationLoop()
+
+    // Per-episode relationship facts, each loaded in one batch per refresh
+    // (never per cell) and keyed by enclosure URL.
+    private var progressFacts: [String: PlayedProgress] = [:]
+    private var diskDownloaded: Set<String> = [] { didSet { rebuildDownloaded() } }
+    private var transcriptURLs: Set<String> = []
+    private var translationURLs: Set<String> = []
+    /// URLs whose download the live `cacheStates` map reports complete.
+    private var liveCompleted: Set<String> = [] { didSet { rebuildDownloaded() } }
+    /// diskDownloaded ∪ liveCompleted, rebuilt only when either changes.
+    private var downloadedURLs: Set<String> = []
+    /// Bumped when a facts refresh starts; a result whose number is no longer
+    /// current was overtaken by a newer refresh and is dropped.
+    private var factsGeneration = 0
+    /// Last live position of the current episode, kept so the card that loses
+    /// the marker shows where playback stopped before the saved row catches up.
+    private var lastLive: (url: String, progress: PlayedProgress)?
+    private var progressOverrides: [String: PlayedProgress] = [:]
+    private var currentEpisodeRow: FeedEpisodeRow?
+    private var lastCurrentURL: String?
+    private var lastPlaying = false
+    private var currentEpisodeInList = false
+    private var lastCurrentMeta: ShowMeta?
+    private var lastPositionPush: ContinuousClock.Instant?
 
     var onListContentChanged: (() -> Void)?
+    /// Only these episodes (enclosure URLs) changed: the list reconfigures
+    /// just their cards.
+    var onItemsChanged: ((Set<String>) -> Void)?
 
     init(
         owner: UIViewController,
@@ -33,6 +63,8 @@ final class ChannelEpisodeListBinder {
     }
 
     func startObservingPlayback() {
+        lastCurrentURL = context.playback.currentEpisode?.enclosureUrl
+        lastPlaying = context.playback.isPlaying
         observation.track(
             read: { [weak self] in
                 guard let self else { return }
@@ -42,29 +74,211 @@ final class ChannelEpisodeListBinder {
                 _ = self.context.playback.queueEnclosureURLs
             },
             onChange: { [weak self] in
+                self?.playbackChanged()
                 self?.refreshGroup()
-                self?.refreshPlaylistMembership()
+                self?.refreshFacts(includeDisk: false)
             }
+        )
+        // Position ticks reach only the current episode's card, at most 1 Hz.
+        positionObservation.track(
+            read: { [weak self] in _ = self?.context.playback.positionData },
+            onChange: { [weak self] in self?.positionTicked() }
+        )
+        // A download finishing (or being removed) flips one card's mark;
+        // progress ticks in between change nothing the Show card draws.
+        downloadObservation.track(
+            read: { [weak self] in _ = self?.context.playback.cacheStates },
+            onChange: { [weak self] in self?.cacheStatesChanged() }
+        )
+        // A transcript (or translation) landing in the store.
+        transcriptObservation.track(
+            read: { [weak self] in _ = self?.context.subtitles.statuses },
+            onChange: { [weak self] in self?.refreshFacts(includeDisk: false) }
         )
     }
 
+    /// Full refresh (appear, new episode list): membership, progress,
+    /// transcripts and the on-disk download set.
     func refreshPlaylistMembership() {
-        Task { [weak self] in
-            guard let self else { return }
-            // Rebuild the whole set on every refresh: a union-only cache
-            // never notices removals made elsewhere (playlist page, search
-            // page), so the icon stayed "already in playlist" and the tap
-            // gate blocked re-adding for the rest of the session. One
-            // batched query instead of a DB read per episode.
-            let urls = viewModel.showEpisodes.compactMap(\.enclosureUrl)
-            let members = (try? await context.database.playlistRepository()
-                .playlistContainsURLs(urls)) ?? []
-            if members != playlistMembers {
-                playlistMembers = members
-                onListContentChanged?()
-            }
-            refreshGroup()
+        refreshFacts(includeDisk: true)
+    }
+
+    private func refreshFacts(includeDisk: Bool) {
+        Task { [weak self] in await self?.loadFacts(includeDisk: includeDisk) }
+    }
+
+    private func loadFacts(includeDisk: Bool) async {
+        // Rebuild every set on each refresh: a union-only cache never
+        // notices removals made elsewhere (playlist page, search page), so
+        // the icon stayed "already in playlist" and the tap gate blocked
+        // re-adding for the rest of the session. One batched query per
+        // store instead of a DB read per episode.
+        factsGeneration += 1
+        let generation = factsGeneration
+        let urls = viewModel.showEpisodes.compactMap(\.enclosureUrl)
+        let before = factsSnapshot(urls)
+        let database = context.database
+        async let members = try? database.playlistRepository().playlistContainsURLs(urls)
+        async let progress = try? database.playlistRepository().playedProgress(forURLs: urls)
+        async let transcripts = try? database.subtitleRepository().enclosureURLs(in: urls)
+        async let translations = try? database.translationRepository().enclosureURLs(in: urls)
+        let loadedMembers = await members ?? []
+        var loadedProgress = await progress ?? [:]
+        let loadedTranscripts = await transcripts ?? []
+        let loadedTranslations = await translations ?? []
+        var loadedDisk: Set<String>?
+        if includeDisk { loadedDisk = Set(await context.cacheStore.cachedURLs()) }
+        guard generation == factsGeneration else { return }
+        // A just-stopped episode's saved row may not have caught up yet.
+        for (url, live) in progressOverrides
+        where (loadedProgress[url]?.playedMilliseconds ?? 0) < live.playedMilliseconds {
+            loadedProgress[url] = live
         }
+        playlistMembers = loadedMembers
+        progressFacts = loadedProgress
+        transcriptURLs = loadedTranscripts
+        translationURLs = loadedTranslations
+        if let loadedDisk { diskDownloaded = loadedDisk }
+        currentEpisodeRow = Self.row(in: viewModel.showEpisodes, url: context.playback.currentEpisode?.enclosureUrl)
+        liveCompleted = Self.completed(context.playback.cacheStates)
+        currentEpisodeInList = Self.contains(urls: urls, url: context.playback.currentEpisode?.enclosureUrl)
+
+        let after = factsSnapshot(urls)
+        let changed = Set(after.keys.filter { before[$0] != after[$0] })
+        if !changed.isEmpty { onItemsChanged?(changed) }
+        refreshGroup()
+    }
+
+    private func factsSnapshot(_ urls: [String]) -> [String: ShowCardMetaMapper.Facts] {
+        var result: [String: ShowCardMetaMapper.Facts] = [:]
+        for url in urls where result[url] == nil { result[url] = facts(for: url) }
+        return result
+    }
+
+    func facts(for url: String) -> ShowCardMetaMapper.Facts {
+        ShowCardMetaMapper.facts(
+            url: url, members: playlistMembers, progress: progressFacts,
+            downloaded: downloadedURLs,
+            transcripts: transcriptURLs, translations: translationURLs
+        )
+    }
+
+    private func rebuildDownloaded() {
+        downloadedURLs = diskDownloaded.union(liveCompleted)
+    }
+
+    private static func row(in episodes: [FeedEpisodeRow], url: String?) -> FeedEpisodeRow? {
+        guard let url, !url.isEmpty else { return nil }
+        return episodes.first { $0.enclosureUrl == url }
+    }
+
+    nonisolated private static func completed(_ states: [String: Double]) -> Set<String> {
+        Set(states.filter { $0.value >= 1 }.keys)
+    }
+
+    private static func contains(urls: [String], url: String?) -> Bool {
+        guard let url, !url.isEmpty else { return false }
+        return urls.contains(url)
+    }
+
+    // MARK: - Live state → affected cards
+
+    /// The current episode or play/pause changed: only the card that lost the
+    /// marker and the card that gained it reconfigure.
+    private func playbackChanged() {
+        let playback = context.playback
+        let url = playback.currentEpisode?.enclosureUrl
+        let playing = playback.isPlaying
+        var changed: Set<String> = []
+        if url != lastCurrentURL {
+            if let lastCurrentURL { changed.insert(lastCurrentURL) }
+            if let url { changed.insert(url) }
+            if let outgoing = lastCurrentURL, let live = lastLive, live.url == outgoing {
+                // Show where playback stopped until the saved row catches up.
+                progressFacts[outgoing] = live.progress
+                progressOverrides[outgoing] = live.progress
+                scheduleOverrideExpiry(for: outgoing)
+            }
+            lastLive = nil
+            lastCurrentURL = url
+            currentEpisodeRow = Self.row(in: viewModel.showEpisodes, url: url)
+            currentEpisodeInList = currentEpisodeRow != nil
+            lastCurrentMeta = nil
+        }
+        if playing != lastPlaying {
+            lastPlaying = playing
+            if let url { changed.insert(url) }
+        }
+        if !changed.isEmpty { onItemsChanged?(changed) }
+    }
+
+    /// Drops the override once the saved row has had time to land, then
+    /// reloads so the stored value takes over.
+    private func scheduleOverrideExpiry(for url: String) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self else { return }
+            progressOverrides[url] = nil
+            refreshFacts(includeDisk: false)
+        }
+    }
+
+    /// Live position of the current episode, checked at most once a second
+    /// (every check, not only every push); skipped while the card would read
+    /// the same (time left in minutes, meter in 1/36ths).
+    private func positionTicked() {
+        guard currentEpisodeInList, let url = context.playback.currentEpisode?.enclosureUrl else { return }
+        let now = ContinuousClock.now
+        if let last = lastPositionPush, now - last < .seconds(1) { return }
+        lastPositionPush = now
+        let position = context.playback.positionData
+        if position.positionMilliseconds > 0 {
+            lastLive = (url, PlayedProgress(
+                playedMilliseconds: position.positionMilliseconds,
+                durationMilliseconds: position.durationMilliseconds > 0 ? position.durationMilliseconds : nil
+            ))
+        }
+        if currentEpisodeRow?.enclosureUrl != url {
+            currentEpisodeRow = Self.row(in: viewModel.showEpisodes, url: url)
+        }
+        guard let episode = currentEpisodeRow else { return }
+        let meta = showMeta(for: episode)
+        guard meta != lastCurrentMeta else { return }
+        lastCurrentMeta = meta
+        onItemsChanged?([url])
+    }
+
+    private func cacheStatesChanged() {
+        let states = context.playback.cacheStates
+        let completed = Self.completed(states)
+        let flipped = completed.symmetricDifference(liveCompleted)
+        // A completed download the service no longer tracks was deleted
+        // (cache cleared, episode removed): it must not linger as downloaded
+        // from the on-disk set.
+        let removed = liveCompleted.filter { states[$0] == nil }
+        if !removed.isEmpty { diskDownloaded.subtract(removed) }
+        liveCompleted = completed
+        guard !flipped.isEmpty else { return }
+        let listed = Set(viewModel.showEpisodes.compactMap(\.enclosureUrl))
+        let changed = flipped.intersection(listed)
+        if !changed.isEmpty { onItemsChanged?(changed) }
+    }
+
+    func showMeta(for episode: FeedEpisodeRow) -> ShowMeta {
+        let url = episode.enclosureUrl ?? ""
+        let playback = context.playback
+        let isCurrent = !url.isEmpty && playback.currentEpisode?.enclosureUrl == url
+        let position = playback.positionData
+        return ShowCardMetaMapper.meta(
+            pubDateMilliseconds: episode.pubDate,
+            feedDurationMilliseconds: episode.duration,
+            facts: facts(for: url),
+            live: ShowCardMetaMapper.Live(
+                isCurrent: isCurrent,
+                positionMilliseconds: isCurrent ? position.positionMilliseconds : 0,
+                durationMilliseconds: isCurrent ? position.durationMilliseconds : 0
+            )
+        )
     }
 
     /// The row's long-press menu: Play / Pause, then Add to playlist (or a
@@ -102,6 +316,10 @@ final class ChannelEpisodeListBinder {
     ) {
         let enclosureURL = episode.enclosureUrl ?? ""
         let inPlaylist = playlistMembers.contains(enclosureURL)
+        let playback = context.playback
+        let isCurrent = !enclosureURL.isEmpty && playback.currentEpisode?.enclosureUrl == enclosureURL
+        let meta = showMeta(for: episode)
+        if isCurrent { lastCurrentMeta = meta }
 
         let content = EpisodeCardContent(
             title: episode.title ?? "",
@@ -111,7 +329,9 @@ final class ChannelEpisodeListBinder {
             imageURL: episode.imageUrl ?? viewModel.channel.imageUrl,
             showsChannel: false,
             layout: .show,
-            inPlaylist: inPlaylist
+            inPlaylist: inPlaylist,
+            nowPlaying: isCurrent ? (playback.isPlaying ? .playing : .paused) : .none,
+            showMeta: meta
         )
         cell.configure(content, actions: detailActions(for: episode))
         cell.onCardTap = { [weak self] in

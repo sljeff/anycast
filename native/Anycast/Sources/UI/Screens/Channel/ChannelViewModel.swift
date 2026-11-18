@@ -2,139 +2,68 @@ import UIKit
 import Observation
 import AnycastKit
 
-// MARK: - Fold geometry (channel.dart:248-541, pure)
+// MARK: - Compact bar geometry
 
-/// Pure interpolation model of the pinned channel header as a function of
-/// `shrinkOffset`, so the scroll-driven fold stays testable and off the
-/// layout engine (07 §2.3: transforms/opacity only, per 08 §11.2).
-///
-/// The left-weighted header (design canvas ChannelRefined, adopted
-/// 2026-10-21): an 88 pt cover at the leading margin with the title and
-/// author beside it, the description below. Scrolling shrinks the cover to
-/// a 60 pt compact bar (title beside it, author fading out) while the
-/// description travels up 1:1 with the scroll and is clipped below that
-/// bar, so the list's first row always sits a constant gap under it.
-struct ChannelFoldGeometry: Equatable {
+/// Inputs and results are in the overlay's coordinates. No cell is needed:
+/// scrolling the header offscreen does not require a live cell.
+nonisolated struct ChannelBarGeometry: Equatable {
+    static let coverSize: CGFloat = 72
+    static let minimumScale: CGFloat = 0.65
+    static let verticalPadding: CGFloat = 8
+    static let dockingTravel = coverSize * (1 - minimumScale)
 
-    /// Cover top below the safe area; clears the system sheet grabber.
-    static let coverTopGap: CGFloat = 24
-    static let expandedCoverSize: CGFloat = 88
-    static let collapsedCoverSize: CGFloat = 60
-    static let coverBottomGap: CGFloat = 12
-    /// Gap between the cover and the title block beside it.
-    static let titleLeadingGap: CGFloat = 16
-    /// Title (Emphasis 22) + 4 + author (Meta 20).
-    static let titleBlockHeight: CGFloat = 46
-    static let titleLineHeight: CGFloat = 22
-    /// Gap between the description and the list's first row.
-    static let contentBottomGap: CGFloat = 16
-    /// Space under the compact cover that stays part of the compact bar.
-    static let collapsedBottomGap: CGFloat = 12
-    /// The clip line sits this far below the compact cover row.
-    static let clipLineInset: CGFloat = 4
-    /// Used until the real content block is measured (default Dynamic Type).
-    static let fallbackContentHeight: CGFloat = 40
-
-    /// Top safe-area inset of the sheet's own view — never a fixed status
-    /// bar number (07 §4: any window size must survive).
     var safeAreaTop: CGFloat
+    var titleHeight: CGFloat
 
-    /// Height of the description block, measured from the real view at the
-    /// header width.
-    var contentHeight: CGFloat = ChannelFoldGeometry.fallbackContentHeight
-
-    /// Cover top edge inside the header — pinned for every shrink value.
-    var coverTop: CGFloat { safeAreaTop + Self.coverTopGap }
-
-    /// Top of the description in the expanded state (below the cover row).
-    var contentTop: CGFloat {
-        coverTop + Self.expandedCoverSize + Self.coverBottomGap
+    /// The title alone determines the docked height; the author fades away.
+    var barContentHeight: CGFloat {
+        max(Self.coverSize, titleHeight) * Self.minimumScale + 2 * Self.verticalPadding
     }
+    var bottom: CGFloat { safeAreaTop + barContentHeight }
 
-    /// The compact bar: cover row plus a small bottom gap.
-    var minExtent: CGFloat {
-        coverTop + Self.collapsedCoverSize + Self.collapsedBottomGap
-    }
+    struct Placement: Equatable {
+        var progress: CGFloat
+        var scale: CGFloat
+        var cover: CGRect
+        var titleBlock: CGRect
 
-    var maxExtent: CGFloat { contentTop + contentHeight + Self.contentBottomGap }
-
-    var maxShrink: CGFloat { maxExtent - minExtent }
-
-    /// Header-space y of the line the content block is clipped at.
-    var clipLine: CGFloat {
-        minExtent - Self.collapsedBottomGap + Self.clipLineInset
-    }
-
-    func clampedShrink(_ shrink: CGFloat) -> CGFloat {
-        min(max(shrink, 0), maxShrink)
-    }
-
-    /// Gradient/header height = max(minExtent, maxExtent - shrinkOffset).
-    func headerHeight(shrink: CGFloat) -> CGFloat {
-        max(minExtent, maxExtent - clampedShrink(shrink))
-    }
-
-    /// Cover edge = max(88 - shrinkOffset, 60); it stays at the leading
-    /// margin, so its bottom rises with the description above it.
-    func coverSize(shrink: CGFloat) -> CGFloat {
-        max(Self.expandedCoverSize - clampedShrink(shrink), Self.collapsedCoverSize)
-    }
-
-    /// 0 expanded → 1 once the cover reaches its compact size; drives the
-    /// author's fade.
-    func compactProgress(shrink: CGFloat) -> CGFloat {
-        let travel = Self.expandedCoverSize - Self.collapsedCoverSize
-        return min(clampedShrink(shrink) / travel, 1)
-    }
-
-    /// Title block leading (padded-content coordinates): beside the cover.
-    func titleLeading(shrink: CGFloat) -> CGFloat {
-        coverSize(shrink: shrink) + Self.titleLeadingGap
-    }
-
-    /// Title block top (header space): the visible text is centered on the
-    /// cover — title and author expanded, the title alone once the author
-    /// has faded out (its 4 + 20 pt leave the centering as it fades). With
-    /// no author the title alone is centered throughout.
-    func titleTop(shrink: CGFloat, hasAuthor: Bool = true) -> CGFloat {
-        let progress = hasAuthor ? compactProgress(shrink: shrink) : 1
-        let authorShare = (Self.titleBlockHeight - Self.titleLineHeight) * progress
-        let visibleHeight = Self.titleBlockHeight - authorShare
-        return coverTop + (coverSize(shrink: shrink) - visibleHeight) / 2
-    }
-
-    /// Content block translation: 1:1 with the scroll.
-    func contentTranslation(shrink: CGFloat) -> CGFloat {
-        -clampedShrink(shrink)
-    }
-
-    /// Gradient top stop = dominant color at 30% over the page background
-    /// (Color.alphaBlend, channel.dart:280-285; dark alpha .30).
-    static func gradientTopColor(rgb: UInt32) -> UInt32 {
-        let background: UInt32 = 0x11_13_16
-        func blend(_ channel: UInt32, _ shift: UInt32) -> UInt32 {
-            ((rgb >> shift & 0xFF) * 30 + (background >> shift & 0xFF) * 70) / 100
+        var authorAlpha: CGFloat {
+            let t = min(1, max(0, (progress - 0.3) / 0.4))
+            return 1 - t * t * (3 - 2 * t)
         }
-        return blend(rgb, 16) << 16 | blend(rgb, 8) << 8 | blend(rgb, 0)
+
+        var backdropAlpha: CGFloat { min(1, max(0, (progress - 0.5) / 0.5)) }
     }
 
-    /// UIColor form of the same blend, over the app's page background.
-    /// Both colors resolve against the caller's traits (`getRed` on a
-    /// dynamic token needs explicit traits, 09 §9a).
-    static func blendOverBackground(
-        _ dominant: UIColor,
-        traits: UITraitCollection
-    ) -> UIColor {
-        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
-        dominant.resolvedColor(with: traits).getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-        var bgRed: CGFloat = 0, bgGreen: CGFloat = 0, bgBlue: CGFloat = 0, bgAlpha: CGFloat = 0
-        Theme.background.resolvedColor(with: traits)
-            .getRed(&bgRed, green: &bgGreen, blue: &bgBlue, alpha: &bgAlpha)
-        return UIColor(
-            red: red * 0.3 + bgRed * 0.7,
-            green: green * 0.3 + bgGreen * 0.7,
-            blue: blue * 0.3 + bgBlue * 0.7,
-            alpha: 1
+    func placement(cover: CGRect?, titleBlock: CGRect) -> Placement {
+        let progress = cover.map {
+            min(1, max(0, (safeAreaTop + Self.verticalPadding - $0.minY) / Self.dockingTravel))
+        } ?? 1
+        let scale = 1 - (1 - Self.minimumScale) * progress
+        let source = cover ?? .zero
+        // Once the nodes enter the bar, consume further scroll as scaling.
+        // Cancelling that travel avoids dipping above the slot and returning.
+        let consumedTravel = progress * Self.dockingTravel
+        let coverOrigin = source.origin.applying(CGAffineTransform(translationX: 0, y: consumedTravel))
+        let titleOrigin = titleBlock.origin.applying(CGAffineTransform(translationX: 0, y: consumedTravel))
+        let coverSide = Self.coverSize * scale
+        let dockedCover = CGPoint(
+            x: Spacing.pageH,
+            y: safeAreaTop + Self.verticalPadding
+        )
+        let dockedTitle = CGPoint(
+            x: Spacing.pageH + (Self.coverSize + 12) * Self.minimumScale,
+            y: safeAreaTop + (barContentHeight - titleHeight * Self.minimumScale) / 2
+        )
+        func interpolate(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+            CGPoint(x: a.x + (b.x - a.x) * progress, y: a.y + (b.y - a.y) * progress)
+        }
+        return Placement(
+            progress: progress, scale: scale,
+            cover: CGRect(origin: interpolate(coverOrigin, dockedCover),
+                          size: CGSize(width: coverSide, height: coverSide)),
+            titleBlock: CGRect(origin: interpolate(titleOrigin, dockedTitle),
+                               size: CGSize(width: titleBlock.width * scale, height: titleBlock.height * scale))
         )
     }
 }
@@ -163,7 +92,7 @@ enum ChannelSubscriptionDisplay: Equatable {
 /// What the Channel body shows under the header while its feed loads (P1.4
 /// loading rule): rows when there are any, a skeleton only after the wait
 /// passes 300 ms and only once the page has its title (before that the
-/// full-page spinner owns loading).
+/// in-flow spinner owns loading).
 enum ChannelBodyDisplay: Equatable {
     case rows
     case skeleton
@@ -297,43 +226,29 @@ final class ChannelViewModel {
     private(set) var subscriptionChecked = false
     var isReversed = false
 
-    /// Header gradient dominant color; starts at playerWarm (0xFF867D75).
-    private(set) var dominantColor = ChannelViewModel.playerWarmColor
-
-    static let playerWarmColor = UIColor(
-        red: 0x86 / 255, green: 0x7D / 255, blue: 0x75 / 255, alpha: 1
-    )
+    /// The share short link, fetched once per session entry in the
+    /// background so Share can present at once. nil until (unless) it
+    /// arrives; a failed fetch keeps nil and the long URL is shared.
+    @ObservationIgnored private(set) var shortShareURL: URL?
+    @ObservationIgnored private var shortShareFetchStarted = false
 
     private let fetcher: RSSFetcher
     private let subscriptions: SubscriptionRepository
     private let feeds: FeedRepository
-    private let palette: PaletteService
 
     init(
         rssFeedURL: String,
         seed: SubscriptionRow,
         fetcher: RSSFetcher,
         subscriptions: SubscriptionRepository,
-        feeds: FeedRepository,
-        palette: PaletteService
+        feeds: FeedRepository
     ) {
         self.rssFeedURL = rssFeedURL
         self.channel = seed
         self.fetcher = fetcher
         self.subscriptions = subscriptions
         self.feeds = feeds
-        self.palette = palette
-        // A colour already known for the seed's cover opens the header in
-        // its final colour; otherwise it crossfades in when extraction lands.
-        if let url = seed.imageUrl, !url.isEmpty, let cached = palette.cachedDominantColor(for: url) {
-            dominantColor = cached
-            paletteURL = url
-        }
     }
-
-    /// The cover URL the current `dominantColor` belongs to (or whose
-    /// extraction is running), so the same URL is never extracted twice.
-    private var paletteURL: String?
 
     var showEpisodes: [FeedEpisodeRow] {
         ChannelOrderMapping.showEpisodes(episodes, isReversed: isReversed)
@@ -343,7 +258,7 @@ final class ChannelViewModel {
 
     /// onInit → load(): exists-check, then the full single-URL RSS fetch
     /// (`listAllEpisodes`, onlyFirstEpisode: false — the P1 "always newest"
-    /// behavior, 08 §11.2), then palette extraction.
+    /// behavior, 08 §11.2).
     func prepare() async {
         do {
             subscribed = try await subscriptions.get(byRSSFeedURL: rssFeedURL) != nil
@@ -360,12 +275,21 @@ final class ChannelViewModel {
            let local = try? await feeds.list(byRSSFeedURL: rssFeedURL), !local.isEmpty {
             episodes = local
         }
-        // Colour extraction runs beside the RSS fetch, not after it.
-        let seedPalette = startPalette()
         await fetchFeed()
-        // The feed may have supplied the cover (a seed without an image).
-        await startPalette()?.value
-        await seedPalette?.value
+    }
+
+    /// Starts the background short-link fetch once per entry.
+    func prefetchShortShareURL(_ fetch: @escaping () async -> URL?) {
+        guard !shortShareFetchStarted else { return }
+        shortShareFetchStarted = true
+        Task { [weak self] in
+            if let url = await fetch() {
+                self?.shortShareURL = url
+            } else {
+                // A failed fetch may be retried on the next appearance.
+                self?.shortShareFetchStarted = false
+            }
+        }
     }
 
     /// The Retry under "Couldn’t load this show.": the same fetch again.
@@ -373,7 +297,6 @@ final class ChannelViewModel {
         fetchFailed = false
         isLoading = true
         await fetchFeed()
-        await startPalette()?.value
     }
 
     private func fetchFeed() async {
@@ -391,31 +314,29 @@ final class ChannelViewModel {
         isLoading = false
     }
 
-    /// _updateColor (states/channel.dart:37-43): no URL → keep current color.
-    /// Starts extraction for the current cover URL unless that URL is already
-    /// handled; returns the running task.
-    @discardableResult
-    private func startPalette() -> Task<Void, Never>? {
-        guard let urlString = channel.imageUrl, !urlString.isEmpty, urlString != paletteURL else { return nil }
-        paletteURL = urlString
-        let palette = self.palette
-        return Task { [weak self] in
-            let color = await palette.dominantColor(from: urlString)
-            guard let self, self.paletteURL == urlString else { return }
-            self.dominantColor = color
-        }
-    }
-
     /// subscribe() (states/channel.dart:55-63): newest episode enters the
     /// inbox, lastUpdated tracks it, then the subscription row is written.
-    func subscribe() async {
+    ///
+    /// Returns whether the newest episode was newly put into the inbox (false
+    /// when there is none, it was already there, or the write failed).
+    @discardableResult
+    func subscribe() async -> Bool {
         subscribed = true
+        var insertedLatest = false
         if let newest = episodes.first {
-            try? await feeds.insertMany([newest])
+            let existing = (try? await feeds.list(byRSSFeedURL: rssFeedURL)) ?? []
+            let alreadyThere = newest.enclosureUrl.map { url in existing.contains { $0.enclosureUrl == url } } ?? false
+            do {
+                try await feeds.insertMany([newest])
+                insertedLatest = !alreadyThere
+            } catch {
+                insertedLatest = false
+            }
             channel.lastUpdated = newest.pubDate
         }
         try? await subscriptions.addMany([channel])
         NotificationCenter.default.post(name: ShowsShelfLayout.subscriptionsDidChange, object: nil)
+        return insertedLatest
     }
 
     func unsubscribe() async {
@@ -433,7 +354,10 @@ extension ChannelViewModel {
         isLoading = false
         fetchFailed = false
         subscriptionChecked = true
+        shortShareFetchStarted = true
     }
+
+    func setShortShareURLForTests(_ url: URL?) { shortShareURL = url }
 }
 #endif
 
@@ -476,8 +400,7 @@ final class ChannelSessionStore {
                 seed: seed ?? SubscriptionRow(rssFeedUrl: rssFeedURL),
                 fetcher: RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent),
                 subscriptions: context.database.subscriptionRepository(),
-                feeds: context.database.feedRepository(),
-                palette: context.palette
+                feeds: context.database.feedRepository()
             )
         }
         cache[rssFeedURL] = model
