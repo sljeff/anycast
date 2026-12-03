@@ -28,6 +28,10 @@ final class ChatInputBar: UIView {
         /// does not reflow when the button appears.
         static let textTrailingPadding: CGFloat = sendSide + 2 * sendInset
         static let hiddenSendScale: CGFloat = 0.6
+        static let chipHeight: CGFloat = 32
+        static let chipGap: CGFloat = 8
+        /// Characters of the quoted line shown on the chip.
+        static let chipPreviewLength = 20
     }
 
     var onSend: ((String) -> Void)?
@@ -41,6 +45,14 @@ final class ChatInputBar: UIView {
     /// no intrinsic height to grow with).
     private var fieldScrollHeight: NSLayoutConstraint?
     private var placeholderTop: NSLayoutConstraint?
+    /// The quoted transcript line above the pill (nil = no chip).
+    private(set) var quote: String?
+    private let chip = UIView()
+    private let chipLabel = UILabel()
+    private let chipClose = UIButton(type: .system)
+    private var glassTopPlain: NSLayoutConstraint?
+    private var glassTopBelowChip: NSLayoutConstraint?
+    private var basePlaceholder: String? = "Ask about this episode"
     /// Top/bottom text inset: makes one body line exactly `pillHeight`.
     private var verticalPadding = Metrics.minVerticalPadding
 
@@ -72,7 +84,7 @@ final class ChatInputBar: UIView {
         textView.accessibilityLabel = "Message"
         textView.accessibilityHint = "Message the AI about this episode"
 
-        placeholderLabel.text = "Ask about this episode"
+        placeholderLabel.text = basePlaceholder
         placeholderLabel.font = textView.font
         placeholderLabel.textColor = Metrics.secondary
         placeholderLabel.isUserInteractionEnabled = false
@@ -92,6 +104,7 @@ final class ChatInputBar: UIView {
         )
         applySendVisibility(false)
 
+        setUpChip()
         glass.translatesAutoresizingMaskIntoConstraints = false
         textView.translatesAutoresizingMaskIntoConstraints = false
         placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -101,11 +114,14 @@ final class ChatInputBar: UIView {
         glass.addSubview(placeholderLabel)
         glass.addSubview(sendButton)
         let placeholderTop = placeholderLabel.topAnchor.constraint(equalTo: glass.topAnchor)
+        let plainTop = glass.topAnchor.constraint(equalTo: layoutMarginsGuide.topAnchor)
+        glassTopPlain = plainTop
+        glassTopBelowChip = glass.topAnchor.constraint(equalTo: chip.bottomAnchor, constant: Metrics.chipGap)
+        plainTop.isActive = true
         self.placeholderTop = placeholderTop
         NSLayoutConstraint.activate([
             glass.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
             glass.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
-            glass.topAnchor.constraint(equalTo: layoutMarginsGuide.topAnchor),
             glass.bottomAnchor.constraint(equalTo: layoutMarginsGuide.bottomAnchor),
             glass.heightAnchor.constraint(greaterThanOrEqualToConstant: Metrics.pillHeight),
 
@@ -136,6 +152,103 @@ final class ChatInputBar: UIView {
             view.refreshFieldHeightCap()
         }
         refreshSendState()
+    }
+
+    /// The compact quote chip: a quote glyph, the first words of the line
+    /// and a close button. Hidden until `setQuote` gives it text.
+    private func setUpChip() {
+        chip.backgroundColor = Theme.playerText.withAlphaComponent(0.08)
+        chip.layer.cornerRadius = Metrics.chipHeight / 2
+        chip.layer.cornerCurve = .continuous
+        chip.isHidden = true
+        chip.alpha = 0
+
+        let glyph = UIImageView(image: UIImage(systemName: "quote.opening"))
+        glyph.tintColor = Metrics.secondary
+        glyph.contentMode = .scaleAspectFit
+        glyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        glyph.setContentHuggingPriority(.required, for: .horizontal)
+
+        chipLabel.font = TypographyV2.meta.font()
+        chipLabel.adjustsFontForContentSizeCategory = true
+        chipLabel.textColor = Theme.playerText
+        chipLabel.lineBreakMode = .byTruncatingTail
+        chipLabel.isAccessibilityElement = true
+
+        var close = UIButton.Configuration.plain()
+        close.image = AppIcons.close.withConfiguration(UIImage.SymbolConfiguration(pointSize: 10, weight: .bold))
+        close.baseForegroundColor = Metrics.secondary
+        close.contentInsets = .zero
+        chipClose.configuration = close
+        chipClose.accessibilityLabel = "Remove quote"
+        chipClose.enableIconLargeContentViewer()
+        chipClose.addAction(UIAction { [weak self] _ in self?.setQuote(nil) }, for: .touchUpInside)
+
+        for view in [chip, glyph, chipLabel, chipClose] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+        }
+        addSubview(chip)
+        chip.addSubview(glyph)
+        chip.addSubview(chipLabel)
+        chip.addSubview(chipClose)
+        NSLayoutConstraint.activate([
+            chip.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
+            chip.trailingAnchor.constraint(lessThanOrEqualTo: layoutMarginsGuide.trailingAnchor),
+            chip.topAnchor.constraint(equalTo: layoutMarginsGuide.topAnchor),
+            chip.heightAnchor.constraint(equalToConstant: Metrics.chipHeight),
+            glyph.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: Spacing.gap),
+            glyph.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+            chipLabel.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: Spacing.sm),
+            chipLabel.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+            chipClose.leadingAnchor.constraint(equalTo: chipLabel.trailingAnchor, constant: Spacing.xs),
+            chipClose.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -Spacing.xs),
+            chipClose.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+            chipClose.widthAnchor.constraint(equalToConstant: Metrics.chipHeight - Spacing.sm),
+            chipClose.heightAnchor.constraint(equalToConstant: Metrics.chipHeight - Spacing.sm),
+        ])
+    }
+
+    /// Attaches (or, with nil, removes) the quoted transcript line. The
+    /// field's prompt becomes "Ask about this part".
+    func setQuote(_ newQuote: String?) {
+        let trimmed = newQuote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        guard value != quote else { return }
+        quote = value
+        if let value {
+            let preview = String(value.prefix(Metrics.chipPreviewLength))
+            chipLabel.text = preview + (preview.count < value.count ? "…" : "")
+            chipLabel.accessibilityLabel = "Quoting: \(value)"
+        }
+        let visible = value != nil
+        let apply = {
+            self.chip.alpha = visible ? 1 : 0
+            if visible {
+                self.chip.isHidden = false
+                self.glassTopPlain?.isActive = false
+                self.glassTopBelowChip?.isActive = true
+            } else {
+                self.glassTopBelowChip?.isActive = false
+                self.glassTopPlain?.isActive = true
+            }
+        }
+        refreshPlaceholder()
+        refreshSendState()
+        guard window != nil else {
+            apply()
+            chip.isHidden = !visible
+            return
+        }
+        UIView.animate(withDuration: Motion.quick, animations: {
+            apply()
+            self.window?.layoutIfNeeded()
+        }, completion: { _ in
+            if self.quote == nil { self.chip.isHidden = true }
+        })
+    }
+
+    private func refreshPlaceholder() {
+        placeholderLabel.text = quote != nil ? "Ask about this part" : basePlaceholder
     }
 
     /// Recomputes the text insets and the 3-line height cap from the
@@ -172,7 +285,10 @@ final class ChatInputBar: UIView {
     /// The empty-field prompt ("Ask about this episode" / "Ask a follow-up").
     var placeholder: String? {
         get { placeholderLabel.text }
-        set { placeholderLabel.text = newValue }
+        set {
+            basePlaceholder = newValue
+            refreshPlaceholder()
+        }
     }
 
     /// Pre-fills the composer without sending.
@@ -205,7 +321,7 @@ final class ChatInputBar: UIView {
     }
 
     private func submit() {
-        guard hasText else { return }
+        guard hasText || quote != nil else { return }
         onSend?(textView.text)
     }
 
@@ -215,7 +331,7 @@ final class ChatInputBar: UIView {
     }
 
     private func refreshSendState() {
-        let canSend = hasText && !isSending
+        let canSend = (hasText || quote != nil) && !isSending
         let changed = sendButton.isEnabled != canSend
         sendButton.isEnabled = canSend
         placeholderLabel.isHidden = !textView.text.isEmpty
