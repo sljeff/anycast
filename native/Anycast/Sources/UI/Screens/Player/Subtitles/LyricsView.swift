@@ -4,11 +4,11 @@ import UIKit
 /// a line-granular UICollectionView port of the flutter_lyric
 /// configuration in lib/pages/player.dart:958-991 —
 /// - one cell per LRC line; the optional translation renders inside the
-///   same cell as a second paragraph (`translationLineGap` 6 below the
+///   same cell as a second paragraph (`translationParagraphSpacing` 8 below the
 ///   main text), so a bilingual pair is a single selectable row;
-/// - main 14 pt grey[200] → active 16 pt greenAccent; translation
-///   greenAccent → grey[300] when active (reversed colors, 03 §2.10);
-/// - `lineGap` 12, content padding top 100 / sides 20 / bottom 100,
+/// - main 22 pt bold; translation 17 pt medium at 68% of the main text's
+///   alpha in every state, so a pair brightens and dims as one unit;
+/// - `lineGap` 28 (whitespace between line boxes), content padding top 100 / sides 20 / bottom 100,
 ///   anchor 0.5 (active line vertically centered);
 /// - scroll animation 240 ms easeOutCubic, 500 ms ≥500 pt; longer than the
 ///   viewport jumps without animation (no empty list in flight);
@@ -30,13 +30,15 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     // Aria "Words" look: 22 pt bold lines, 20 pt apart, 3 pt line spacing,
     // active line anchored 30% from the top. The content column already
     // carries the page inset, so the cell padding only tops it up to ~28.
-    static let lineGap: CGFloat = 20
+    static let lineGap: CGFloat = 28
     static let horizontalPadding: CGFloat = 0
     static let topPadding: CGFloat = 36
     /// Minimum bottom padding; the layout raises it so the last line can
     /// still reach the anchor.
     static let bottomPadding: CGFloat = 100
-    static let lineSpacing: CGFloat = 3
+    /// Extra spacing between wrapped lines; line height comes from the
+    /// per-script styles in `LyricsTextStyling`.
+    static let lineSpacing: CGFloat = 0
     /// Length of the top/bottom fade ramps.
     static let edgeLength: CGFloat = 48
     /// A kept line's mark: a 2 pt bar this far left of the text, in the
@@ -46,6 +48,9 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// How long after a tap-jump position ticks that still report the old
     /// line are ignored (the seek is asynchronous).
     private static let jumpGraceSeconds: TimeInterval = 1.5
+    /// Pair dim/brighten when the active line changes, and the per-word fill.
+    private static let lineFadeDuration: TimeInterval = 0.35
+    private static let wordFadeDuration: TimeInterval = 0.2
 
     /// Line tap → the page seeks to the line's start.
     var onTapLine: ((Int) -> Void)?
@@ -216,9 +221,10 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             }
             return
         }
+        let previous = activeIndex
         activeIndex = index
         activeSpoken = spokenCount(positionMilliseconds: positionMilliseconds)
-        reconfigureVisibleCells()
+        restyleVisibleCells(from: previous, to: index)
         layout.invalidateLayout()
         // Prepare synchronously: the target offset reads the layout's
         // frames, which must already carry the new active line's (taller)
@@ -235,9 +241,10 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         guard lines.indices.contains(index) else { return }
         pendingJump = (index, Date().addingTimeInterval(Self.jumpGraceSeconds))
         guard index != activeIndex else { return }
+        let previous = activeIndex
         activeIndex = index
         activeSpoken = 0
-        reconfigureVisibleCells()
+        restyleVisibleCells(from: previous, to: index)
         layout.invalidateLayout()
         collectionView.layoutIfNeeded()
     }
@@ -394,8 +401,29 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             line: lines[activeIndex], state: state(forLine: activeIndex),
             isActive: true,
             isKept: isKept(lines[activeIndex]),
-            traits: traitCollection
+            traits: traitCollection,
+            fadeDuration: Self.wordFadeDuration
         )
+    }
+
+    /// Restyles the visible cells between two active lines with a short
+    /// cross-fade: the old pair dims and the new pair brightens in place.
+    /// Fonts are identical in every state, so nothing moves or relayouts;
+    /// a cross-fade is also what Reduce Motion asks for.
+    private func restyleVisibleCells(from old: Int, to new: Int) {
+        let range = min(old, new)...max(old, new)
+        for indexPath in collectionView.indexPathsForVisibleItems where range.contains(indexPath.item) {
+            guard lines.indices.contains(indexPath.item),
+                  let cell = collectionView.cellForItem(at: indexPath) as? LyricLineCell
+            else { continue }
+            cell.configure(
+                line: lines[indexPath.item], state: state(forLine: indexPath.item),
+                isActive: indexPath.item == activeIndex,
+                isKept: isKept(lines[indexPath.item]),
+                traits: traitCollection,
+                fadeDuration: Self.lineFadeDuration
+            )
+        }
     }
 
     // MARK: - Traits / cells
@@ -484,12 +512,19 @@ final class LyricLineCell: UICollectionViewCell {
         state: LyricsTextStyling.LineState,
         isActive: Bool,
         isKept: Bool = false,
-        traits: UITraitCollection?
+        traits: UITraitCollection?,
+        fadeDuration: TimeInterval = 0
     ) {
         keptBar.isHidden = !isKept
-        label.attributedText = LyricsTextStyling.attributedText(
-            for: line, state: state, traits: traits
-        )
+        let text = LyricsTextStyling.attributedText(for: line, state: state, traits: traits)
+        if fadeDuration > 0 {
+            UIView.transition(
+                with: label, duration: fadeDuration,
+                options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState]
+            ) { self.label.attributedText = text }
+        } else {
+            label.attributedText = text
+        }
         accessibilityLabel = [line.text, line.translation ?? ""]
             .filter { !$0.isEmpty }
             .joined(separator: ", ")
@@ -501,10 +536,13 @@ final class LyricLineCell: UICollectionViewCell {
 
 // MARK: - Text styling
 
-/// Aria "Words" typography: every line is 22 pt bold (Dynamic Type via
-/// `.title2`) in every state, so heights never change when the highlight
-/// moves. State is colour only: spoken lines 0.42, upcoming 0.30, the
-/// active line full colour for the spoken part and 0.5 for the rest.
+/// Aria "Words" typography: the main line is 22 pt bold (Dynamic Type via
+/// `.title2`) and the translation 17 pt medium (`.body`), both fixed per
+/// style across states, so heights never change when the highlight moves.
+/// State is colour only: spoken lines 0.42, upcoming 0.30, the active line
+/// full colour for the spoken part and 0.5 for the rest. The translation
+/// uses the main text's colour at 68% of the line's alpha, so the pair
+/// dims and brightens together.
 enum LyricsTextStyling {
 
     enum LineState: Equatable {
@@ -517,19 +555,59 @@ enum LyricsTextStyling {
     static let spokenAlpha: CGFloat = 0.42
     static let upcomingAlpha: CGFloat = 0.30
     static let activeRestAlpha: CGFloat = 0.5
+    /// Translation brightness relative to the main text of the same line.
+    static let translationAlphaRatio: CGFloat = 0.68
 
-    private static let lineStyle = TypographyV2.Style(
+    // Line heights by script: CJK glyphs need more room than Latin.
+    private static let lineStyleLatin = TypographyV2.Style(
         size: 22, lineHeight: 28, weight: .bold, color: Theme.playerText, scalingTextStyle: .title2
     )
+    private static let lineStyleCJK = TypographyV2.Style(
+        size: 22, lineHeight: 31, weight: .bold, color: Theme.playerText, scalingTextStyle: .title2
+    )
+    private static let translationStyleLatin = TypographyV2.Style(
+        size: 17, lineHeight: 23, weight: .medium, color: Theme.playerText, scalingTextStyle: .body
+    )
+    private static let translationStyleCJK = TypographyV2.Style(
+        size: 17, lineHeight: 26, weight: .medium, color: Theme.playerText, scalingTextStyle: .body
+    )
+
+    /// True when the text contains kana, Han or Hangul characters.
+    static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3040...0x30FF,   // Hiragana, Katakana
+                 0x3400...0x4DBF,   // CJK Extension A
+                 0x4E00...0x9FFF,   // CJK Unified Ideographs
+                 0xAC00...0xD7AF,   // Hangul syllables
+                 0x1100...0x11FF,   // Hangul Jamo
+                 0xF900...0xFAFF,   // CJK Compatibility Ideographs
+                 0x20000...0x2FA1F: // CJK Extensions B-F, compat supplement
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func paragraphStyle(lineHeight: CGFloat, spacingAfter: CGFloat) -> NSParagraphStyle {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = LyricsView.lineSpacing
+        paragraph.minimumLineHeight = lineHeight
+        paragraph.maximumLineHeight = lineHeight
+        paragraph.paragraphSpacing = spacingAfter
+        return paragraph
+    }
 
     static func attributedText(
         for line: LyricLine,
         state: LineState,
         traits: UITraitCollection?
     ) -> NSAttributedString {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = LyricsView.lineSpacing
-        paragraph.paragraphSpacing = Self.translationParagraphSpacing
+        let lineStyle = containsCJK(line.text) ? lineStyleCJK : lineStyleLatin
+        let paragraph = paragraphStyle(
+            lineHeight: lineStyle.lineHeight, spacingAfter: Self.translationParagraphSpacing
+        )
 
         let font = lineStyle.font(traits: traits)
         func main(_ text: String, _ alpha: CGFloat) -> NSAttributedString {
@@ -545,24 +623,31 @@ enum LyricsTextStyling {
         switch state {
         case .spoken:
             attributed.append(main(line.text, spokenAlpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(spokenAlpha)
+            translationColor = Theme.playerText.withAlphaComponent(spokenAlpha * translationAlphaRatio)
         case .upcoming:
             attributed.append(main(line.text, upcomingAlpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(upcomingAlpha)
+            translationColor = Theme.playerText.withAlphaComponent(upcomingAlpha * translationAlphaRatio)
         case .active(let spoken):
             let characters = Array(line.text)
             let cut = min(max(spoken, 0), characters.count)
             attributed.append(main(String(characters[..<cut]), 1))
             attributed.append(main(String(characters[cut...]), activeRestAlpha))
-            translationColor = Theme.playerSecondary
+            translationColor = Theme.playerText.withAlphaComponent(translationAlphaRatio)
         }
         if let translation = line.translation, !translation.isEmpty {
+            let translationStyle = containsCJK(translation) ? translationStyleCJK : translationStyleLatin
+            let translationParagraph = paragraphStyle(lineHeight: translationStyle.lineHeight, spacingAfter: 0)
             let translationAttributes: [NSAttributedString.Key: Any] = [
-                .font: TypographyV2.meta.font(traits: traits),
+                .font: translationStyle.font(traits: traits),
+                .foregroundColor: translationColor,
+                .paragraphStyle: translationParagraph,
+            ]
+            // The separator ends the primary paragraph, so it keeps the primary style.
+            attributed.append(NSAttributedString(string: "\n", attributes: [
+                .font: font,
                 .foregroundColor: translationColor,
                 .paragraphStyle: paragraph,
-            ]
-            attributed.append(NSAttributedString(string: "\n", attributes: translationAttributes))
+            ]))
             attributed.append(NSAttributedString(string: translation, attributes: translationAttributes))
         }
         return attributed
@@ -582,7 +667,7 @@ enum LyricsTextStyling {
     }
 
     /// Paragraph gap between a line and its translation.
-    static let translationParagraphSpacing: CGFloat = 6
+    static let translationParagraphSpacing: CGFloat = 8
 }
 
 // MARK: - Layout
@@ -608,11 +693,15 @@ final class LyricsLinearLayout: UICollectionViewLayout {
         var y = LyricsView.topPadding
         frames.removeAll(keepingCapacity: true)
         for (index, line) in view.lines.enumerated() {
-            let height = LyricsTextStyling.height(
+            // A blank spacer row (the `[end]` stamp after each sentence) marks a
+            // pause in the position model only; it takes no space on screen,
+            // so the gap between sentences stays exactly `lineGap`.
+            let isSpacer = line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let height = isSpacer ? 0 : LyricsTextStyling.height(
                 for: line, width: textWidth, traits: collectionView.traitCollection
             )
             frames.append(CGRect(x: 0, y: y, width: width, height: height))
-            y += height + LyricsView.lineGap
+            if !isSpacer { y += height + LyricsView.lineGap }
         }
         if !frames.isEmpty {
             y -= LyricsView.lineGap

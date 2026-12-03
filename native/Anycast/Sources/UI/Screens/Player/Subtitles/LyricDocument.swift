@@ -80,6 +80,104 @@ enum LyricDocument {
         return entries.joined(separator: hasTranslation ? "\n\n" : "\n")
     }
 
+    // MARK: - Sentence merge
+
+    /// Merges adjacent fragment lines into whole sentences (translations
+    /// merged alongside). In the real data every fragment is followed by a
+    /// blank spacer whose stamp is that fragment's END time, so a spacer is
+    /// the end marker of the preceding fragment. A sentence continues across
+    /// fragments until terminal punctuation ends the accumulated text, the next
+    /// fragment starts more than 1.2 s after the previous fragment's end, adding
+    /// the next fragment would pass 140 characters, or the input ends. Fragments
+    /// with no end marker carry no pause information. After each merged
+    /// sentence one spacer is emitted at its last fragment's end time (when
+    /// known), so the active line is blank during pauses.
+    static func mergeSentences(lines: [LyricLine]) -> [LyricLine] {
+        var result: [LyricLine] = []
+        var pending: LyricLine?
+        var pendingEnd: Int?
+
+        func flush() {
+            if let line = pending {
+                result.append(line)
+                if let end = pendingEnd {
+                    result.append(LyricLine(startMilliseconds: end, text: "", translation: nil))
+                }
+            }
+            pending = nil
+            pendingEnd = nil
+        }
+
+        for line in lines {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty {
+                if pending != nil, pendingEnd == nil {
+                    pendingEnd = line.startMilliseconds
+                } else {
+                    flush()
+                    result.append(line)
+                }
+                continue
+            }
+            let translation = line.translation.flatMap { value -> String? in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+
+            if let current = pending {
+                let hasPause = pendingEnd.map { line.startMilliseconds - $0 > maxMergePauseMilliseconds } ?? false
+                let joinedLength = current.text.count + 1 + text.count
+                if hasPause || joinedLength > maxMergedCharacters {
+                    flush()
+                }
+            }
+            if let current = pending {
+                pending = LyricLine(
+                    startMilliseconds: current.startMilliseconds,
+                    text: join(current.text, text),
+                    translation: join(current.translation, translation)
+                )
+            } else {
+                pending = LyricLine(startMilliseconds: line.startMilliseconds, text: text, translation: translation)
+            }
+            pendingEnd = nil
+            if let current = pending, endsSentence(current.text) { flush() }
+        }
+        flush()
+        return result
+    }
+
+    private static let maxMergePauseMilliseconds = 1_200
+    private static let maxMergedCharacters = 140
+    private static let terminalPunctuation: Set<Character> = [".", "?", "!", "…", "。", "？", "！"]
+    private static let closingCharacters: Set<Character> = [
+        "\"", "'", ")", "]", "}", "\u{201D}", "\u{2019}", "」", "』", "）", "】", "》",
+    ]
+
+    private static func endsSentence(_ text: String) -> Bool {
+        guard let last = text.last(where: { !closingCharacters.contains($0) }) else { return false }
+        return terminalPunctuation.contains(last)
+    }
+
+    private static func join(_ left: String?, _ right: String?) -> String? {
+        guard let left else { return right }
+        guard let right else { return left }
+        return join(left, right)
+    }
+
+    private static func join(_ left: String, _ right: String) -> String {
+        guard let l = left.unicodeScalars.last, let r = right.unicodeScalars.first,
+              isCJK(l), isCJK(r) else { return left + " " + right }
+        return left + right
+    }
+
+    private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xFF00...0xFFEF: return true
+        default: return false
+        }
+    }
+
     // MARK: - Parsing internals (Dart LrcParser)
 
     /// `^\[(\D*?):(.*?)\]` — a leading tag whose name holds no digits.
