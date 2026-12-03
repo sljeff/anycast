@@ -204,7 +204,7 @@ final class PlayerPageContainer: UIViewController, UIPageViewControllerDataSourc
         initialPage: Int = 1,
         opensChat: Bool = false,
         browse: TranscriptBrowseTarget? = nil,
-        onPlayBrowsed: (() async -> Bool)? = nil
+        onPlayBrowsed: ((Int?) async -> Bool)? = nil
     ) {
         let controller = PlayerPageContainer(
             context: context,
@@ -234,7 +234,7 @@ final class PlayerPageContainer: UIViewController, UIPageViewControllerDataSourc
         openingPage: Int = 1,
         opensChat: Bool = false,
         browse: TranscriptBrowseTarget? = nil,
-        onPlayBrowsed: (() async -> Bool)? = nil
+        onPlayBrowsed: ((Int?) async -> Bool)? = nil
     ) {
         self.context = context
         self.opensChat = opensChat
@@ -251,9 +251,9 @@ final class PlayerPageContainer: UIViewController, UIPageViewControllerDataSourc
         ])
         super.init(nibName: nil, bundle: nil)
         if let browse, let subtitles = pages[Self.transcriptPageIndex] as? SubtitlesPageViewController {
-            subtitles.pinTranscript(browse) {
+            subtitles.pinTranscript(browse) { startMilliseconds in
                 if let onPlayBrowsed {
-                    return await onPlayBrowsed()
+                    return await onPlayBrowsed(startMilliseconds)
                 }
                 return false
             }
@@ -326,6 +326,7 @@ final class PlayerPageContainer: UIViewController, UIPageViewControllerDataSourc
         // the next open lands on the main controls page. A reused container
         // reopens correctly; a fresh one starts there anyway.
         if isBeingDismissed {
+            (pages[Self.transcriptPageIndex] as? SubtitlesPageViewController)?.resetForContainerClose()
             selection.reset()
             pageTab.select(selection.selectedIndex)
             showPage(selection.selectedIndex, animated: false)
