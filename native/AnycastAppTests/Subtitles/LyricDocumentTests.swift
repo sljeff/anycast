@@ -142,4 +142,99 @@ struct LyricDocumentTests {
         #expect(lines.indices.contains(index))
         #expect(lines[index].startMilliseconds == 1_000)
     }
+
+    // MARK: - Sentence merge
+
+    private func line(_ ms: Int, _ text: String, _ translation: String? = nil) -> LyricLine {
+        LyricLine(startMilliseconds: ms, text: text, translation: translation)
+    }
+
+    /// Real LRC.render shape: a start line then a blank spacer at the end time.
+    private func fragment(_ start: Int, _ end: Int, _ text: String, _ translation: String? = nil) -> [LyricLine] {
+        [line(start, text, translation), line(end, "")]
+    }
+
+    @Test("English fragments merge across contiguous end lines until terminal punctuation")
+    func mergeEnglish() {
+        let input = [
+            fragment(0, 2_000, "So today we are"), fragment(2_000, 4_000, "talking about"),
+            fragment(4_000, 6_000, "podcasts."), fragment(6_000, 8_000, "Next one"),
+            fragment(8_000, 9_000, "\"quoted?\""),
+        ].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [
+            line(0, "So today we are talking about podcasts."), line(6_000, ""),
+            line(6_000, "Next one \"quoted?\""), line(9_000, ""),
+        ])
+    }
+
+    @Test("Chinese fragments join without spaces")
+    func mergeChinese() {
+        let input = [
+            fragment(0, 2_000, "今天我们"), fragment(2_000, 4_000, "聊聊播客。"),
+            fragment(4_000, 5_000, "好的！"),
+        ].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [
+            line(0, "今天我们聊聊播客。"), line(4_000, ""), line(4_000, "好的！"), line(5_000, ""),
+        ])
+    }
+
+    @Test("A pause over 1.2 s after a fragment's end splits; a short gap does not")
+    func mergePause() {
+        let input = [
+            fragment(0, 2_000, "first part"), fragment(3_000, 5_000, "same sentence"),
+            fragment(7_000, 9_000, "after pause"),
+        ].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [
+            line(0, "first part same sentence"), line(5_000, ""),
+            line(7_000, "after pause"), line(9_000, ""),
+        ])
+    }
+
+    @Test("A merged sentence is capped at 140 characters at a fragment boundary")
+    func mergeCap() {
+        let chunk = String(repeating: "a", count: 60)
+        let input = [
+            fragment(0, 1_000, chunk), fragment(1_000, 2_000, chunk), fragment(2_000, 3_000, chunk),
+        ].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [
+            line(0, chunk + " " + chunk), line(2_000, ""),
+            line(2_000, chunk), line(3_000, ""),
+        ])
+    }
+
+    @Test("Intermediate spacers drop; one spacer follows the merged sentence")
+    func mergeSpacerOnce() {
+        let input = [
+            fragment(0, 1_000, "one"), fragment(1_000, 2_000, "two"), fragment(2_000, 3_000, "three."),
+        ].flatMap { $0 }
+        let merged = LyricDocument.mergeSentences(lines: input)
+        #expect(merged == [line(0, "one two three."), line(3_000, "")])
+        #expect(merged.filter { $0.text.isEmpty }.count == 1)
+    }
+
+    @Test("Input without end lines merges by punctuation and cap only")
+    func mergeWithoutEndLines() {
+        let merged = LyricDocument.mergeSentences(lines: [
+            line(0, "a"), line(60_000, "b."), line(61_000, "c"),
+        ])
+        #expect(merged == [line(0, "a b."), line(61_000, "c")])
+    }
+
+    @Test("Translations merge alongside; partial translations join the present ones")
+    func mergeTranslations() {
+        let input = [
+            fragment(0, 1_000, "Hello there", "你好"), fragment(1_000, 2_000, "my friend.", "我的朋友。"),
+            fragment(2_000, 3_000, "Missing", nil), fragment(3_000, 4_000, "one.", "一个。"),
+        ].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [
+            line(0, "Hello there my friend.", "你好我的朋友。"), line(2_000, ""),
+            line(2_000, "Missing one.", "一个。"), line(4_000, ""),
+        ])
+    }
+
+    @Test("Mono input keeps translation nil")
+    func mergeMono() {
+        let input = [fragment(0, 1_000, "a"), fragment(1_000, 2_000, "b.")].flatMap { $0 }
+        #expect(LyricDocument.mergeSentences(lines: input) == [line(0, "a b.", nil), line(2_000, "")])
+    }
 }

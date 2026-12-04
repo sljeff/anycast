@@ -1,6 +1,68 @@
 import UIKit
 import AnycastKit
 
+/// How the transcript lines are shown: the original only, original with its
+/// translation beneath, or the translation alone. Persisted in UserDefaults;
+/// an unknown stored value reads as bilingual.
+enum TranscriptDisplayMode: String, CaseIterable {
+    case original
+    case bilingual
+    case translation
+
+    static let defaultsKey = "transcriptDisplayMode"
+    static let fallback: TranscriptDisplayMode = .bilingual
+
+    static func current(in defaults: UserDefaults = .standard) -> TranscriptDisplayMode {
+        defaults.string(forKey: defaultsKey).flatMap(TranscriptDisplayMode.init(rawValue:)) ?? fallback
+    }
+
+    func save(in defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+
+    /// Bilingual only: show the translation as the primary line with the
+    /// original beneath it. Persisted separately; defaults to false.
+    static let translationOnTopKey = "transcriptTranslationOnTop"
+
+    static func translationOnTop(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: translationOnTopKey)
+    }
+
+    static func saveTranslationOnTop(_ value: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: translationOnTopKey)
+    }
+
+    /// Menu title.
+    var title: String {
+        switch self {
+        case .original: "Original"
+        case .bilingual: "Bilingual"
+        case .translation: "Translation"
+        }
+    }
+
+    /// Applies the mode to a parsed line (the translation is already nil on
+    /// lines without one).
+    /// `translationOnTop` only affects bilingual lines that have a translation.
+    func apply(to line: LyricLine, translationOnTop: Bool = false) -> LyricLine {
+        switch self {
+        case .original:
+            return LyricLine(startMilliseconds: line.startMilliseconds, text: line.text, translation: nil)
+        case .bilingual:
+            guard translationOnTop,
+                  let translation = line.translation,
+                  !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return line }
+            return LyricLine(startMilliseconds: line.startMilliseconds, text: translation, translation: line.text)
+        case .translation:
+            guard let translation = line.translation,
+                  !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return line }
+            return LyricLine(startMilliseconds: line.startMilliseconds, text: translation, translation: nil)
+        }
+    }
+}
+
 /// Player page 2 (PlayerAI/Subtitles, 03 §2.10) in the Anycast 2.0
 /// transcript form (option A): a left-aligned header — the 44 pt episode
 /// cover beside "Transcript" over the episode title, with ••• and Ask AI at
@@ -25,10 +87,9 @@ final class SubtitlesPageViewController: UIViewController {
         static let lyricsToCapsule: CGFloat = Spacing.md
     }
 
-    /// In-memory for now (no persisted setting): when false, a loaded
-    /// translation is not rendered, copied or counted — the page shows the
-    /// transcript as mono.
-    static var showsTranslation = true
+    /// Persisted display mode; only matters once a translation has loaded.
+    private var displayMode = TranscriptDisplayMode.current()
+    private var translationOnTop = TranscriptDisplayMode.translationOnTop()
 
     // MARK: Chrome
 
@@ -511,7 +572,17 @@ final class SubtitlesPageViewController: UIViewController {
             // Every translation phase renders the lyrics — the in-flight or
             // failed translation rows show the main lyric with the inline
             // status in the capsule (player.dart:834-864).
-            reloadLyrics()
+            // A translation arriving on a transcript already on screen
+            // cross-fades in rather than snapping.
+            let translationArrived = wasReady && state == .ready(translation: .bilingual)
+            if translationArrived, !UIAccessibility.isReduceMotionEnabled {
+                UIView.transition(
+                    with: lyricsView, duration: 0.3,
+                    options: [.transitionCrossDissolve, .allowUserInteraction]
+                ) { self.reloadLyrics() }
+            } else {
+                reloadLyrics()
+            }
         } else {
             lyricsView.isHidden = true
             jumpUndo.clear()
@@ -736,10 +807,13 @@ final class SubtitlesPageViewController: UIViewController {
         guard let subtitleRow else { return [] }
         let mainLRC = LRC.render(rawJSON: subtitleRow.subtitle)
         var translationLRC: String? {
-            guard Self.showsTranslation, case .ready(.bilingual)? = renderedState else { return nil }
+            guard displayMode != .original, case .ready(.bilingual)? = renderedState else { return nil }
             return LRC.render(rawJSON: translationRow?.translation)
         }
-        return LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
+        let parsed = LyricDocument.mergeSentences(
+            lines: LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
+        )
+        return parsed.map { displayMode.apply(to: $0, translationOnTop: translationOnTop) }
     }
 
     // MARK: - Line context menu (long-press)
@@ -830,15 +904,41 @@ final class SubtitlesPageViewController: UIViewController {
     private func moreMenuElements() -> [UIMenuElement] {
         let enabled: UIMenuElement.Attributes = isReady ? [] : .disabled
         var elements: [UIMenuElement] = []
-        // The toggle only exists once a translation has actually loaded.
-        if case .ready(.bilingual)? = renderedState {
-            elements.append(UIAction(
-                title: "Show translation",
-                state: Self.showsTranslation ? .on : .off
+        // The picker only offers modes once a translation has actually
+        // loaded; while it is still generating the entry is unavailable.
+        switch renderedState {
+        case .ready(.bilingual)?:
+            let modes = TranscriptDisplayMode.allCases.map { mode in
+                UIAction(title: mode.title, state: displayMode == mode ? .on : .off) { [weak self] _ in
+                    guard let self, self.displayMode != mode else { return }
+                    self.displayMode = mode
+                    mode.save()
+                    self.reloadLyrics()
+                }
+            }
+            let onTop = UIAction(
+                title: "Translation on top",
+                attributes: displayMode == .bilingual ? [] : .disabled,
+                state: translationOnTop ? .on : .off
             ) { [weak self] _ in
-                Self.showsTranslation.toggle()
-                self?.reloadLyrics()
-            })
+                guard let self else { return }
+                self.translationOnTop.toggle()
+                TranscriptDisplayMode.saveTranslationOnTop(self.translationOnTop)
+                self.reloadLyrics()
+            }
+            elements.append(UIMenu(
+                title: "Aa", image: UIImage(systemName: "textformat"),
+                children: [
+                    UIMenu(options: [.displayInline, .singleSelection], children: modes),
+                    UIMenu(options: .displayInline, children: [onTop]),
+                ]
+            ))
+        case .ready(.translating)?, .ready(.loadingTranslation)?:
+            elements.append(UIAction(
+                title: "Translating…", image: UIImage(systemName: "textformat"), attributes: .disabled
+            ) { _ in })
+        default:
+            break
         }
         elements.append(UIAction(
             title: "Copy transcript", image: AppIcons.copy, attributes: enabled
