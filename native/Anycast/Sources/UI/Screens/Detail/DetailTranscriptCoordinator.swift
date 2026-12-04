@@ -175,6 +175,7 @@ final class DetailTranscriptCoordinator {
 
     let context: UIContext
     let enclosureURL: String
+    let rssFeedURL: String?
     let paywallEpisode: PaywallModel.Episode
     /// Inserts the episode into the playback queue the way Play does, and
     /// returns the stored row. Not called when this episode is already
@@ -195,6 +196,7 @@ final class DetailTranscriptCoordinator {
         self.init(
             context: context,
             enclosureURL: episode.enclosureURL,
+            rssFeedURL: episode.rssFeedURL,
             paywallEpisode: PaywallModel.Episode(
                 title: episode.title,
                 showName: episode.channelTitle,
@@ -208,6 +210,7 @@ final class DetailTranscriptCoordinator {
     init(
         context: UIContext,
         enclosureURL: String,
+        rssFeedURL: String? = nil,
         paywallEpisode: PaywallModel.Episode,
         prepareEpisode: @escaping () async -> PlaylistEpisodeRow?,
         cache: TranscriptAllowanceCache = .shared,
@@ -215,6 +218,8 @@ final class DetailTranscriptCoordinator {
     ) {
         self.context = context
         self.enclosureURL = enclosureURL
+        let trimmedFeed = rssFeedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.rssFeedURL = (trimmedFeed?.isEmpty == false) ? trimmedFeed : nil
         self.paywallEpisode = paywallEpisode
         self.prepareEpisode = prepareEpisode
         self.cache = cache
@@ -315,21 +320,41 @@ final class DetailTranscriptCoordinator {
         }
     }
 
+    func makeBrowseTarget(
+        targetMilliseconds: Int? = nil,
+        highlightQuery: String? = nil
+    ) -> TranscriptBrowseTarget {
+        TranscriptBrowseTarget(
+            enclosureURL: enclosureURL,
+            rssFeedURL: rssFeedURL,
+            title: paywallEpisode.title,
+            channelTitle: paywallEpisode.showName,
+            imageURL: paywallEpisode.artworkURL?.absoluteString,
+            targetMilliseconds: targetMilliseconds,
+            highlightQuery: highlightQuery
+        )
+    }
+
     /// Opens the transcript page. A different episode that is playing keeps
     /// playing: this one is not inserted and not removed from Inbox. Nothing
     /// playing can load this episode paused. Preparation failure does not
     /// open the player on the other episode.
-    private func openPlayer(askAI: Bool, from presenter: UIViewController) {
+    func openTranscript(
+        targetMilliseconds: Int? = nil,
+        highlightQuery: String? = nil,
+        askAI: Bool = false,
+        from presenter: UIViewController
+    ) {
         let context = self.context
         let prepare = prepareEpisode
         let enclosureURL = self.enclosureURL
         let policy = self.policy
-        let browse = TranscriptBrowseTarget(
-            enclosureURL: enclosureURL,
-            title: paywallEpisode.title,
-            channelTitle: paywallEpisode.showName,
-            imageURL: paywallEpisode.artworkURL?.absoluteString
+        let browse = makeBrowseTarget(
+            targetMilliseconds: targetMilliseconds,
+            highlightQuery: highlightQuery
         )
+        let hasTargetContext = targetMilliseconds != nil
+            || !(highlightQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         Task { @MainActor in
             let plan = TranscriptOpenPlan.make(
                 enclosureURL: enclosureURL,
@@ -338,15 +363,25 @@ final class DetailTranscriptCoordinator {
             )
             if plan.requiresSuccessfulPrepare {
                 guard await Self.loadPrepared(
-                    prepare: prepare, context: context, autoplay: policy.autoplayWhenOpeningTranscript
+                    prepare: prepare,
+                    playlist: context.database.playlistRepository(),
+                    playback: context.playback,
+                    autoplay: policy.autoplayWhenOpeningTranscript
                 ) else {
                     Self.showOpenFailure(from: presenter)
                     return
                 }
             }
             let anchor = presenter.presentingViewController ?? presenter
-            let adopt: () async -> Bool = {
-                await Self.loadPrepared(prepare: prepare, context: context, autoplay: true)
+            let shouldPassBrowse = plan == .browseWhileOtherPlays || hasTargetContext
+            let adopt: (Int?) async -> Bool = { startMilliseconds in
+                await Self.loadPrepared(
+                    prepare: prepare,
+                    playlist: context.database.playlistRepository(),
+                    playback: context.playback,
+                    autoplay: true,
+                    startMilliseconds: startMilliseconds
+                )
             }
             let present = {
                 PlayerPageContainer.present(
@@ -354,8 +389,8 @@ final class DetailTranscriptCoordinator {
                     context: context,
                     initialPage: PlayerPageContainer.transcriptPageIndex,
                     opensChat: askAI,
-                    browse: plan == .browseWhileOtherPlays ? browse : nil,
-                    onPlayBrowsed: plan == .browseWhileOtherPlays ? adopt : nil
+                    browse: shouldPassBrowse ? browse : nil,
+                    onPlayBrowsed: shouldPassBrowse ? adopt : nil
                 )
             }
             if presenter.presentingViewController != nil {
@@ -366,21 +401,35 @@ final class DetailTranscriptCoordinator {
         }
     }
 
+    private func openPlayer(askAI: Bool, from presenter: UIViewController) {
+        openTranscript(askAI: askAI, from: presenter)
+    }
+
     /// Inserts the episode the way Play does and loads it. `autoplay` starts
-    /// audio; otherwise the item is loaded paused. Returns false when the
-    /// caller could not produce a row.
+    /// audio (directly at `startMilliseconds` when supplied so cross-episode
+    /// line adoption performs a single seek); otherwise the item is loaded
+    /// paused. Returns false when the caller could not produce a row.
     @discardableResult
-    private static func loadPrepared(
+    static func loadPrepared(
         prepare: () async -> PlaylistEpisodeRow?,
-        context: UIContext,
-        autoplay: Bool
+        playlist: PlaylistRepository,
+        playback: PlaybackService,
+        autoplay: Bool,
+        startMilliseconds: Int? = nil
     ) async -> Bool {
-        guard let row = await prepare() else { return false }
+        guard var row = await prepare() else { return false }
+        if let startMilliseconds {
+            let clamped = Int64(max(0, startMilliseconds))
+            row.playedDuration = clamped
+            if let url = row.enclosureUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                try? await playlist.updatePlayedDuration(clamped, byEnclosureURL: url)
+            }
+        }
         if autoplay {
-            await context.playback.playByEpisode(row)
+            await playback.playByEpisode(row)
         } else {
-            await context.playback.setByEpisode(row)
-            await context.playback.reloadQueue()
+            await playback.setByEpisode(row)
+            await playback.reloadQueue()
         }
         return true
     }

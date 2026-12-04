@@ -19,10 +19,15 @@ final class TranscriptStatusCapsuleView: UIView {
 
         enum Style {
             /// Quiet 8% chip: optional leading glyph, Meta message and an
-            /// optional plain text action.
+            /// optional plain text action or match stepper.
             case chip
             /// Filled pill button with a leading chevron (Back to now).
             case filledButton
+        }
+
+        struct Stepper {
+            var onPrevious: () -> Void
+            var onNext: () -> Void
         }
 
         /// Identity of the shown state: re-showing the same id leaves the
@@ -32,13 +37,18 @@ final class TranscriptStatusCapsuleView: UIView {
         var style: Style = .chip
         var leading: Leading = .none
         var message: String
+        var accessibilityMessage: String? = nil
+        var usesTabularDigits: Bool = false
         var action: (title: String, handler: () -> Void)?
+        var stepper: Stepper?
     }
 
     static let height: CGFloat = 44
 
     private(set) var currentID: String?
     private var pill: UIView?
+    private weak var stepperLabel: UILabel?
+    private var stepperHandlers: Content.Stepper?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -52,8 +62,17 @@ final class TranscriptStatusCapsuleView: UIView {
     /// Shows `content` (nil clears the slot). Different states cross-fade;
     /// the slot's size never changes.
     func show(_ content: Content?, animated: Bool = true) {
+        if let content, let stepper = content.stepper, let label = stepperLabel {
+            currentID = content.id
+            label.text = content.message
+            label.accessibilityLabel = content.accessibilityMessage ?? content.message
+            stepperHandlers = stepper
+            return
+        }
         guard content?.id != currentID else { return }
         currentID = content?.id
+        stepperLabel = nil
+        stepperHandlers = nil
         let old = pill
         pill = nil
 
@@ -163,12 +182,23 @@ final class TranscriptStatusCapsuleView: UIView {
 
         let label = UILabel()
         label.text = content.message
-        label.font = TypographyV2.meta.font()
+        label.accessibilityLabel = content.accessibilityMessage ?? content.message
+        if content.usesTabularDigits {
+            let unscaled = ThemeRegistry.current.typography
+                .font(TypographyV2.meta.size, TypographyV2.meta.weight, TypographyV2.meta.role)
+                .monospacedDigits()
+            label.font = UIFontMetrics(forTextStyle: TypographyV2.meta.scalingTextStyle)
+                .scaledFont(for: unscaled, compatibleWith: traitCollection)
+        } else {
+            label.font = TypographyV2.meta.font(traits: traitCollection)
+        }
         label.textColor = Theme.playerSecondary
         label.adjustsFontForContentSizeCategory = true
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         elements.append(label)
+
+        let hasTrailingControls = content.action != nil || content.stepper != nil
 
         if let action = content.action {
             var configuration = UIButton.Configuration.plain()
@@ -183,6 +213,22 @@ final class TranscriptStatusCapsuleView: UIView {
             button.heightAnchor.constraint(equalToConstant: Self.height).isActive = true
             button.accessibilityLabel = action.title
             elements.append(button)
+        } else if let stepper = content.stepper {
+            stepperLabel = label
+            stepperHandlers = stepper
+            let previousButton = makeStepButton(
+                symbolName: "chevron.up",
+                accessibilityLabel: "Previous match"
+            ) { [weak self] in self?.stepperHandlers?.onPrevious() }
+            let nextButton = makeStepButton(
+                symbolName: "chevron.down",
+                accessibilityLabel: "Next match"
+            ) { [weak self] in self?.stepperHandlers?.onNext() }
+            let pair = UIStackView(arrangedSubviews: [previousButton, nextButton])
+            pair.axis = .horizontal
+            pair.alignment = .center
+            pair.spacing = 0
+            elements.append(pair)
         }
 
         let row = UIStackView(arrangedSubviews: elements)
@@ -196,18 +242,43 @@ final class TranscriptStatusCapsuleView: UIView {
         chip.addSubview(row)
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 16),
-            row.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: content.action == nil ? -16 : -4),
+            row.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: hasTrailingControls ? -4 : -16),
             row.topAnchor.constraint(equalTo: chip.topAnchor),
             row.bottomAnchor.constraint(equalTo: chip.bottomAnchor),
         ])
 
-        // Without an action the chip is one status element for VoiceOver.
-        if content.action == nil {
+        // Without an action or stepper the chip is one status element for VoiceOver.
+        if !hasTrailingControls {
             chip.isAccessibilityElement = true
-            chip.accessibilityLabel = content.message
+            chip.accessibilityLabel = content.accessibilityMessage ?? content.message
             chip.accessibilityTraits = .staticText
         }
         return chip
+    }
+
+    private func makeStepButton(
+        symbolName: String,
+        accessibilityLabel: String,
+        handler: @escaping () -> Void
+    ) -> UIButton {
+        var configuration = UIButton.Configuration.plain()
+        configuration.image = UIImage(systemName: symbolName)
+        configuration.preferredSymbolConfigurationForImage = IconMetrics.symbolConfiguration(
+            pointSize: 15, weight: .semibold, style: TypographyV2.meta, compatibleWith: traitCollection
+        )
+        configuration.baseForegroundColor = Theme.playerText
+        configuration.contentInsets = .zero
+        let button = UIButton(configuration: configuration)
+        button.accessibilityLabel = accessibilityLabel
+        button.enableIconLargeContentViewer(image: configuration.image)
+        button.addPressFeedback()
+        button.addAction(UIAction { _ in handler() }, for: .touchUpInside)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: Self.height),
+            button.heightAnchor.constraint(equalToConstant: Self.height),
+        ])
+        return button
     }
 
     private static let emphasisTransformer = UIConfigurationTextAttributesTransformer { incoming in
