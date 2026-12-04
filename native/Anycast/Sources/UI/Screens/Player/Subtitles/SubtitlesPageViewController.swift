@@ -38,6 +38,9 @@ final class SubtitlesPageViewController: UIViewController {
     private let titleLabel = UILabel()
     private let contentHost = UIView()
     private let capsule = TranscriptStatusCapsuleView()
+    /// Ask / Play / Keep / Copy / Share for the selected line; sits on the
+    /// lyrics area's bottom edge, above the capsule and transport.
+    private let selectionStrip = TranscriptSelectionStrip()
     private lazy var transport = PlayerTransportView(context: context)
     /// Speed + sleep: the same buttons, menus and rendering as the main page.
     private lazy var speedSleep = PlayerSpeedSleepControls(context: context)
@@ -120,7 +123,32 @@ final class SubtitlesPageViewController: UIViewController {
             if !isFollowing { self?.jumpUndo.clear() }
             self?.updateCapsule()
         }
-        lyricsView.contextMenuProvider = { [weak self] index in self?.makeLineMenu(for: index) }
+        lyricsView.onSelectionChanged = { [weak self] index in self?.selectionChanged(index) }
+        lyricsView.lineActionsProvider = { [weak self] index in self?.accessibilityActions(for: index) ?? [] }
+        selectionStrip.onAsk = { [weak self] in
+            guard let self, let index = self.lyricsView.selectedIndex, let text = self.lineText(index) else { return }
+            self.openChat(quote: text)
+            self.lyricsView.clearSelection()
+        }
+        selectionStrip.onClear = { [weak self] in self?.lyricsView.clearSelection() }
+        selectionStrip.onPlay = { [weak self] in
+            guard let self, let index = self.lyricsView.selectedIndex else { return }
+            self.jumpToLine(index)
+            self.lyricsView.clearSelection()
+        }
+        selectionStrip.onKeep = { [weak self] in
+            guard let self, let index = self.lyricsView.selectedIndex else { return }
+            self.toggleMoment(at: index)
+            self.refreshStripKept()
+        }
+        selectionStrip.onCopy = { [weak self] in
+            guard let self, let index = self.lyricsView.selectedIndex else { return }
+            self.copyLine(index)
+        }
+        selectionStrip.onShare = { [weak self] in
+            guard let self, let index = self.lyricsView.selectedIndex else { return }
+            self.shareLine(index)
+        }
 
         stateLoop.track(
             read: { [weak self] in
@@ -246,6 +274,9 @@ final class SubtitlesPageViewController: UIViewController {
         lyricsView.translatesAutoresizingMaskIntoConstraints = false
         contentHost.addSubview(lyricsView)
 
+        selectionStrip.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(selectionStrip)
+
         capsule.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(capsule)
 
@@ -268,6 +299,10 @@ final class SubtitlesPageViewController: UIViewController {
             lyricsView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
             lyricsView.topAnchor.constraint(equalTo: contentHost.topAnchor),
             lyricsView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+
+            selectionStrip.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            selectionStrip.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            selectionStrip.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
 
             capsule.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
             capsule.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
@@ -513,6 +548,7 @@ final class SubtitlesPageViewController: UIViewController {
             // status in the capsule (player.dart:834-864).
             reloadLyrics()
         } else {
+            lyricsView.clearSelection(animated: false, scrollToNow: false)
             lyricsView.isHidden = true
             jumpUndo.clear()
         }
@@ -742,32 +778,65 @@ final class SubtitlesPageViewController: UIViewController {
         return LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
     }
 
-    // MARK: - Line context menu (long-press)
+    // MARK: - Line selection (long-press)
 
-    private func makeLineMenu(for index: Int) -> UIMenu? {
+    private func lineText(_ index: Int) -> String? {
         guard lyricsView.lines.indices.contains(index) else { return nil }
         let text = lyricsView.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        let episodeTitle = context.playback.currentEpisode?.title ?? ""
+        return text.isEmpty ? nil : text
+    }
 
-        return UIMenu(children: [
-            UIAction(title: "Ask AI about this", image: AppIcons.aiChat) { [weak self] _ in
-                self?.openChat(draftQuestion: "Can you explain this part of the episode? \"\(text)\"")
-            },
-            UIAction(title: "Play from here", image: AppIcons.play) { [weak self] _ in
-                self?.jumpToLine(index)
-            },
-            keepMomentAction(for: index),
-            UIAction(title: "Copy", image: AppIcons.copy) { [weak self] _ in
-                UIPasteboard.general.string = text
-                self?.showToast("Copied")
-            },
-            UIAction(title: "Share quote", image: AppIcons.share) { [weak self] _ in
-                let quote = episodeTitle.isEmpty ? "\"\(text)\"" : "\"\(text)\" — \(episodeTitle)"
-                let activity = UIActivityViewController(activityItems: [quote], applicationActivities: nil)
-                self?.topMostPresented().present(activity, animated: true)
-            },
-        ])
+    /// The strip follows the selection: it rises in with the first line,
+    /// swaps its placeholder when the frame has moved, sinks out on clear.
+    private func selectionChanged(_ index: Int?) {
+        // "Back to now" steps aside while a line is selected.
+        UIView.animate(withDuration: 0.2) { self.capsule.alpha = index == nil ? 1 : 0 }
+        guard let index, let text = lineText(index) else {
+            selectionStrip.setShown(false)
+            return
+        }
+        selectionStrip.setLine(text, animated: selectionStrip.isShown)
+        refreshStripKept()
+        selectionStrip.setShown(true)
+    }
+
+    private func refreshStripKept() {
+        guard let index = lyricsView.selectedIndex, lyricsView.lines.indices.contains(index) else { return }
+        selectionStrip.setKept(isKept(index), enabled: momentSource() != nil)
+    }
+
+    private func isKept(_ index: Int) -> Bool {
+        guard lyricsView.lines.indices.contains(index), let url = loadedURL else { return false }
+        return momentStore.contains(episode: url, start: lyricsView.lines[index].startMilliseconds)
+    }
+
+    private func copyLine(_ index: Int) {
+        guard let text = lineText(index) else { return }
+        UIPasteboard.general.string = text
+        showToast("Copied")
+    }
+
+    private func shareLine(_ index: Int) {
+        guard let text = lineText(index) else { return }
+        let episodeTitle = context.playback.currentEpisode?.title ?? ""
+        let quote = episodeTitle.isEmpty ? "\"\(text)\"" : "\"\(text)\" — \(episodeTitle)"
+        let activity = UIActivityViewController(activityItems: [quote], applicationActivities: nil)
+        topMostPresented().present(activity, animated: true)
+    }
+
+    /// The old long-press menu's functions, for VoiceOver's actions rotor.
+    private func accessibilityActions(for index: Int) -> [UIAccessibilityCustomAction] {
+        guard let text = lineText(index) else { return [] }
+        func action(_ name: String, _ run: @escaping () -> Void) -> UIAccessibilityCustomAction {
+            UIAccessibilityCustomAction(name: name) { _ in run(); return true }
+        }
+        return [
+            action("Ask AI about this") { [weak self] in self?.openChat(quote: text) },
+            action("Play from here") { [weak self] in self?.jumpToLine(index) },
+            action(isKept(index) ? "Remove moment" : "Keep moment") { [weak self] in self?.toggleMoment(at: index) },
+            action("Copy") { [weak self] in self?.copyLine(index) },
+            action("Share quote") { [weak self] in self?.shareLine(index) },
+        ]
     }
 
     // MARK: - Moments
@@ -788,19 +857,6 @@ final class SubtitlesPageViewController: UIViewController {
         if demoMode { return (url, nil, "Demo episode", "Demo show", nil) }
         #endif
         return nil
-    }
-
-    /// "Keep moment" for a line, "Remove moment" when it is already kept.
-    private func keepMomentAction(for index: Int) -> UIAction {
-        let start = lyricsView.lines[index].startMilliseconds
-        let isKept = loadedURL.map { momentStore.contains(episode: $0, start: start) } ?? false
-        return UIAction(
-            title: isKept ? "Remove moment" : "Keep moment",
-            image: isKept ? AppIcons.remove : AppIcons.keepMoment,
-            attributes: isKept || momentSource() != nil ? [] : .disabled
-        ) { [weak self] _ in
-            self?.toggleMoment(at: index)
-        }
     }
 
     func toggleMoment(at index: Int) {
@@ -862,16 +918,16 @@ final class SubtitlesPageViewController: UIViewController {
 
     // MARK: - Actions
 
-    /// Opens the chat sheet. `draftQuestion` pre-fills the input (long-press
-    /// "Ask AI about this"); the chat asks for the current line lazily so a
+    /// Opens the chat sheet. `quote` (a selected transcript line) shows as a
+    /// chip above the input; the chat asks for the current line lazily so a
     /// quick-ask can quote what is playing.
-    func openChat(draftQuestion: String? = nil) {
+    func openChat(quote: String? = nil) {
         let pinned = isBrowsingOtherEpisode ? pinnedTranscript : nil
         let chat = ChatViewController(
             context: context,
             episodeTitle: pinned?.title,
             enclosureURL: pinned?.enclosureURL,
-            draftQuestion: draftQuestion,
+            quote: quote,
             currentLineProvider: { [weak self] in self?.lyricsView.activeLineText },
             onJump: { [weak self] milliseconds in
                 guard let self else { return }

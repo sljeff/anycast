@@ -23,7 +23,11 @@ import UIKit
 /// - tapping a line reports it (the page seeks); the list itself never
 ///   scrolls for a tap, so the touched line stays put and only the
 ///   highlight moves;
-/// - long-pressing a line shows a context menu with a preview of the line.
+/// - long-pressing a line selects it: a thin frame with corner handles is
+///   drawn over it inside the scrolling content (the text never moves).
+///   While a line is selected a tap moves the frame (or clears it on the
+///   selected line / empty space) instead of seeking, and following pauses
+///   through the same detach the drag uses.
 final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
 
     // Dart _lyricStyle values (player.dart:981-986 over default1).
@@ -51,8 +55,25 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     var onTapLine: ((Int) -> Void)?
     /// Fires when following starts or stops (true = following).
     var onFollowingChanged: ((Bool) -> Void)?
-    /// Builds the long-press menu for a line; nil = no menu for that line.
-    var contextMenuProvider: ((Int) -> UIMenu?)?
+    /// Fires when the selected line changes: the new index, or nil when the
+    /// selection was cleared. A move from one line to another reports after
+    /// the frame has landed.
+    var onSelectionChanged: ((Int?) -> Void)?
+    /// VoiceOver actions of a line (the long-press menu's functions).
+    var lineActionsProvider: ((Int) -> [UIAccessibilityCustomAction])?
+
+    /// Gap between the line's text and its selection frame.
+    static let selectionOutsetX: CGFloat = 8
+    static let selectionOutsetY: CGFloat = 6
+    private static let selectionMoveDuration: TimeInterval = 0.2
+    private static let longPressDuration: TimeInterval = 0.35
+
+    /// The selected line, nil when nothing is selected.
+    private(set) var selectedIndex: Int?
+    private let selectionFrame = TranscriptSelectionFrameView()
+    /// Whether following was on when the selection began; clearing the
+    /// selection resumes it.
+    private var followedBeforeSelection = false
 
     private(set) var lines: [LyricLine] = []
     /// Start times of the lines the user kept as moments; each gets the
@@ -126,6 +147,19 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         addSubview(fadeHost)
         fadeHost.addSubview(collectionView)
 
+        selectionFrame.alpha = 0
+        selectionFrame.isHidden = true
+        selectionFrame.layer.zPosition = 10
+        collectionView.addSubview(selectionFrame)
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = Self.longPressDuration
+        collectionView.addGestureRecognizer(longPress)
+        // Empty space (between lines, blank spacer rows) clears the
+        // selection; taps on lines go through didSelectItemAt.
+        let emptyTap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyTap(_:)))
+        emptyTap.cancelsTouchesInView = false
+        collectionView.addGestureRecognizer(emptyTap)
+
         NSLayoutConstraint.activate([
             fadeHost.leadingAnchor.constraint(equalTo: leadingAnchor),
             fadeHost.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -148,6 +182,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
                 traits: self.traitCollection
             )
             cell.onActivate = { [weak self] in self?.onTapLine?(indexPath.item) }
+            cell.accessibilityCustomActions = self.lineActionsProvider?(indexPath.item) ?? []
         }
 
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
@@ -169,6 +204,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         fadeMask.frame = fadeHost.bounds.insetBy(dx: -(Self.keptBarOffset + Self.keptBarWidth), dy: 0)
         fadeMask.locations = [0, NSNumber(value: ramp), NSNumber(value: 1 - ramp), 1]
         CATransaction.commit()
+        if !selectionFrame.isMoving { placeSelectionFrame() }
     }
 
     // MARK: - Document / progress
@@ -176,6 +212,8 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// Replaces the lines. Follows the active line when following; a
     /// detached list keeps its place (clamped to the new content).
     func updateDocument(lines: [LyricLine], positionMilliseconds: Int = 0) {
+        // A new document invalidates the selected row.
+        clearSelection(animated: false, scrollToNow: false)
         self.lines = lines
         activeIndex = LyricDocument.activeLineIndex(lines: lines, positionMilliseconds: positionMilliseconds)
         activeSpoken = spokenCount(positionMilliseconds: positionMilliseconds)
@@ -244,6 +282,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
 
     /// "Back to now": scrolls to the active line and resumes following.
     func returnToNow() {
+        if selectedIndex != nil { clearSelection(animated: true, restoreFollow: false, scrollToNow: false) }
         setFollow(.backToNowRequested)
         scrollToActiveLine(animated: true)
     }
@@ -273,26 +312,120 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
-        onTapLine?(indexPath.item)
+        let index = indexPath.item
+        guard selectedIndex != nil else {
+            onTapLine?(index)
+            return
+        }
+        // While a line is selected a tap edits the selection, never seeks.
+        if index == selectedIndex || !isSelectable(index) {
+            clearSelection()
+        } else {
+            select(index)
+        }
     }
 
-    func collectionView(
-        _ collectionView: UICollectionView,
-        contextMenuConfigurationForItemAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        let index = indexPath.item
-        guard lines.indices.contains(index),
-              !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let menu = contextMenuProvider?(index)
-        else { return nil }
-        let line = lines[index]
-        let width = bounds.width - Self.horizontalPadding * 2
-        return UIContextMenuConfiguration(
-            identifier: indexPath as NSCopying,
-            previewProvider: { LyricLinePreviewViewController(line: line, width: width) },
-            actionProvider: { _ in menu }
-        )
+    // MARK: - Selection
+
+    private func isSelectable(_ index: Int) -> Bool {
+        lines.indices.contains(index)
+            && !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began,
+              let indexPath = collectionView.indexPathForItem(at: recognizer.location(in: collectionView)),
+              isSelectable(indexPath.item), indexPath.item != selectedIndex
+        else { return }
+        Haptics.tap()
+        select(indexPath.item)
+    }
+
+    @objc private func handleEmptyTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, selectedIndex != nil,
+              collectionView.indexPathForItem(at: recognizer.location(in: collectionView)) == nil
+        else { return }
+        clearSelection()
+    }
+
+    private func selectionRect(for index: Int) -> CGRect? {
+        layout.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
+            .insetBy(dx: -Self.selectionOutsetX, dy: -Self.selectionOutsetY)
+    }
+
+    private func placeSelectionFrame() {
+        guard let index = selectedIndex, let rect = selectionRect(for: index) else { return }
+        selectionFrame.frame = rect
+    }
+
+    /// Selects `index`: the first selection fades the frame in and pauses
+    /// following; a later one moves the frame (no overshoot).
+    func select(_ index: Int) {
+        guard let rect = selectionRect(for: index) else { return }
+        let wasSelected = selectedIndex != nil
+        selectedIndex = index
+        if !wasSelected {
+            followedBeforeSelection = isFollowing
+            setFollow(.dragBegan)
+            selectionFrame.layer.removeAllAnimations()
+            selectionFrame.isHidden = false
+            selectionFrame.frame = rect
+            selectionFrame.layoutIfNeeded()
+            UIView.animate(withDuration: Motion.quick) { self.selectionFrame.alpha = 1 }
+            onSelectionChanged?(index)
+            return
+        }
+        selectionFrame.isMoving = true
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.selectionFrame.isMoving = false
+            if self.selectedIndex == index { self.onSelectionChanged?(index) }
+        }
+        if Motion.reduceMotion {
+            UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 0 }) { _ in
+                self.selectionFrame.frame = rect
+                self.selectionFrame.layoutIfNeeded()
+                UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 1 }) { _ in
+                    finish()
+                }
+            }
+        } else {
+            UIView.animate(
+                withDuration: Self.selectionMoveDuration, delay: 0, options: [.curveEaseOut, .beginFromCurrentState],
+                animations: {
+                    self.selectionFrame.frame = rect
+                    self.selectionFrame.layoutIfNeeded()
+                },
+                completion: { _ in finish() }
+            )
+        }
+    }
+
+    /// Drops the selection. Following resumes when it was on before the
+    /// selection began.
+    func clearSelection(
+        animated: Bool = true, restoreFollow: Bool = true, scrollToNow: Bool = true
+    ) {
+        guard selectedIndex != nil else { return }
+        selectedIndex = nil
+        selectionFrame.isMoving = false
+        selectionFrame.layer.removeAllAnimations()
+        let hide = { [selectionFrame] in
+            selectionFrame.alpha = 0
+            selectionFrame.isHidden = true
+        }
+        if animated, window != nil {
+            UIView.animate(withDuration: Motion.quick, animations: { self.selectionFrame.alpha = 0 }) { _ in
+                if self.selectedIndex == nil { hide() }
+            }
+        } else {
+            hide()
+        }
+        onSelectionChanged?(nil)
+        if restoreFollow, followedBeforeSelection {
+            setFollow(.backToNowRequested)
+            if scrollToNow { scrollToActiveLine(animated: animated) }
+        }
     }
 
     // MARK: - UIScrollViewDelegate (drag detaches)
@@ -411,6 +544,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
         scrollToActiveLine(animated: false)
+        placeSelectionFrame()
     }
 
     deinit {
@@ -663,59 +797,43 @@ final class LyricsLinearLayout: UICollectionViewLayout {
     }
 }
 
-// MARK: - Long-press preview
+// MARK: - Selection frame
 
-/// The context-menu preview of one line: its timestamp in Meta over the
-/// line text (and translation), on the player surface.
-final class LyricLinePreviewViewController: UIViewController {
+/// The selected line's frame: a thin outline with a small square handle on
+/// each corner. Drawn over the line inside the scrolling content.
+final class TranscriptSelectionFrameView: UIView {
 
-    private let line: LyricLine
-    private let width: CGFloat
+    private static let handleSide: CGFloat = 6
+    private static let radius: CGFloat = 6
+    private let handles = (0..<4).map { _ in UIView() }
+    /// True while the owner animates the frame to another line.
+    var isMoving = false
 
-    init(line: LyricLine, width: CGFloat) {
-        self.line = line
-        self.width = max(width, 1)
-        super.init(nibName: nil, bundle: nil)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        layer.borderWidth = Spacing.hairline
+        layer.borderColor = Theme.playerText.withAlphaComponent(0.5).cgColor
+        layer.cornerRadius = Self.radius
+        layer.cornerCurve = .continuous
+        for handle in handles {
+            handle.backgroundColor = Theme.playerText.withAlphaComponent(0.9)
+            handle.bounds = CGRect(x: 0, y: 0, width: Self.handleSide, height: Self.handleSide)
+            addSubview(handle)
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        overrideUserInterfaceStyle = .dark
-        view.backgroundColor = Theme.playerBackground
-
-        let timeLabel = UILabel()
-        timeLabel.font = TypographyV2.meta.font()
-        timeLabel.textColor = Theme.playerSecondary
-        timeLabel.text = LyricsTimestamp.string(milliseconds: line.startMilliseconds)
-
-        let textLabel = UILabel()
-        textLabel.numberOfLines = 0
-        textLabel.attributedText = LyricsTextStyling.attributedText(
-            for: line, state: .active(spokenCharacters: line.text.count), traits: traitCollection
-        )
-
-        let stack = UIStackView(arrangedSubviews: [timeLabel, textLabel])
-        stack.axis = .vertical
-        stack.spacing = Spacing.xs
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        let inset = Spacing.gap
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: inset),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -inset),
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: inset),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -inset),
-        ])
-
-        let fitting = view.systemLayoutSizeFitting(
-            CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
-            withHorizontalFittingPriority: .required,
-            verticalFittingPriority: .fittingSizeLevel
-        )
-        preferredContentSize = CGSize(width: width, height: fitting.height)
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let corners = [
+            CGPoint(x: 0, y: 0), CGPoint(x: bounds.width, y: 0),
+            CGPoint(x: 0, y: bounds.height), CGPoint(x: bounds.width, y: bounds.height),
+        ]
+        for (handle, corner) in zip(handles, corners) { handle.center = corner }
     }
 }
 
