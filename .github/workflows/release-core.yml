@@ -284,11 +284,11 @@ jobs:
 
           verify_profile_uuid \
             "${app_path}" \
-            8556542b-9ee1-4053-87f9-7a8a939124e5 \
+            eb433807-1250-415c-9005-74a037c51af6 \
             Anycast
           verify_profile_uuid \
             "${share_app}" \
-            64282043-b776-4bbb-9f70-7b4bbc5a3a39 \
+            96c653fc-285b-4f20-b879-0ddb7f53cca4 \
             "Share Extension"
           codesign --verify --deep --strict "${app_path}"
 
@@ -322,11 +322,11 @@ jobs:
           fi
           verify_profile_uuid \
             "${exported_app}" \
-            8556542b-9ee1-4053-87f9-7a8a939124e5 \
+            eb433807-1250-415c-9005-74a037c51af6 \
             "Exported Anycast"
           verify_profile_uuid \
             "${exported_app}/PlugIns/ShareExtension.appex" \
-            64282043-b776-4bbb-9f70-7b4bbc5a3a39 \
+            96c653fc-285b-4f20-b879-0ddb7f53cca4 \
             "Exported Share Extension"
           codesign --verify --deep --strict "${exported_app}"
 
