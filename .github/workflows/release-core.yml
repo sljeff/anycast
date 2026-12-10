@@ -228,10 +228,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Homebrew ships no versioned xcodegen formula, so the pin is a
-          # post-install assertion (same pin as CI).
-          HOMEBREW_NO_AUTO_UPDATE=0 brew install xcodegen
-          test "$(xcodegen --version)" = "Version: 2.49.0"
+          # Download the pinned XcodeGen release artifact bundle directly (same
+          # pin and digest as CI).
+          xcodegen_version="2.49.0"
+          xcodegen_sha256="06e03a845e559e433f7f74e44c95f40e098ce0a0b9eb55a46fccabd83ed0db18"
+          xcodegen_dir="${RUNNER_TEMP%/}/xcodegen"
+          xcodegen_zip="${RUNNER_TEMP%/}/xcodegen-${xcodegen_version}.zip"
+          curl -fsSL \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${xcodegen_version}/xcodegen.artifactbundle.zip" \
+            -o "${xcodegen_zip}"
+          echo "${xcodegen_sha256}  ${xcodegen_zip}" | shasum -a 256 -c -
+          rm -rf "${xcodegen_dir}"
+          unzip -q "${xcodegen_zip}" -d "${xcodegen_dir}"
+          export PATH="${xcodegen_dir}/xcodegen.artifactbundle/xcodegen-${xcodegen_version}-macosx/bin:${PATH}"
+          test "$(xcodegen --version)" = "Version: ${xcodegen_version}"
           (
             cd native
             xcodegen generate
