@@ -36,11 +36,11 @@ struct ChannelActionGroupTests {
     func headerRowAndCardGeometry() async throws {
         let host = try await ChannelHost.make(count: 4)
         defer { host.close() }
-        let header = try #require(host.collection.cellForItem(at: IndexPath(item: 0, section: 0)) as? ChannelBodyHeaderCell)
+        let header = try #require(host.collection.cellForItem(at: IndexPath(item: 1, section: 0)) as? ChannelToolsCell)
         let first = try host.card(0)
         #expect(abs(first.cardFrameInCell.height - EpisodeCardCell.showRowHeight) <= 0.5)
         // The order row keeps its 44 pt row plus the 12 pt card gap.
-        #expect(abs(first.frame.minY - header.frame.minY - ChannelBodyHeaderCell.fixedHeight) <= 0.5)
+        #expect(abs(first.frame.minY - header.frame.minY - ChannelToolsCell.fixedHeight) <= 0.5)
     }
 
     @Test("Cover tap opens Detail and leaves the group closed")
@@ -54,13 +54,13 @@ struct ChannelActionGroupTests {
         host.channel.dismiss(animated: false)
     }
 
-    @Test("Add swaps the circle to the added state and shows the chip in place; height and group unchanged")
+    @Test("Add swaps the circle to the added state and shows In playlist in the meta line; height and group unchanged")
     func addSwapsStateInPlace() async throws {
         let host = try await ChannelHost.make(count: 6, inPlaylist: [3])
         defer { host.close() }
         let cell = try host.card(1)
         let body = cell.cardFrameInCell.height
-        #expect(Self.chip(in: cell)?.isHidden == true)
+        #expect(!Self.inPlaylistShown(in: cell))
         cell.onCardTap?()
         try await host.settle()
         let add = try #require(host.group.button(for: "add"))
@@ -74,8 +74,8 @@ struct ChannelActionGroupTests {
         #expect(swapped.disc.backgroundColor == AnycastColor.sandAlpha5)
         #expect(host.controller.selectedID == host.url(1), "Add closed or moved the group")
         let after = try host.card(1)
-        #expect(Self.chip(in: after)?.isHidden == false, "the In playlist chip did not appear")
-        #expect(abs(after.cardFrameInCell.height - body) <= 0.5, "card height changed with the chip")
+        #expect(Self.inPlaylistShown(in: after), "In playlist did not appear in the meta line")
+        #expect(abs(after.cardFrameInCell.height - body) <= 0.5, "card height changed with the state")
         #expect(after.actionGap == 68)
         let members = try await host.context.database.playlistRepository().playlistContainsURLs([host.url(1)])
         #expect(members.contains(host.url(1)))
@@ -85,7 +85,7 @@ struct ChannelActionGroupTests {
         try await host.settle()
         #expect(host.controller.selectedID == host.url(3))
         #expect(host.group.button(for: "add")?.accessibilityLabel == "In playlist")
-        #expect(Self.chip(in: try host.card(3))?.isHidden == false)
+        #expect(Self.inPlaylistShown(in: try host.card(3)))
     }
 
     @Test("Play keeps the group open on its card")
@@ -103,40 +103,105 @@ struct ChannelActionGroupTests {
         host.context.playback.pause()
     }
 
-    @Test("The pinned header is not FLIP-animated while the cards move; the inset extension composes")
-    func pinnedHeaderStaysAndInsetComposes() async throws {
+    @Test("The header item frame does not move while a card group opens; the inset extension composes")
+    func headerFrameStaysAndInsetComposes() async throws {
         let host = try await ChannelHost.make(count: 12)
         defer { host.close() }
         let baseInset = host.collection.contentInset.bottom
-        let header = try #require(host.collection.visibleSupplementaryViews(
-            ofKind: ChannelViewController.headerElementKind).first as? ChannelHeaderView)
-        // The lowest visible card needs the list to move to show its group.
+        let path = IndexPath(item: 0, section: 0)
+        let headerFrame = try #require(host.collection.layoutAttributesForItem(at: path)?.frame)
         let lowest = try #require(host.collection.visibleCells.compactMap { $0 as? EpisodeCardCell }
             .max { $0.frame.minY < $1.frame.minY })
-        let offset = host.collection.contentOffset.y
         lowest.onCardTap?()
         #expect(host.controller.selectedID != nil)
-        #expect(header.layer.animation(forKey: ListActionMotion.translationKey) == nil,
-                "the pinned header was FLIP-animated")
-        #expect(abs(host.collection.contentOffset.y - offset) > 0.5, "opening the lowest card did not move the list")
-        #expect(host.collection.visibleCells.contains { $0.layer.animation(forKey: ListActionMotion.translationKey) != nil },
-                "the list moved without FLIP on the cards")
         try await host.settle()
-        #expect(abs(header.frame.minY - host.collection.contentOffset.y) <= 0.5, "pinned header displaced")
-
-        // A base-inset recompute while open keeps the controller's extension.
+        #expect(host.collection.layoutAttributesForItem(at: path)?.frame == headerFrame)
+        let attributes = host.collection.collectionViewLayout.layoutAttributesForElements(in: host.collection.bounds) ?? []
+        #expect(!attributes.contains { $0.representedElementCategory == .supplementaryView })
         let extended = host.collection.contentInset.bottom
         #expect(abs(extended - baseInset - host.controller.insetExtension) <= 0.5)
         host.channel.viewSafeAreaInsetsDidChange()
         #expect(abs(host.collection.contentInset.bottom - extended) <= 0.5)
         host.controller.close(animated: false)
-        #expect(abs(host.collection.contentInset.bottom - baseInset) <= 0.5, "inset did not return to its base")
+        #expect(abs(host.collection.contentInset.bottom - baseInset) <= 0.5)
+    }
+
+    @Test("Flipping order closes a deep group and brings the new first card just below the bar")
+    func orderFlipEscapesDeepGroup() async throws {
+        let host = try await ChannelHost.make(count: 40)
+        defer { host.close() }
+        let layout = host.collection.collectionViewLayout
+        host.collection.scrollToItem(at: IndexPath(item: 20, section: 1), at: .top, animated: false)
+        try await host.settle()
+        try host.card(21).onCardTap?()
+        try await host.settle()
+        #expect(host.controller.selectedID == host.url(21))
+        host.channel.flipOrder()
+        try await host.settle()
+        #expect(host.controller.selectedID == nil)
+        #expect(host.group.isHidden)
+        #expect(host.channel.displayedEpisodes.first?.enclosureUrl == host.url(39))
+        let first = try host.card(0)
+        let bar = try #require(host.channel.view.subviews.compactMap { $0 as? ChannelCompactBar }.first)
+        #expect(abs(first.frame.minY - host.collection.contentOffset.y - bar.frame.maxY) < 1)
+        let visibleCards = host.collection.visibleCells.compactMap { $0 as? EpisodeCardCell }
+            .filter { $0.frame.maxY - host.collection.contentOffset.y > bar.frame.maxY }
+        #expect(visibleCards.min { $0.frame.minY < $1.frame.minY } === first)
+        #expect(host.collection.collectionViewLayout === layout)
+    }
+
+    @Test("The order control is a one-tap toggle labelled with its current order")
+    func orderControl() async throws {
+        let host = try await ChannelHost.make(count: 4)
+        defer { host.close() }
+        let tools = try #require(host.collection.cellForItem(at: IndexPath(item: 1, section: 0)) as? ChannelToolsCell)
+        let button = try #require(Self.descendants(tools).compactMap { $0 as? UIButton }
+            .first { $0.accessibilityIdentifier == "channel-order" })
+        #expect(button.configuration?.title == "Newest first")
+        #expect(button.menu == nil)
+        button.sendActions(for: .touchUpInside)
+        try await host.settle()
+        #expect(button.configuration?.title == "Oldest first")
+        #expect(host.channel.displayedEpisodes.first?.enclosureUrl == host.url(3))
+    }
+
+    @Test("Description expansion keeps its top and the open group identity while moving cards below")
+    func descriptionExpansion() async throws {
+        let host = try await ChannelHost.make(count: 10, description: String(repeating: "A show description. ", count: 45))
+        defer { host.close() }
+        try host.card(0).onCardTap?()
+        try await host.settle()
+        host.collection.setContentOffset(CGPoint(x: 0, y: -host.collection.contentInset.top), animated: false)
+        try await host.settle()
+        let header = try #require(host.collection.cellForItem(at: IndexPath(item: 0, section: 0)) as? ChannelHeaderCell)
+        let text = header.descriptionText
+        #expect(text.accessibilityIdentifier == "channel-description")
+        #expect(text.accessibilityValue == String(localized: "Collapsed"))
+        let top = text.convert(.zero, to: host.channel.view).y
+        let oldHeight = header.bounds.height
+        text.handleTap()
+        #expect(text.isExpanded)
+        #expect(text.accessibilityValue == String(localized: "Expanded"))
+        #expect(host.controller.selectedID == host.url(0))
+        #expect(abs(text.convert(.zero, to: host.channel.view).y - top) < 1)
+        try await host.settle()
+        #expect(header.bounds.height > oldHeight)
+        #expect(text.layer.mask == nil)
+        text.handleTap()
+        try await host.settle()
+        #expect(!text.isExpanded)
+        #expect(text.accessibilityValue == String(localized: "Collapsed"))
+        #expect(abs(header.bounds.height - oldHeight) < 1)
+        #expect(abs(text.convert(.zero, to: host.channel.view).y - top) < 1)
     }
 
     // MARK: - Helpers
 
-    static func chip(in cell: EpisodeCardCell) -> UIView? {
-        descendants(cell).first { $0.accessibilityIdentifier == "episode-card-in-playlist" }
+    /// The Show meta line names the state in words, whether it draws the
+    /// label, only the icon, or nothing at a narrow width.
+    static func inPlaylistShown(in cell: EpisodeCardCell) -> Bool {
+        let title = descendants(cell).first { $0.accessibilityIdentifier == "episode-card-title" }
+        return title?.accessibilityValue?.contains("In playlist") == true
     }
 
     static func descendants(_ view: UIView) -> [UIView] {
@@ -219,7 +284,10 @@ final class ChannelHost {
         window.layoutIfNeeded()
     }
 
-    static func make(count: Int, inPlaylist: Set<Int> = []) async throws -> ChannelHost {
+    static func make(
+        count: Int, inPlaylist: Set<Int> = [], description: String? = nil,
+        seed: ((UIContext, [FeedEpisodeRow]) async throws -> Void)? = nil
+    ) async throws -> ChannelHost {
         let (context, directory) = try await ShowListTestContext.make()
         let rss = "https://example.invalid/\(UUID().uuidString).xml"
         let episodes = (0..<count).map { index in
@@ -234,9 +302,10 @@ final class ChannelHost {
                 playlistId: ChannelPlaylistLogic.defaultPlaylistID, index: 0
             )
         }
+        try await seed?(context, episodes)
         // Seed the session store so the page reuses a loaded model (no fetch).
         let entry = ChannelSessionStore.shared.entry(
-            context: context, rssFeedURL: rss, seed: SubscriptionRow(rssFeedUrl: rss, title: "Test show")
+            context: context, rssFeedURL: rss, seed: SubscriptionRow(rssFeedUrl: rss, title: "Test show", description: description)
         )
         entry.model.loadForTests(episodes: episodes)
         let host = ChannelHost(context: context, rssFeedURL: rss, directory: directory)
@@ -247,9 +316,9 @@ final class ChannelHost {
 
     func url(_ index: Int) -> String { "\(rssFeedURL)/\(index).mp3" }
 
-    /// Episode `index` sits at item `index + 1` (item 0 is the order row).
+    /// Episode rows occupy their own section; header and tools are in section 0.
     func card(_ index: Int) throws -> EpisodeCardCell {
-        try #require(collection.cellForItem(at: IndexPath(item: index + 1, section: 0)) as? EpisodeCardCell)
+        try #require(collection.cellForItem(at: IndexPath(item: index, section: 1)) as? EpisodeCardCell)
     }
 
     func settle() async throws {
