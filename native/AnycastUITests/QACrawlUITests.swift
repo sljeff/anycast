@@ -1143,7 +1143,8 @@ final class QACrawlUITests: XCTestCase {
         // Poll up to 30 s: the episode list itself arrives via live fetch.
         var cellsSeen = false
         for tick in 0..<60 {
-            if app.collectionViews.cells.count > 1 {
+            // The header and tools now occupy the first two in-flow cells.
+            if app.collectionViews.cells.count > 2 {
                 cellsSeen = true
                 print("[desc-check] cards visible after ~\(tick * 500) ms")
                 break

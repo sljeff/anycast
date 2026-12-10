@@ -3,6 +3,16 @@ import GRDB
 
 // MARK: - Playlist + queue episodes
 
+/// Saved listening progress of one episode (playlistEpisode.playedDuration).
+public struct PlayedProgress: Equatable, Sendable {
+    public var playedMilliseconds: Int64
+    public var durationMilliseconds: Int64?
+    public init(playedMilliseconds: Int64, durationMilliseconds: Int64?) {
+        self.playedMilliseconds = playedMilliseconds
+        self.durationMilliseconds = durationMilliseconds
+    }
+}
+
 public struct PlaylistRepository: Sendable {
     let database: AppDatabase
     init(database: AppDatabase) { self.database = database }
@@ -54,6 +64,38 @@ public struct PlaylistRepository: Sendable {
                 members.formUnion(found)
             }
             return members
+        }
+    }
+
+    /// Saved listening progress per enclosure URL, in one batched read: only
+    /// rows with a positive `playedDuration`. An episode stored in several
+    /// playlists reports its furthest position.
+    @concurrent
+    public func playedProgress(forURLs urls: [String]) async throws -> [String: PlayedProgress] {
+        guard !urls.isEmpty else { return [:] }
+        return try await database.queue.read { db in
+            var result: [String: PlayedProgress] = [:]
+            for chunk in urls.chunked(maxLength: 500) {
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT enclosureUrl, playedDuration, duration FROM playlistEpisode
+                    WHERE playedDuration > 0 AND enclosureUrl IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(chunk)
+                )
+                for row in rows {
+                    guard let url = row["enclosureUrl"] as String?,
+                          let played = row["playedDuration"] as Int64? else { continue }
+                    let progress = PlayedProgress(
+                        playedMilliseconds: played, durationMilliseconds: row["duration"] as Int64?
+                    )
+                    if let existing = result[url], existing.playedMilliseconds >= played { continue }
+                    result[url] = progress
+                }
+            }
+            return result
         }
     }
 

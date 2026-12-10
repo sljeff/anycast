@@ -88,6 +88,10 @@ struct EpisodeCardContent {
         case playing
     }
     var nowPlaying: NowPlaying = .none
+
+    /// Show cards: the meta line's relationship states. Nil = the card has
+    /// only `rightText` (and `inPlaylist`) to say.
+    var showMeta: ShowMeta?
 }
 
 /// Shared covered episode card. The list owns its action group; this cell
@@ -165,8 +169,11 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
 
     private let actionSpacer = UIView()
     private var actionGapConstraint: NSLayoutConstraint!
-    private let playlistChip = CapsuleView()
-    private let playlistChipLabel = UILabel()
+    /// Show cards: the whole relationship line (date, time left, states) as
+    /// one attributed single line.
+    private let showMetaLabel = UILabel()
+    private var showMeta = ShowMeta()
+    private var showMetaKey: ShowMetaKey?
     private let metaSpacer = UIView()
     private var showMetaHeightConstraint: NSLayoutConstraint!
     private var timeWidthConstraint: NSLayoutConstraint!
@@ -233,6 +240,8 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         titleLabel.textColor = TypographyV2.emphasis.color
         rightTextLabel.textColor = TypographyV2.meta.color
         applyLayout(content.layout)
+        // Reused or reconfigured cards never keep the previous line.
+        showMetaKey = nil
 
         titleText = content.title
         applyTitle()
@@ -240,8 +249,6 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         channelLabel.isHidden = !content.showsChannel
         rightTextLabel.text = content.rightText
         rightTextLabel.isHidden = content.rightText.isEmpty
-
-        playlistChip.isHidden = content.layout != .show || !content.inPlaylist
 
         if content.layout != .standard {
             // No description line, so nothing to resolve: its late arrival
@@ -294,9 +301,21 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
 
         showsProgress = content.showsProgress
         applyProgress(content.progressFraction)
+        // The Show line's content is set BEFORE the marker state is applied,
+        // so applying it never draws the previous episode's line.
+        if content.layout == .show {
+            showMeta = content.showMeta ?? ShowMeta(dateText: content.rightText, inPlaylist: content.inPlaylist)
+            showMetaKey = nil
+        }
         applyNowPlaying(content.nowPlaying)
 
         configureDownload(content.downloadDisplay)
+
+        if content.layout == .show {
+            // Not part of the Show row: the date and time live in showMetaLabel.
+            rightTextLabel.isHidden = true
+            renderShowMeta()
+        }
     }
 
     var actionGap: CGFloat { actionGapConstraint.constant }
@@ -355,6 +374,9 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         let compact = new != .standard
         let rowHeight = playlist ? Self.playlistRowHeight : (new == .show ? Self.showRowHeight : Self.cardRowHeight)
         showMetaHeightConstraint.isActive = new == .show
+        // The Show line is one label that names the marker itself.
+        nowPlayingMarker.isAccessibilityElement = new != .show
+        if new != .show { titleLabel.accessibilityValue = nil }
         timeWidthConstraint.isActive = new != .show
         plateHeightConstraint.constant = rowHeight
         plateMinHeightConstraint.constant = rowHeight
@@ -405,7 +427,8 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
                 nowPlayingMarker, progressMeter, rightTextLabel, separatorLabel, channelLabel, downloadSlot,
             ]
         } else if layout == .show {
-            order = [channelLabel, separatorLabel, rightTextLabel, metaSpacer, playlistChip]
+            order = [nowPlayingMarker, channelLabel, separatorLabel, showMetaLabel, metaSpacer]
+            showMetaLabel.isHidden = false
         } else {
             order = [channelLabel, downloadSlot, separatorLabel, progressMeter, rightTextLabel]
         }
@@ -428,6 +451,54 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         titleLabel.attributedText = NSAttributedString(string: titleText, attributes: attributes)
     }
 
+    // MARK: - Show meta line
+
+    private struct ShowMetaKey: Equatable {
+        var width: CGFloat
+        var category: UIContentSizeCategory
+        var meta: ShowMeta
+        var nowPlaying: EpisodeCardContent.NowPlaying
+        var channelShown: Bool
+    }
+
+    /// Draws the Show line for the text column's width: the fit decides what
+    /// the single line keeps (date and now-playing marker are never dropped).
+    /// A layout pass at an unchanged width, size category and content is a
+    /// no-op; the fit result itself is cached across cells.
+    private func renderShowMeta() {
+        guard layout == .show else { return }
+        // From the cell's own width: the stack's frames are applied after
+        // this cell's layoutSubviews, so the text column still reads stale.
+        let columnWidth = max(0, bounds.width - abs(coverLeadingConstraint.constant)
+            - coverWidthConstraint.constant - Spacing.gap - abs(textTrailingConstraint.constant))
+        let key = ShowMetaKey(
+            width: columnWidth, category: traitCollection.preferredContentSizeCategory, meta: showMeta,
+            nowPlaying: nowPlayingState, channelShown: !channelLabel.isHidden
+        )
+        guard key != showMetaKey else { return }
+        showMetaKey = key
+
+        var available: CGFloat?
+        if columnWidth > 0 {
+            var reserved: CGFloat = 0
+            if nowPlayingState != .none {
+                reserved += nowPlayingMarker.intrinsicContentSize.width + metaRow.spacing
+            }
+            if !channelLabel.isHidden {
+                // The show name (Search results) yields to the line, up to 45%.
+                reserved += min(channelLabel.intrinsicContentSize.width, columnWidth * 0.45)
+                    + separatorLabel.intrinsicContentSize.width + metaRow.spacing * 2
+            }
+            available = columnWidth - reserved
+        }
+        let line = ShowMetaComposer.line(meta: showMeta, available: available, traits: traitCollection)
+        showMetaLabel.attributedText = line
+        // The states are spoken with the card (title element), not as a
+        // separate meta element.
+        titleLabel.accessibilityValue = showMeta.accessibilityLabel(nowPlaying: nowPlayingState != .none)
+        separatorLabel.isHidden = channelLabel.isHidden || line.length == 0
+    }
+
     // MARK: - Now playing
 
     /// Marker state push for playlist cards. Playback ticks never come here
@@ -443,6 +514,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         nowPlayingState = state
         nowPlayingMarker.isHidden = state == .none
         refreshMarkerEffect()
+        if layout == .show { renderShowMeta() }
     }
 
     /// Reduce Motion keeps the glyph still. Symbol effects stop when the
@@ -476,10 +548,10 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         coverView.kf.cancelDownloadTask()
         coverView.image = nil
         renderedCoverURL = nil
-        for view in [coverView, titleLabel, rightTextLabel] { view.alpha = 0 }
+        for view in [coverView, titleLabel, rightTextLabel, showMetaLabel] { view.alpha = 0 }
         let overlay = skeletonView ?? cardContainer.installSkeletonOverlay()
         skeletonView = overlay
-        overlay.shapes = [.cover(coverView), .lines(titleLabel, [1, 0.6]), .lines(rightTextLabel, [1])]
+        overlay.shapes = [.cover(coverView), .lines(titleLabel, [1, 0.6]), .lines(showMetaLabel, [1])]
         overlay.isHidden = false
         overlay.setNeedsLayout()
         contentView.isUserInteractionEnabled = false
@@ -494,13 +566,14 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
     /// Real content takes the card back from the skeleton.
     private func endSkeleton() {
         skeletonView?.isHidden = true
-        for view in [coverView, titleLabel, rightTextLabel] { view.alpha = 1 }
+        for view in [coverView, titleLabel, rightTextLabel, showMetaLabel] { view.alpha = 1 }
     }
 
     /// The skeleton's blocks follow the real views' frames, so they refresh
     /// after this card's own layout.
     override func layoutSubviews() {
         super.layoutSubviews()
+        if layout == .show { renderShowMeta() }
         if let skeletonView, !skeletonView.isHidden {
             contentView.layoutIfNeeded()
             skeletonView.refreshBlocks()
@@ -531,6 +604,9 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         updateCardStroke()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
             self.updateCardStroke()
+            // The meter and icons are images baked for one appearance.
+            self.showMetaKey = nil
+            self.renderShowMeta()
         }
         cardContainer.layer.cornerRadius = Radius.largeCard
         cardContainer.layer.cornerCurve = .continuous
@@ -569,6 +645,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         // The card action for VoiceOver (sighted users tap the whole card);
         // strip-less lists also hang the menu actions off it below.
         titleLabel.isAccessibilityElement = true
+        titleLabel.accessibilityIdentifier = "episode-card-title"
         titleLabel.accessibilityTraits = [.button]
         titleLabel.onActivate = { [weak self] in self?.onCardTap?() }
 
@@ -686,23 +763,18 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         timeWidthConstraint = rightTextLabel.widthAnchor.constraint(
             lessThanOrEqualTo: textColumn.widthAnchor, multiplier: 0.5)
         timeWidthConstraint.isActive = true
-        playlistChip.backgroundColor = AnycastColor.sandAlpha3
-        playlistChip.isHidden = true
-        playlistChip.accessibilityIdentifier = "episode-card-in-playlist"
-        playlistChipLabel.text = "In playlist"
-        playlistChipLabel.font = .systemFont(ofSize: 13)
-        playlistChipLabel.textColor = Theme.onSurface
-        playlistChipLabel.translatesAutoresizingMaskIntoConstraints = false
-        playlistChip.addSubview(playlistChipLabel)
-        playlistChip.setContentCompressionResistancePriority(.required, for: .horizontal)
-        NSLayoutConstraint.activate([
-            playlistChip.heightAnchor.constraint(equalToConstant: 20),
-            playlistChipLabel.leadingAnchor.constraint(equalTo: playlistChip.leadingAnchor, constant: 6),
-            playlistChipLabel.trailingAnchor.constraint(equalTo: playlistChip.trailingAnchor, constant: -6),
-            playlistChipLabel.centerYAnchor.constraint(equalTo: playlistChip.centerYAnchor),
-        ])
+        // Show cards: one line, never wraps; the fit decides what it holds.
+        showMetaLabel.numberOfLines = 1
+        showMetaLabel.lineBreakMode = .byClipping
+        showMetaLabel.isAccessibilityElement = false // spoken on the title (card) element
+        showMetaLabel.accessibilityIdentifier = "episode-card-meta"
+        showMetaLabel.setContentHuggingPriority(.required, for: .horizontal)
+        // Above the show name's priority: the name yields, the fitted line keeps its width.
+        showMetaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: EpisodeCardCell, _) in
             cell.applyTitle()
+            cell.showMetaKey = nil
+            cell.renderShowMeta()
         }
         rightTextLabel.setContentHuggingPriority(.required, for: .horizontal)
         separatorLabel.setContentHuggingPriority(.required, for: .horizontal)

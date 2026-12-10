@@ -23,7 +23,11 @@ import UIKit
 /// - tapping a line reports it (the page seeks); the list itself never
 ///   scrolls for a tap, so the touched line stays put and only the
 ///   highlight moves;
-/// - long-pressing a line shows a context menu with a preview of the line.
+/// - long-pressing a line selects it: a thin frame with corner handles is
+///   drawn over it inside the scrolling content (the text never moves).
+///   While a line is selected a tap moves the frame (or clears it on the
+///   selected line / empty space) instead of seeking, and following pauses
+///   through the same detach the drag uses.
 final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
 
     // Dart _lyricStyle values (player.dart:981-986 over default1).
@@ -51,8 +55,27 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     var onTapLine: ((Int) -> Void)?
     /// Fires when following starts or stops (true = following).
     var onFollowingChanged: ((Bool) -> Void)?
-    /// Builds the long-press menu for a line; nil = no menu for that line.
-    var contextMenuProvider: ((Int) -> UIMenu?)?
+    /// Fires when the selected line changes: the new index, or nil when the
+    /// selection was cleared. A move from one line to another reports after
+    /// the frame has landed.
+    var onSelectionChanged: ((Int?) -> Void)?
+    /// VoiceOver actions of a line (the long-press menu's functions).
+    var lineActionsProvider: ((Int) -> [UIAccessibilityCustomAction])?
+    /// Fires when the user begins dragging the scroll view directly.
+    var onUserDragBegan: (() -> Void)?
+
+    /// Gap between the line's text and its selection frame.
+    static let selectionOutsetX: CGFloat = 8
+    static let selectionOutsetY: CGFloat = 6
+    private static let selectionMoveDuration: TimeInterval = 0.2
+    private static let longPressDuration: TimeInterval = 0.35
+
+    /// The selected line, nil when nothing is selected.
+    private(set) var selectedIndex: Int?
+    private let selectionFrame = TranscriptSelectionFrameView()
+    /// Whether following was on when the selection began; clearing the
+    /// selection resumes it.
+    private var followedBeforeSelection = false
 
     private(set) var lines: [LyricLine] = []
     /// Start times of the lines the user kept as moments; each gets the
@@ -77,6 +100,10 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     private var scrollAnimator: UIViewPropertyAnimator?
     /// The line a tap just jumped to, until a position tick confirms it.
     private var pendingJump: (index: Int, deadline: Date)?
+    /// Deferred line scroll when `scrollToLine` or `updateDocument` ran before
+    /// the collection view received a non-zero height.
+    private var pendingScroll: (line: Int, animated: Bool)?
+    private var findState = TranscriptFindState()
 
     var isFollowing: Bool { follow.mode == .following }
 
@@ -126,6 +153,19 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         addSubview(fadeHost)
         fadeHost.addSubview(collectionView)
 
+        selectionFrame.alpha = 0
+        selectionFrame.isHidden = true
+        selectionFrame.layer.zPosition = 10
+        collectionView.addSubview(selectionFrame)
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = Self.longPressDuration
+        collectionView.addGestureRecognizer(longPress)
+        // Empty space (between lines, blank spacer rows) clears the
+        // selection; taps on lines go through didSelectItemAt.
+        let emptyTap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyTap(_:)))
+        emptyTap.cancelsTouchesInView = false
+        collectionView.addGestureRecognizer(emptyTap)
+
         NSLayoutConstraint.activate([
             fadeHost.leadingAnchor.constraint(equalTo: leadingAnchor),
             fadeHost.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -140,14 +180,17 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         cellRegistration = UICollectionView.CellRegistration<LyricLineCell, Int> {
             [weak self] (cell: LyricLineCell, indexPath: IndexPath, _: Int) in
             guard let self else { return }
+            let line = self.lines[indexPath.item]
             cell.configure(
-                line: self.lines[indexPath.item],
+                line: line,
                 state: self.state(forLine: indexPath.item),
                 isActive: indexPath.item == self.activeIndex,
-                isKept: self.isKept(self.lines[indexPath.item]),
+                isKept: self.isKept(line),
+                highlight: self.findState.highlight(forLine: indexPath.item, line: line),
                 traits: self.traitCollection
             )
             cell.onActivate = { [weak self] in self?.onTapLine?(indexPath.item) }
+            cell.accessibilityCustomActions = self.lineActionsProvider?(indexPath.item) ?? []
         }
 
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
@@ -169,13 +212,44 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         fadeMask.frame = fadeHost.bounds.insetBy(dx: -(Self.keptBarOffset + Self.keptBarWidth), dy: 0)
         fadeMask.locations = [0, NSNumber(value: ramp), NSNumber(value: 1 - ramp), 1]
         CATransaction.commit()
+        if let pending = pendingScroll {
+            fadeHost.layoutIfNeeded()
+            if collectionView.bounds.height > 0 {
+                pendingScroll = nil
+                collectionView.layoutIfNeeded()
+                scrollToLineImmediate(pending.line, animated: pending.animated)
+            }
+        }
+        if !selectionFrame.isMoving { placeSelectionFrame() }
     }
 
     // MARK: - Document / progress
 
     /// Replaces the lines. Follows the active line when following; a
     /// detached list keeps its place (clamped to the new content).
-    func updateDocument(lines: [LyricLine], positionMilliseconds: Int = 0) {
+    func updateDocument(
+        lines: [LyricLine],
+        positionMilliseconds: Int = 0,
+        findState: TranscriptFindState? = nil
+    ) {
+        // Keep the user's selection across no-op reloads, async V2 word-payload
+        // hydration, or translation arrival on the same line; only clear when
+        // the document actually changed out from under the selected row.
+        if let selected = selectedIndex {
+            let previous = self.lines.indices.contains(selected) ? self.lines[selected] : nil
+            let replacement = lines.indices.contains(selected) ? lines[selected] : nil
+            let sameLine = previous != nil && replacement != nil
+                && previous?.startMilliseconds == replacement?.startMilliseconds
+                && previous?.text == replacement?.text
+            if !sameLine {
+                clearSelection(animated: false, scrollToNow: false)
+            }
+        }
+        if let findState {
+            self.findState = findState
+        } else if lines != self.lines {
+            self.findState.clear()
+        }
         self.lines = lines
         activeIndex = LyricDocument.activeLineIndex(lines: lines, positionMilliseconds: positionMilliseconds)
         activeSpoken = spokenCount(positionMilliseconds: positionMilliseconds)
@@ -184,11 +258,28 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
         if isFollowing {
+            pendingScroll = nil
             scrollToActiveLine(animated: false)
+        } else if let pending = pendingScroll, lines.indices.contains(pending.line) {
+            if collectionView.bounds.height > 0 {
+                pendingScroll = nil
+                scrollToLineImmediate(pending.line, animated: pending.animated)
+            }
         } else {
             let clamped = min(max(collectionView.contentOffset.y, 0), maxOffset)
             collectionView.setContentOffset(CGPoint(x: 0, y: clamped), animated: false)
         }
+        if selectedIndex != nil && !selectionFrame.isMoving {
+            placeSelectionFrame()
+        }
+    }
+
+    /// Updates in-page find highlights in place without invalidating cell
+    /// heights (fonts and paragraph metrics do not change).
+    func setFindState(_ state: TranscriptFindState) {
+        guard state != findState else { return }
+        findState = state
+        reconfigureVisibleCells()
     }
 
     /// `ever(positionData)` → `setProgress` (player.dart:1019-1021). The
@@ -229,27 +320,54 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         }
     }
 
-    /// Moves the highlight to a tapped line without scrolling: the touched
-    /// line stays exactly where it is and only the highlight changes.
-    func jump(toLine index: Int) {
+    /// Moves the highlight to `index`. Direct line taps keep `scrollsToAnchor`
+    /// false so the touched line stays exactly where it is; programmatic jumps
+    /// (such as AI citations) pass `scrollsToAnchor: true`.
+    func jump(toLine index: Int, scrollsToAnchor: Bool = false) {
         guard lines.indices.contains(index) else { return }
         pendingJump = (index, Date().addingTimeInterval(Self.jumpGraceSeconds))
-        guard index != activeIndex else { return }
-        activeIndex = index
-        activeSpoken = 0
-        reconfigureVisibleCells()
-        layout.invalidateLayout()
+        if index != activeIndex {
+            activeIndex = index
+            activeSpoken = 0
+            reconfigureVisibleCells()
+            layout.invalidateLayout()
+            collectionView.layoutIfNeeded()
+        }
+        if scrollsToAnchor {
+            scrollToLine(index, animated: true)
+        }
+    }
+
+    /// Enters detached (non-following) mode without requiring a user drag.
+    func detachFollowing() {
+        pendingScroll = nil
+        setFollow(.dragBegan)
+    }
+
+    /// Scrolls `index` onto the 0.3 viewport anchor without changing
+    /// `activeIndex` or seeking playback.
+    func scrollToLine(_ index: Int, animated: Bool) {
+        guard lines.indices.contains(index) else { return }
+        guard collectionView.bounds.height > 0 else {
+            pendingScroll = (index, animated)
+            return
+        }
+        pendingScroll = nil
         collectionView.layoutIfNeeded()
+        scrollToLineImmediate(index, animated: animated)
     }
 
     /// "Back to now": scrolls to the active line and resumes following.
     func returnToNow() {
+        pendingScroll = nil
+        if selectedIndex != nil { clearSelection(animated: true, restoreFollow: false, scrollToNow: false) }
         setFollow(.backToNowRequested)
         scrollToActiveLine(animated: true)
     }
 
     /// A fresh document starts out following again.
     func resetFollowing() {
+        pendingScroll = nil
         setFollow(.backToNowRequested)
     }
 
@@ -273,26 +391,120 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
-        onTapLine?(indexPath.item)
+        let index = indexPath.item
+        guard selectedIndex != nil else {
+            onTapLine?(index)
+            return
+        }
+        // While a line is selected a tap edits the selection, never seeks.
+        if index == selectedIndex || !isSelectable(index) {
+            clearSelection()
+        } else {
+            select(index)
+        }
     }
 
-    func collectionView(
-        _ collectionView: UICollectionView,
-        contextMenuConfigurationForItemAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        let index = indexPath.item
-        guard lines.indices.contains(index),
-              !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let menu = contextMenuProvider?(index)
-        else { return nil }
-        let line = lines[index]
-        let width = bounds.width - Self.horizontalPadding * 2
-        return UIContextMenuConfiguration(
-            identifier: indexPath as NSCopying,
-            previewProvider: { LyricLinePreviewViewController(line: line, width: width) },
-            actionProvider: { _ in menu }
-        )
+    // MARK: - Selection
+
+    private func isSelectable(_ index: Int) -> Bool {
+        lines.indices.contains(index)
+            && !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began,
+              let indexPath = collectionView.indexPathForItem(at: recognizer.location(in: collectionView)),
+              isSelectable(indexPath.item), indexPath.item != selectedIndex
+        else { return }
+        Haptics.tap()
+        select(indexPath.item)
+    }
+
+    @objc private func handleEmptyTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended, selectedIndex != nil,
+              collectionView.indexPathForItem(at: recognizer.location(in: collectionView)) == nil
+        else { return }
+        clearSelection()
+    }
+
+    private func selectionRect(for index: Int) -> CGRect? {
+        layout.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
+            .insetBy(dx: -Self.selectionOutsetX, dy: -Self.selectionOutsetY)
+    }
+
+    private func placeSelectionFrame() {
+        guard let index = selectedIndex, let rect = selectionRect(for: index) else { return }
+        selectionFrame.frame = rect
+    }
+
+    /// Selects `index`: the first selection fades the frame in and pauses
+    /// following; a later one moves the frame (no overshoot).
+    func select(_ index: Int) {
+        guard let rect = selectionRect(for: index) else { return }
+        let wasSelected = selectedIndex != nil
+        selectedIndex = index
+        if !wasSelected {
+            followedBeforeSelection = isFollowing
+            setFollow(.dragBegan)
+            selectionFrame.layer.removeAllAnimations()
+            selectionFrame.isHidden = false
+            selectionFrame.frame = rect
+            selectionFrame.layoutIfNeeded()
+            UIView.animate(withDuration: Motion.quick) { self.selectionFrame.alpha = 1 }
+            onSelectionChanged?(index)
+            return
+        }
+        selectionFrame.isMoving = true
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.selectionFrame.isMoving = false
+            if self.selectedIndex == index { self.onSelectionChanged?(index) }
+        }
+        if Motion.reduceMotion {
+            UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 0 }) { _ in
+                self.selectionFrame.frame = rect
+                self.selectionFrame.layoutIfNeeded()
+                UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 1 }) { _ in
+                    finish()
+                }
+            }
+        } else {
+            UIView.animate(
+                withDuration: Self.selectionMoveDuration, delay: 0, options: [.curveEaseOut, .beginFromCurrentState],
+                animations: {
+                    self.selectionFrame.frame = rect
+                    self.selectionFrame.layoutIfNeeded()
+                },
+                completion: { _ in finish() }
+            )
+        }
+    }
+
+    /// Drops the selection. Following resumes when it was on before the
+    /// selection began.
+    func clearSelection(
+        animated: Bool = true, restoreFollow: Bool = true, scrollToNow: Bool = true
+    ) {
+        guard selectedIndex != nil else { return }
+        selectedIndex = nil
+        selectionFrame.isMoving = false
+        selectionFrame.layer.removeAllAnimations()
+        let hide = { [selectionFrame] in
+            selectionFrame.alpha = 0
+            selectionFrame.isHidden = true
+        }
+        if animated, window != nil {
+            UIView.animate(withDuration: Motion.quick, animations: { self.selectionFrame.alpha = 0 }) { _ in
+                if self.selectedIndex == nil { hide() }
+            }
+        } else {
+            hide()
+        }
+        onSelectionChanged?(nil)
+        if restoreFollow, followedBeforeSelection {
+            setFollow(.backToNowRequested)
+            if scrollToNow { scrollToActiveLine(animated: animated) }
+        }
     }
 
     // MARK: - UIScrollViewDelegate (drag detaches)
@@ -302,12 +514,14 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         // running animator where it currently is and cancel the collection
         // view's residual scrolling, so the drag starts from under the
         // finger instead of fighting the animator.
+        pendingScroll = nil
         if scrollAnimator?.state == .active {
             scrollAnimator?.stopAnimation(true)
             scrollAnimator?.finishAnimation(at: .current)
         }
         scrollAnimator = nil
         scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        onUserDragBegan?()
         setFollow(.dragBegan)
     }
 
@@ -316,9 +530,13 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// Put the active line on the 0.3 anchor. Duration ladder from
     /// default1 `scrollDurations` (240 / 500 ms) on easeOutCubic.
     private func scrollToActiveLine(animated: Bool) {
-        guard collectionView.bounds.height > 0 else { return }
+        scrollToLineImmediate(activeIndex, animated: animated)
+    }
+
+    private func scrollToLineImmediate(_ index: Int, animated: Bool) {
+        guard lines.indices.contains(index), collectionView.bounds.height > 0 else { return }
         let target = layout.targetOffset(
-            forLine: activeIndex, viewportHeight: collectionView.bounds.height
+            forLine: index, viewportHeight: collectionView.bounds.height
         )
         applyOffset(target, animated: animated)
     }
@@ -389,10 +607,12 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         guard lines.indices.contains(activeIndex),
               let cell = collectionView.cellForItem(at: IndexPath(item: activeIndex, section: 0)) as? LyricLineCell
         else { return }
+        let line = lines[activeIndex]
         cell.configure(
-            line: lines[activeIndex], state: state(forLine: activeIndex),
+            line: line, state: state(forLine: activeIndex),
             isActive: true,
-            isKept: isKept(lines[activeIndex]),
+            isKept: isKept(line),
+            highlight: findState.highlight(forLine: activeIndex, line: line),
             traits: traitCollection
         )
     }
@@ -410,6 +630,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
         scrollToActiveLine(animated: false)
+        placeSelectionFrame()
     }
 
     deinit {
@@ -483,11 +704,12 @@ final class LyricLineCell: UICollectionViewCell {
         state: LyricsTextStyling.LineState,
         isActive: Bool,
         isKept: Bool = false,
+        highlight: TranscriptLineHighlight? = nil,
         traits: UITraitCollection?
     ) {
         keptBar.isHidden = !isKept
         label.attributedText = LyricsTextStyling.attributedText(
-            for: line, state: state, traits: traits
+            for: line, state: state, highlight: highlight, traits: traits
         )
         accessibilityLabel = [line.text, line.translation ?? ""]
             .filter { !$0.isEmpty }
@@ -516,6 +738,10 @@ enum LyricsTextStyling {
     static let spokenAlpha: CGFloat = 0.42
     static let upcomingAlpha: CGFloat = 0.30
     static let activeRestAlpha: CGFloat = 0.5
+    static let currentMatchLineAlpha: CGFloat = 0.78
+    static let currentMatchTranslationAlpha: CGFloat = 0.68
+    static let matchHighlightAlpha: CGFloat = 0.20
+    static let currentMatchHighlightAlpha: CGFloat = 0.40
 
     private static let lineStyle = TypographyV2.Style(
         size: 22, lineHeight: 28, weight: .bold, color: Theme.playerText, scalingTextStyle: .title2
@@ -524,6 +750,7 @@ enum LyricsTextStyling {
     static func attributedText(
         for line: LyricLine,
         state: LineState,
+        highlight: TranscriptLineHighlight? = nil,
         traits: UITraitCollection?
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
@@ -539,15 +766,20 @@ enum LyricsTextStyling {
             ])
         }
 
+        let isFocusedMatch = highlight?.isCurrentMatch == true
         let attributed = NSMutableAttributedString()
         let translationColor: UIColor
         switch state {
         case .spoken:
-            attributed.append(main(line.text, spokenAlpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(spokenAlpha)
+            let alpha = isFocusedMatch ? currentMatchLineAlpha : spokenAlpha
+            let tlAlpha = isFocusedMatch ? currentMatchTranslationAlpha : spokenAlpha
+            attributed.append(main(line.text, alpha))
+            translationColor = Theme.playerSecondary.withAlphaComponent(tlAlpha)
         case .upcoming:
-            attributed.append(main(line.text, upcomingAlpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(upcomingAlpha)
+            let alpha = isFocusedMatch ? currentMatchLineAlpha : upcomingAlpha
+            let tlAlpha = isFocusedMatch ? currentMatchTranslationAlpha : upcomingAlpha
+            attributed.append(main(line.text, alpha))
+            translationColor = Theme.playerSecondary.withAlphaComponent(tlAlpha)
         case .active(let spoken):
             let characters = Array(line.text)
             let cut = min(max(spoken, 0), characters.count)
@@ -563,6 +795,44 @@ enum LyricsTextStyling {
             ]
             attributed.append(NSAttributedString(string: "\n", attributes: translationAttributes))
             attributed.append(NSAttributedString(string: translation, attributes: translationAttributes))
+        }
+        if let highlight {
+            let backgroundAlpha = highlight.isCurrentMatch
+                ? currentMatchHighlightAlpha
+                : matchHighlightAlpha
+            let backgroundColor = Theme.primary.withAlphaComponent(backgroundAlpha)
+            let isActiveLine: Bool
+            if case .active = state { isActiveLine = true } else { isActiveLine = false }
+            // Preserve the V2 word-level spoken/unspoken foreground alpha split on
+            // the active line instead of flattening matched words to full alpha.
+            let textHighlightAttributes: [NSAttributedString.Key: Any] = isActiveLine
+                ? [.backgroundColor: backgroundColor]
+                : [.foregroundColor: Theme.playerText, .backgroundColor: backgroundColor]
+            let translationHighlightAttributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: Theme.playerText,
+                .backgroundColor: backgroundColor,
+            ]
+            let textUTF16Length = (line.text as NSString).length
+            for nsRange in highlight.textRanges
+            where nsRange.location != NSNotFound && nsRange.length > 0 && NSMaxRange(nsRange) <= textUTF16Length {
+                if NSMaxRange(nsRange) <= attributed.length {
+                    attributed.addAttributes(textHighlightAttributes, range: nsRange)
+                }
+            }
+            if let translation = line.translation, !translation.isEmpty {
+                let translationUTF16Length = (translation as NSString).length
+                let translationOffset = textUTF16Length + 1
+                for localRange in highlight.translationRanges
+                where localRange.location != NSNotFound && localRange.length > 0 && NSMaxRange(localRange) <= translationUTF16Length {
+                    let nsRange = NSRange(
+                        location: translationOffset + localRange.location,
+                        length: localRange.length
+                    )
+                    if NSMaxRange(nsRange) <= attributed.length {
+                        attributed.addAttributes(translationHighlightAttributes, range: nsRange)
+                    }
+                }
+            }
         }
         return attributed
     }
@@ -662,59 +932,43 @@ final class LyricsLinearLayout: UICollectionViewLayout {
     }
 }
 
-// MARK: - Long-press preview
+// MARK: - Selection frame
 
-/// The context-menu preview of one line: its timestamp in Meta over the
-/// line text (and translation), on the player surface.
-final class LyricLinePreviewViewController: UIViewController {
+/// The selected line's frame: a thin outline with a small square handle on
+/// each corner. Drawn over the line inside the scrolling content.
+final class TranscriptSelectionFrameView: UIView {
 
-    private let line: LyricLine
-    private let width: CGFloat
+    private static let handleSide: CGFloat = 6
+    private static let radius: CGFloat = 6
+    private let handles = (0..<4).map { _ in UIView() }
+    /// True while the owner animates the frame to another line.
+    var isMoving = false
 
-    init(line: LyricLine, width: CGFloat) {
-        self.line = line
-        self.width = max(width, 1)
-        super.init(nibName: nil, bundle: nil)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        layer.borderWidth = Spacing.hairline
+        layer.borderColor = Theme.playerText.withAlphaComponent(0.5).cgColor
+        layer.cornerRadius = Self.radius
+        layer.cornerCurve = .continuous
+        for handle in handles {
+            handle.backgroundColor = Theme.playerText.withAlphaComponent(0.9)
+            handle.bounds = CGRect(x: 0, y: 0, width: Self.handleSide, height: Self.handleSide)
+            addSubview(handle)
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        overrideUserInterfaceStyle = .dark
-        view.backgroundColor = Theme.playerBackground
-
-        let timeLabel = UILabel()
-        timeLabel.font = TypographyV2.meta.font()
-        timeLabel.textColor = Theme.playerSecondary
-        timeLabel.text = LyricsTimestamp.string(milliseconds: line.startMilliseconds)
-
-        let textLabel = UILabel()
-        textLabel.numberOfLines = 0
-        textLabel.attributedText = LyricsTextStyling.attributedText(
-            for: line, state: .active(spokenCharacters: line.text.count), traits: traitCollection
-        )
-
-        let stack = UIStackView(arrangedSubviews: [timeLabel, textLabel])
-        stack.axis = .vertical
-        stack.spacing = Spacing.xs
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        let inset = Spacing.gap
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: inset),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -inset),
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: inset),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -inset),
-        ])
-
-        let fitting = view.systemLayoutSizeFitting(
-            CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
-            withHorizontalFittingPriority: .required,
-            verticalFittingPriority: .fittingSizeLevel
-        )
-        preferredContentSize = CGSize(width: width, height: fitting.height)
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let corners = [
+            CGPoint(x: 0, y: 0), CGPoint(x: bounds.width, y: 0),
+            CGPoint(x: 0, y: bounds.height), CGPoint(x: bounds.width, y: bounds.height),
+        ]
+        for (handle, corner) in zip(handles, corners) { handle.center = corner }
     }
 }
 

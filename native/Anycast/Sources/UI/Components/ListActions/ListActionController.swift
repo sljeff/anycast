@@ -24,6 +24,9 @@ final class ListActionController {
     var onMotionStateChange: ((Bool) -> Void)?
     /// Refresh live overlays after configure has installed the selected items.
     var onGroupUpdate: (() -> Void)?
+    /// Stable identities for non-actionable cells that participate only in FLIP.
+    var flipIDAt: ((IndexPath) -> String?)?
+    var onFlip: ((String, CGFloat) -> Void)?
     /// Diagnostic for reviewer validation on each supported layout. We cannot
     /// assume compositional targeted invalidation always remeasures a spacer.
     private(set) var lastRemeasureUsedGlobalInvalidation = false
@@ -45,6 +48,7 @@ final class ListActionController {
     private enum ViewKey: Hashable {
         case item(String)
         case passive(ObjectIdentifier)
+        case decoration(String)
         case supplementary(String, IndexPath)
         case group
     }
@@ -141,7 +145,12 @@ final class ListActionController {
 
     /// Reloads, insertions and external reshapes preserve the group anchor. A
     /// vanished selection closes here; performLeave is the explicit fill path.
-    func itemsDidChange(preservingItem id: String? = nil, apply: () -> Void) {
+    func itemsDidChange(preservingItem id: String? = nil, preservingContentOffset: Bool = false, apply: () -> Void) {
+        // Inline header expansion keeps the text top fixed while rows move below it.
+        if preservingContentOffset {
+            transition(anchor: .none, preservingContentOffset: true, mutation: apply)
+            return
+        }
         // Inbox also preserves its first surviving visible card on a silent
         // refresh with no group open. Other owners keep the default behavior.
         if selectedID == nil, let id, let view = visibleViews()[.item(id)] {
@@ -162,6 +171,7 @@ final class ListActionController {
         anchorID: String? = nil,
         opening: Bool = false,
         animated: Bool = true,
+        preservingContentOffset: Bool = false,
         growFrom: CGFloat? = nil,
         completion: (() -> Void)? = nil,
         mutation: () -> Void
@@ -209,7 +219,7 @@ final class ListActionController {
                 let safe = safeArea()
                 let insets = collectionView.adjustedContentInset
                 let offset = ListActionPlanner.targetOffset(
-                    selectedCardFrame: selectedID.flatMap(cardFrame), anchor: anchor,
+                    selectedCardFrame: preservingContentOffset ? nil : selectedID.flatMap(cardFrame), anchor: anchor,
                     anchorItemFrame: anchorID.flatMap(cardFrame), currentOffset: oldOffset,
                     viewportHeight: collectionView.bounds.height, topSafe: safe.top, bottomSafe: safe.bottom,
                     contentHeight: collectionView.contentSize.height,
@@ -249,7 +259,9 @@ final class ListActionController {
                 guard let previousY = origins[key] else { continue }
                 // Read the final MODEL frame here. The presentation tree can
                 // still contain the pre-layout frame until this turn commits.
-                flip(view, from: previousY - (view.frame.minY - collectionView.contentOffset.y))
+                let delta = previousY - (view.frame.minY - collectionView.contentOffset.y)
+                flip(view, from: delta)
+                if case .decoration(let id) = key { onFlip?(id, delta) }
             }
             if let growFrom, selectedID != nil { groupView.grow(from: growFrom) }
         }
@@ -357,7 +369,9 @@ final class ListActionController {
             guard let cell = collectionView.cellForItem(at: path) else { continue }
             // Inbox shelf/strip cells have no actionable ID, but must move
             // with the content. Object identity survives section index shifts.
-            let key = idAt(path).map(ViewKey.item) ?? .passive(ObjectIdentifier(cell))
+            let key = idAt(path).map(ViewKey.item)
+                ?? flipIDAt?(path).map(ViewKey.decoration)
+                ?? .passive(ObjectIdentifier(cell))
             result[key] = cell
         }
         // Discover custom supplementary kinds as well as standard headers and

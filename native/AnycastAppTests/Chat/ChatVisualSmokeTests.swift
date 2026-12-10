@@ -100,14 +100,15 @@ struct ChatVisualSmokeTests {
             episodeTitle: "Demo",
             enclosureURL: "demo://enclosure-draft",
             conversation: conversation,
-            draftQuestion: "About this line: \"hello\" ",
+            quote: "hello",
             currentLineProvider: { "the starter is the boss" }
         )
         controller.modalPresentationStyle = .fullScreen
         presenter.present(controller, animated: false)
         controller.loadViewIfNeeded()
 
-        #expect(controller.inputBar.text == "About this line: \"hello\" ")
+        #expect(controller.inputBar.quote == "hello")
+        #expect(controller.inputBar.text.isEmpty)
         #expect(conversation.messages.isEmpty, "a draft is not auto-sent")
 
         controller.sendExampleQuestion(ChatExamplePrompts.explainNow)
