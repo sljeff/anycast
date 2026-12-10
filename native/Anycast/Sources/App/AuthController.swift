@@ -66,13 +66,13 @@ final class AuthController {
 
     /// Token for @Sendable contexts — captures nothing, hops nothing: safe
     /// to reference directly from any closure.
-    nonisolated static func currentToken() async throws -> String? {
+    nonisolated static func currentToken(forcingRefresh: Bool = false) async throws -> String? {
         // Bool set-once at startup; the only possible race reads `false`
         // early, which degrades to the signed-out synthetic 401 — never a
         // crash, never a wrong token.
         guard configuredForTokenRequests else { return nil }
         guard let user = Auth.auth().currentUser else { return nil }
-        return try await user.getIDToken()
+        return try await user.getIDToken(forcingRefresh: forcingRefresh)
     }
 
     /// The Flutter line's `authStateChanges` equivalent (lib/states/user.dart):

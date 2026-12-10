@@ -32,11 +32,11 @@ struct L0DatabaseTests {
             }
             #expect(version == Schema.version, "\(bucket): user_version")
 
-            // lastPlayedAt is added on upgrade (NULL for existing rows) and
-            // is not part of the v4 golden dumps.
+            // Migration-added columns (v5 lastPlayedAt; v6 subtitle V2
+            // metadata) are not part of the frozen v4 golden dumps.
             let comparison = try await G15.compare(
                 database: database, goldenBucket: bucket, sandbox: sandbox,
-                ignoringColumns: ["lastPlayedAt"]
+                ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
             )
             if !comparison.mismatches.isEmpty {
                 Issue.record("\(bucket): \(comparison.mismatches.joined(separator: "; ").prefix(3000))")
@@ -164,7 +164,7 @@ struct L0DatabaseTests {
         // migration-added columns must be untouched (05 §2.1).
         let comparison = try await G15.compare(
             database: database, goldenBucket: "db_v3", sandbox: sandbox,
-            ignoringColumns: ["continuousPlaying", "lastPlayedAt"]
+            ignoringColumns: ["continuousPlaying", "lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
         )
         #expect(comparison.mismatches.isEmpty)
     }
@@ -258,7 +258,7 @@ struct L0DatabaseTests {
         defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
         let comparison = try await G15.compare(
             database: database, goldenBucket: "db_crashed", sandbox: sandbox,
-            ignoringColumns: ["lastPlayedAt"]
+            ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
         )
         #expect(comparison.mismatches.isEmpty)
     }

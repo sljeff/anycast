@@ -36,6 +36,7 @@ final class ChatBubbleView: UIView {
     /// The filled rounded bubble (clear for assistant replies).
     let bubble = UIView()
     private let textLabel = UILabel()
+    private let streamStatusLabel = UILabel()
     private let resendButton = UIButton(type: .system)
     private let jumpRow = UIStackView()
     private let stack = UIStackView()
@@ -86,6 +87,12 @@ final class ChatBubbleView: UIView {
         resendButton.isHidden = true
         resendButton.addAction(UIAction { [weak self] _ in self?.onResend?() }, for: .touchUpInside)
 
+        streamStatusLabel.font = TypographyV2.meta.font()
+        streamStatusLabel.adjustsFontForContentSizeCategory = true
+        streamStatusLabel.textColor = Theme.playerSecondary
+        streamStatusLabel.numberOfLines = 0
+        streamStatusLabel.isHidden = true
+
         stack.axis = .vertical
         stack.spacing = Metrics.resendGap
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -94,6 +101,7 @@ final class ChatBubbleView: UIView {
         jumpRow.isHidden = true
 
         stack.addArrangedSubview(bubble)
+        stack.addArrangedSubview(streamStatusLabel)
         stack.addArrangedSubview(jumpRow)
         stack.setCustomSpacing(Metrics.jumpTopGap, after: bubble)
         stack.addArrangedSubview(resendButton)
@@ -144,7 +152,15 @@ final class ChatBubbleView: UIView {
         bubble.alpha = isFailed ? Metrics.failedAlpha : 1
         resendButton.isHidden = !isFailed
         textLabel.text = message.text
-        configureJumps(isHuman ? [] : Array(EpisodeChapters.timestamps(in: message.text).prefix(Metrics.maxJumps)))
+        if case .truncated(let reason) = message.streamState {
+            streamStatusLabel.text = reason
+            streamStatusLabel.isHidden = false
+        } else {
+            streamStatusLabel.text = nil
+            streamStatusLabel.isHidden = true
+        }
+        let showJumps = !isHuman && message.streamState != .streaming
+        configureJumps(showJumps ? Array(EpisodeChapters.timestamps(in: message.text).prefix(Metrics.maxJumps)) : [])
         bubble.accessibilityLabel = "\(ChatConversation.displayName(for: message.author)): \(message.text)"
     }
 

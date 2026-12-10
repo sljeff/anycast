@@ -77,9 +77,17 @@ final class AppEnvironment {
     private func installUIContext(database: AppDatabase, stack: PlaybackStack) {
         let context = UIContext(
             database: database,
-            api: APIClient(client: HTTPClient(), tokenProvider: {
-                try await AuthController.currentToken()
-            }),
+            api: APIClient(
+                host: AppConfiguration.apiHost,
+                v2Host: AppConfiguration.v2APIHost,
+                client: HTTPClient(),
+                tokenProvider: {
+                    try await AuthController.currentToken(forcingRefresh: false)
+                },
+                forceRefreshTokenProvider: {
+                    try await AuthController.currentToken(forcingRefresh: true)
+                }
+            ),
             paths: paths,
             playback: stack.playback,
             cacheStore: stack.cacheStore,

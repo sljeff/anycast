@@ -28,15 +28,29 @@ public struct SubtitleRow: Codable, Sendable, Equatable, FetchableRecord, Persis
     public var language: String?
     /// Built by the creator, never written (always NULL in shipped data).
     public var summary: String?
+    /// Transcription engine identifier (e.g. `cohere-transcribe-2.0`); nil on legacy rows.
+    public var engine: String?
+    /// `"word"` or `"line"`; nil on legacy rows (treated as `"line"`).
+    public var granularity: String?
+    /// Schema version of the stored transcript payload (default 1).
+    public var payloadVersion: Int?
+    /// Relative filename inside the word-transcript store (`<sha256>.json.gz`).
+    public var wordPayloadPath: String?
 
     public init(id: Int64? = nil, enclosureUrl: String? = nil, status: String? = nil,
-                subtitle: String? = nil, language: String? = nil, summary: String? = nil) {
+                subtitle: String? = nil, language: String? = nil, summary: String? = nil,
+                engine: String? = nil, granularity: String? = nil,
+                payloadVersion: Int? = 1, wordPayloadPath: String? = nil) {
         self.id = id
         self.enclosureUrl = enclosureUrl
         self.status = status
         self.subtitle = subtitle
         self.language = language
         self.summary = summary
+        self.engine = engine
+        self.granularity = granularity
+        self.payloadVersion = payloadVersion
+        self.wordPayloadPath = wordPayloadPath
     }
 
     public var segments: [SubtitleSegment]? {

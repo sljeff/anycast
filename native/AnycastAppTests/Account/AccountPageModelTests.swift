@@ -103,10 +103,10 @@ struct AccountPageModelTests {
     @Test("Upgrade plate copy")
     func upgradePlateCopy() {
         #expect(AccountPageModel.upgradePlateTitle == "Anycast Plus")
-        #expect(AccountPageModel.upgradePlateSubtitle == "50 AI transcripts a month")
+        #expect(AccountPageModel.upgradePlateSubtitle == "100 AI transcripts a month")
         #expect(AccountPageModel.upgradePlateAction == "Upgrade")
-        #expect(AccountPageModel.upgradePlateSubtitle(tier: .signedOut, remaining: nil) == "50 AI transcripts a month")
-        #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 4) == "50 AI transcripts a month")
+        #expect(AccountPageModel.upgradePlateSubtitle(tier: .signedOut, remaining: nil) == "100 AI transcripts a month")
+        #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 4) == "100 AI transcripts a month")
         #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 0)
                 == "You've used all 10 free transcripts")
     }
@@ -162,7 +162,7 @@ struct AccountPageModelTests {
     @Test("Free plate upgrades; an unloaded Plus user never sees it")
     func plateFreeAndUnloaded() {
         let free = plate(isSubscribed: false, nil)
-        #expect(free.meta == "50 AI transcripts a month")
+        #expect(free.meta == "100 AI transcripts a month")
         #expect(free.actionTitle == "Upgrade")
         #expect(free.action == .upgrade)
         let spent = AccountPageModel.plate(isSubscribed: false, plus: nil, remaining: 0)
@@ -175,16 +175,21 @@ struct AccountPageModelTests {
 
     // MARK: - Usage
 
-    @Test("Usage: Plus pool of 50 resets monthly")
+    @Test("Usage: Plus pool of 100 resets monthly (and formats server reset_at when present)")
     func usagePlus() {
         let usage = AccountPageModel.usage(isSubscribed: true, remaining: 32)
-        #expect(usage.total == 50)
+        #expect(usage.total == 100)
         #expect(usage.left == 32)
-        #expect(usage.valueText == "32 of 50 left")
-        #expect(usage.fraction == 32.0 / 50.0)
+        #expect(usage.valueText == "32 of 100 left")
+        #expect(usage.fraction == 32.0 / 100.0)
         #expect(usage.note == "Resets monthly")
-        #expect(usage.accessibilityValue == "32 of 50 left")
+        #expect(usage.accessibilityValue == "32 of 100 left")
         #expect(usage.title == "AI transcripts")
+
+        let withReset = AccountPageModel.usage(
+            isSubscribed: true, remaining: 88, total: 100, resetAt: renewal, timeZone: utc
+        )
+        #expect(withReset.note == "Resets Oct 23, 2027")
     }
 
     @Test("Usage: free pool of 10 is a lifetime total")
@@ -200,7 +205,7 @@ struct AccountPageModelTests {
     func usageClamped() {
         #expect(AccountPageModel.usage(isSubscribed: false, remaining: 40).valueText == "10 of 10 left")
         #expect(AccountPageModel.usage(isSubscribed: false, remaining: 40).fraction == 1)
-        #expect(AccountPageModel.usage(isSubscribed: true, remaining: -5).valueText == "0 of 50 left")
+        #expect(AccountPageModel.usage(isSubscribed: true, remaining: -5).valueText == "0 of 100 left")
         #expect(AccountPageModel.usage(isSubscribed: true, remaining: -5).fraction == 0)
     }
 
@@ -210,7 +215,7 @@ struct AccountPageModelTests {
         #expect(usage.left == nil)
         #expect(usage.valueText == "…")
         #expect(usage.fraction == 0)
-        #expect(usage.total == 50)
+        #expect(usage.total == 100)
     }
 
     // MARK: - Account group

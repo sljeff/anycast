@@ -17,13 +17,37 @@ public final class HTTPClient: Sendable {
     public struct Response: Sendable, Equatable {
         public let status: Int
         public let body: Data
+        public let headers: [String: String]
 
         public var bodyString: String { String(decoding: body, as: UTF8.self) }
         public var is2xx: Bool { (200..<300).contains(status) }
 
-        public init(status: Int, body: Data) {
+        public init(status: Int, body: Data, headers: [String: String] = [:]) {
             self.status = status
             self.body = body
+            self.headers = headers
+        }
+
+        /// Case-insensitive HTTP header lookup.
+        public func header(_ name: String) -> String? {
+            if let direct = headers[name] { return direct }
+            let target = name.lowercased()
+            return headers.first { $0.key.lowercased() == target }?.value
+        }
+    }
+
+    /// Opened HTTP response with a live byte stream for SSE endpoints.
+    public struct StreamResponse: Sendable {
+        public let status: Int
+        public let headers: [String: String]
+        public let bytes: URLSession.AsyncBytes
+
+        public var is2xx: Bool { (200..<300).contains(status) }
+
+        public func header(_ name: String) -> String? {
+            if let direct = headers[name] { return direct }
+            let target = name.lowercased()
+            return headers.first { $0.key.lowercased() == target }?.value
         }
     }
 
@@ -105,6 +129,55 @@ public final class HTTPClient: Sendable {
 
     /// Single attempt, no retry.
     public func sendOnce(_ request: Request) async throws -> Response {
+        let urlRequest = buildURLRequest(request)
+
+        do {
+            let (data, response) = try await session.data(for: urlRequest)
+            guard let http = response as? HTTPURLResponse else {
+                throw ClientError.network(URLError(.badServerResponse))
+            }
+            return Response(status: http.statusCode, body: data, headers: Self.extractHeaders(http))
+        } catch let error as URLError {
+            if error.code == .cancelled {
+                throw ClientError.cancelled
+            }
+            // Transport-level failure: the retryable family.
+            throw ClientError.network(error)
+        } catch is CancellationError {
+            throw ClientError.cancelled
+        } catch {
+            throw ClientError.network(URLError(.unknown, userInfo: [NSUnderlyingErrorKey: error]))
+        }
+    }
+
+    /// Opens a streaming HTTP response (used by SSE chat V2). No automatic
+    /// retry; structured concurrency cancellation terminates the stream.
+    public func stream(_ request: Request) async throws -> StreamResponse {
+        let urlRequest = buildURLRequest(request)
+
+        do {
+            let (bytes, response) = try await session.bytes(for: urlRequest)
+            guard let http = response as? HTTPURLResponse else {
+                throw ClientError.network(URLError(.badServerResponse))
+            }
+            return StreamResponse(
+                status: http.statusCode,
+                headers: Self.extractHeaders(http),
+                bytes: bytes
+            )
+        } catch let error as URLError {
+            if error.code == .cancelled {
+                throw ClientError.cancelled
+            }
+            throw ClientError.network(error)
+        } catch is CancellationError {
+            throw ClientError.cancelled
+        } catch {
+            throw ClientError.network(URLError(.unknown, userInfo: [NSUnderlyingErrorKey: error]))
+        }
+    }
+
+    private func buildURLRequest(_ request: Request) -> URLRequest {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method.rawValue
         urlRequest.httpBody = request.body
@@ -117,21 +190,17 @@ public final class HTTPClient: Sendable {
         if let userAgent = request.userAgent {
             urlRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         }
+        return urlRequest
+    }
 
-        do {
-            let (data, response) = try await session.data(for: urlRequest)
-            guard let http = response as? HTTPURLResponse else {
-                throw ClientError.network(URLError(.badServerResponse))
+    private static func extractHeaders(_ response: HTTPURLResponse) -> [String: String] {
+        var out: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String {
+                out[k] = "\(value)"
             }
-            return Response(status: http.statusCode, body: data)
-        } catch let error as URLError {
-            // Transport-level failure: the retryable family.
-            throw ClientError.network(error)
-        } catch is CancellationError {
-            throw ClientError.cancelled
-        } catch {
-            throw ClientError.network(URLError(.unknown, userInfo: [NSUnderlyingErrorKey: error]))
         }
+        return out
     }
 
     /// Dart retry package default: base 200 ms with factor-based exponential

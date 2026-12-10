@@ -22,6 +22,8 @@ final class MembershipViewController: UIViewController {
     private var isSubscribed: Bool
     private var plus: AccountPageModel.PlusStatus?
     private var remaining: Int?
+    private var quotaTotal: Int?
+    private var quotaResetAt: Date?
     private var account = LoginPageModel.AccountSnapshot(uid: nil, email: nil, providerID: nil)
     private var reloadTask: Task<Void, Never>?
 
@@ -332,7 +334,12 @@ final class MembershipViewController: UIViewController {
         statusRow.accessibilityValue = plate.meta + (plate.issue ?? "")
         billingNoteView?.isHidden = plate.billingNote == nil
 
-        usageView.configure(AccountPageModel.usage(isSubscribed: isSubscribed, remaining: remaining))
+        usageView.configure(AccountPageModel.usage(
+            isSubscribed: isSubscribed,
+            remaining: remaining,
+            total: quotaTotal,
+            resetAt: quotaResetAt
+        ))
 
         let email = AccountPageModel.emailRowValue(account.email)
         emailRow.setValue(email)
@@ -372,9 +379,13 @@ final class MembershipViewController: UIViewController {
             }
             self.render()
 
-            if let fresh = await AccountRemaining.fetch(context: context) {
+            if let profile = await AccountRemaining.fetchProfile(context: context) {
                 guard !Task.isCancelled else { return }
+                let fresh = profile.quota.remaining
                 self.remaining = fresh
+                let planMatches = (profile.plan == .plus) == isSubscribed
+                self.quotaTotal = planMatches ? profile.quota.total : nil
+                self.quotaResetAt = planMatches ? profile.quota.resetAtDate : nil
                 if let uid = self.account.uid {
                     TranscriptAllowanceCache.shared.store(
                         TranscriptAllowance(remaining: fresh, isSubscribed: isSubscribed),
