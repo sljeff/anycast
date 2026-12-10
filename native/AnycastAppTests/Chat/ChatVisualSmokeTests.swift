@@ -13,20 +13,28 @@ struct ChatVisualSmokeTests {
 
     final class InstantReplyTransport: ChatTransport {
         private(set) var requests = 0
-        func chat(
-            enclosureURL: String, input: String, history: [[String: String]]
+        func streamChat(
+            enclosureURL: String,
+            messages: [V2ChatMessage],
+            onDelta: @escaping @MainActor (String) -> Void
         ) async -> ChatTransportOutcome {
             requests += 1
-            return .reply("Demo answer \(requests) to your question about the episode.")
+            let text = "Demo answer \(requests) to your question about the episode."
+            onDelta(text)
+            return .reply(text)
         }
     }
 
     final class RecordingTransport: ChatTransport {
         private(set) var inputs: [String] = []
-        func chat(
-            enclosureURL: String, input: String, history: [[String: String]]
+        func streamChat(
+            enclosureURL: String,
+            messages: [V2ChatMessage],
+            onDelta: @escaping @MainActor (String) -> Void
         ) async -> ChatTransportOutcome {
-            inputs.append(input)
+            if let last = messages.last?.content {
+                inputs.append(last)
+            }
             return .reply("ok")
         }
     }
@@ -137,8 +145,10 @@ struct ChatVisualSmokeTests {
         #expect(send.alpha == 1 && send.isEnabled)
         bar.setSending(true)
         try await Task.sleep(for: .milliseconds(400))
-        #expect(send.alpha == 0 && !send.isEnabled, "hidden while a request is in flight")
+        #expect(send.alpha == 1 && send.isEnabled && send.accessibilityLabel == "Stop generating",
+                "switches to Stop button while streaming is in flight")
         bar.setSending(false)
+        #expect(send.accessibilityLabel == "Send message")
         bar.setText("   ")
         try await Task.sleep(for: .milliseconds(400))
         #expect(send.alpha == 0, "whitespace only is not sendable")

@@ -596,8 +596,10 @@ struct ScreenBaselineCaptureTests {
 
     /// A deterministic scripted transport for the chat reference capture.
     final class ScriptedChatTransport: ChatTransport {
-        func chat(
-            enclosureURL: String, input: String, history: [[String: String]]
+        func streamChat(
+            enclosureURL: String,
+            messages: [V2ChatMessage],
+            onDelta: @escaping @MainActor (String) -> Void
         ) async -> ChatTransportOutcome {
             .reply("The episode argues that reference layouts should be captured, not diffed.")
         }

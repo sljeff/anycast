@@ -1,0 +1,804 @@
+import CryptoKit
+import Foundation
+
+// MARK: - V2 Error Envelope
+
+public struct V2Error: Error, Equatable, Sendable {
+    public let status: Int
+    public let code: String
+    public let message: String
+    public let retryable: Bool
+    public let retryAfterSeconds: Int?
+
+    public init(
+        status: Int,
+        code: String,
+        message: String,
+        retryable: Bool = false,
+        retryAfterSeconds: Int? = nil
+    ) {
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.retryAfterSeconds = retryAfterSeconds
+    }
+
+    public var isUnauthorized: Bool {
+        status == 401 || code == "UNAUTHORIZED"
+    }
+
+    public var isQuotaExceededFree: Bool {
+        code == "QUOTA_EXCEEDED_FREE"
+    }
+
+    public var isQuotaExceededPlus: Bool {
+        code == "QUOTA_EXCEEDED_PLUS"
+    }
+
+    /// Maps into the shared UI error-signal type used by existing flows.
+    public func toErrorSignal() -> APIClient.ErrorSignal {
+        if isUnauthorized {
+            return .loginRequired
+        }
+        if !message.isEmpty {
+            return .errorMessage(message)
+        }
+        return .errorBody(status: status, body: code)
+    }
+}
+
+private struct V2ErrorEnvelopeDTO: Decodable {
+    struct Inner: Decodable {
+        let code: String
+        let message: String
+        let retryable: Bool?
+    }
+    let error: Inner
+}
+
+// MARK: - V2 Account & Quota (/api/v2/me)
+
+public struct V2Quota: Codable, Equatable, Sendable {
+    public enum Window: String, Codable, Equatable, Sendable {
+        case monthly
+        case lifetime
+    }
+
+    public let unit: String
+    public let window: Window
+    public let total: Int
+    public let used: Int
+    public let remaining: Int
+    public let resetAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case unit, window, total, used, remaining
+        case resetAt = "reset_at"
+    }
+
+    public init(
+        unit: String = "episode",
+        window: Window,
+        total: Int,
+        used: Int,
+        remaining: Int,
+        resetAt: String? = nil
+    ) {
+        self.unit = unit
+        self.window = window
+        self.total = total
+        self.used = used
+        self.remaining = remaining
+        self.resetAt = resetAt
+    }
+
+    /// Parses the server's UTC ISO-8601 `reset_at` timestamp, if present.
+    public var resetAtDate: Date? {
+        guard let resetAt, !resetAt.isEmpty else { return nil }
+        return V2ISO8601.parse(resetAt)
+    }
+}
+
+public struct V2MeProfile: Codable, Equatable, Sendable {
+    public enum Plan: String, Codable, Equatable, Sendable {
+        case free
+        case plus
+    }
+
+    public let uid: String
+    public let plan: Plan
+    public let plusExpiredAt: String?
+    public let quota: V2Quota
+
+    enum CodingKeys: String, CodingKey {
+        case uid, plan, quota
+        case plusExpiredAt = "plus_expired_at"
+    }
+
+    public init(uid: String, plan: Plan, plusExpiredAt: String?, quota: V2Quota) {
+        self.uid = uid
+        self.plan = plan
+        self.plusExpiredAt = plusExpiredAt
+        self.quota = quota
+    }
+
+    public var plusExpiredAtDate: Date? {
+        guard let plusExpiredAt, !plusExpiredAt.isEmpty else { return nil }
+        return V2ISO8601.parse(plusExpiredAt)
+    }
+}
+
+public enum V2MeResult: Equatable, Sendable {
+    case profile(V2MeProfile)
+    case error(V2Error)
+}
+
+public enum V2DeleteResult: Equatable, Sendable {
+    case deleted(cleanupStatus: String)
+    case error(V2Error)
+}
+
+private struct V2DeleteResponseDTO: Decodable {
+    let deleted: Bool
+    let cleanupStatus: String
+
+    enum CodingKeys: String, CodingKey {
+        case deleted
+        case cleanupStatus = "cleanup_status"
+    }
+}
+
+// MARK: - V2 Transcription (/api/v2/transcripts)
+
+public enum V2TranscriptGranularity: String, Codable, Equatable, Sendable {
+    case word
+    case line
+}
+
+public struct V2TranscriptWord: Codable, Equatable, Sendable {
+    public let w: String
+    public let s: Double
+    public let e: Double
+    public let p: String?
+    public let lp: String?
+
+    public init(w: String, s: Double, e: Double, p: String? = nil, lp: String? = nil) {
+        self.w = w
+        self.s = s
+        self.e = e
+        self.p = p
+        self.lp = lp
+    }
+}
+
+public struct V2TranscriptSegment: Codable, Equatable, Sendable {
+    public let id: Int?
+    public let start: Double
+    public let end: Double
+    public let text: String
+    public let paragraphId: Int?
+    public let words: [V2TranscriptWord]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, start, end, text, words
+        case paragraphId = "paragraph_id"
+    }
+
+    public init(
+        id: Int? = nil,
+        start: Double,
+        end: Double,
+        text: String,
+        paragraphId: Int? = nil,
+        words: [V2TranscriptWord]? = nil
+    ) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.text = text
+        self.paragraphId = paragraphId
+        self.words = words
+    }
+
+    public var asSubtitleSegment: SubtitleSegment {
+        SubtitleSegment(start: start, end: end, text: text)
+    }
+}
+
+public struct V2TranscriptParagraph: Codable, Equatable, Sendable {
+    public let id: Int
+    public let start: Double
+    public let end: Double
+    public let segmentIds: [Int]
+    public let text: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, start, end, text
+        case segmentIds = "segment_ids"
+    }
+
+    public init(id: Int, start: Double, end: Double, segmentIds: [Int], text: String) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.segmentIds = segmentIds
+        self.text = text
+    }
+}
+
+public struct V2TranscriptPayload: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let engine: String
+    public let modelRevision: String?
+    public let granularity: V2TranscriptGranularity
+    public let transcriptMode: String?
+    public let language: String?
+    public let detectedLanguage: String
+    public let duration: Double
+    public let paragraphs: [V2TranscriptParagraph]?
+    public let segments: [V2TranscriptSegment]
+
+    enum CodingKeys: String, CodingKey {
+        case engine, granularity, language, duration, paragraphs, segments
+        case schemaVersion = "schema_version"
+        case modelRevision = "model_revision"
+        case transcriptMode = "transcript_mode"
+        case detectedLanguage = "detected_language"
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        engine: String = "cohere-transcribe-2.0",
+        modelRevision: String? = nil,
+        granularity: V2TranscriptGranularity = .word,
+        transcriptMode: String? = "verbatim",
+        language: String? = nil,
+        detectedLanguage: String,
+        duration: Double,
+        paragraphs: [V2TranscriptParagraph]? = nil,
+        segments: [V2TranscriptSegment]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.engine = engine
+        self.modelRevision = modelRevision
+        self.granularity = granularity
+        self.transcriptMode = transcriptMode
+        self.language = language
+        self.detectedLanguage = detectedLanguage
+        self.duration = duration
+        self.paragraphs = paragraphs
+        self.segments = segments
+    }
+
+    /// Stripped line-level segments written into the SQLite `subtitle` TEXT
+    /// column for compatibility with LRC rendering, export, and legacy readers.
+    public var subtitleSegments: [SubtitleSegment] {
+        segments.map(\.asSubtitleSegment)
+    }
+
+    /// Best non-empty language code for persistence.
+    public var resolvedLanguage: String? {
+        let candidate = detectedLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !candidate.isEmpty { return candidate }
+        let fallback = language?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (fallback?.isEmpty == false) ? fallback : nil
+    }
+}
+
+public struct V2TranscriptMeta: Codable, Equatable, Sendable {
+    public let engine: String
+    public let granularity: V2TranscriptGranularity
+    public let detectedLanguage: String
+    public let duration: Double
+    public let segmentCount: Int
+    public let wordCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case engine, granularity, duration
+        case detectedLanguage = "detected_language"
+        case segmentCount = "segment_count"
+        case wordCount = "word_count"
+    }
+}
+
+public struct V2TranscriptJobError: Codable, Equatable, Sendable {
+    public let code: String
+    public let message: String
+    public let retryable: Bool
+
+    public init(code: String, message: String, retryable: Bool) {
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+    }
+}
+
+public enum V2TranscriptFields: String, Sendable {
+    case status
+    case full
+}
+
+public struct V2TranscriptResponse: Equatable, Sendable {
+    public let status: String
+    public let episodeKey: String?
+    public let jobId: String?
+    public let pollAfterMs: Int?
+    public let meta: V2TranscriptMeta?
+    public let data: V2TranscriptPayload?
+    public let jobError: V2TranscriptJobError?
+    public let etag: String?
+    public let notModified: Bool
+    public let error: V2Error?
+
+    public init(
+        status: String,
+        episodeKey: String? = nil,
+        jobId: String? = nil,
+        pollAfterMs: Int? = nil,
+        meta: V2TranscriptMeta? = nil,
+        data: V2TranscriptPayload? = nil,
+        jobError: V2TranscriptJobError? = nil,
+        etag: String? = nil,
+        notModified: Bool = false,
+        error: V2Error? = nil
+    ) {
+        self.status = status
+        self.episodeKey = episodeKey
+        self.jobId = jobId
+        self.pollAfterMs = pollAfterMs
+        self.meta = meta
+        self.data = data
+        self.jobError = jobError
+        self.etag = etag
+        self.notModified = notModified
+        self.error = error
+    }
+}
+
+private struct V2TranscriptResponseDTO: Decodable {
+    let status: String
+    let episodeKey: String?
+    let jobId: String?
+    let pollAfterMs: Int?
+    let meta: V2TranscriptMeta?
+    let data: V2TranscriptPayload?
+    let error: V2TranscriptJobError?
+
+    enum CodingKeys: String, CodingKey {
+        case status, meta, data, error
+        case episodeKey = "episode_key"
+        case jobId = "job_id"
+        case pollAfterMs = "poll_after_ms"
+    }
+}
+
+// MARK: - V2 Streaming Chat (/api/v2/subtitles/chat)
+
+public struct V2ChatMessage: Codable, Equatable, Sendable {
+    public enum Role: String, Codable, Equatable, Sendable {
+        case user
+        case assistant
+    }
+
+    public let role: Role
+    public let content: String
+
+    public init(role: Role, content: String) {
+        self.role = role
+        self.content = content
+    }
+}
+
+public enum V2ChatStreamEvent: Equatable, Sendable {
+    case delta(String)
+    case finish(kind: String, finishReason: String?)
+}
+
+private struct V2ChatSSEFrameDTO: Decodable {
+    let delta: String?
+    let finish: String?
+    let finishReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case delta, finish
+        case finishReason = "finish_reason"
+    }
+}
+
+// MARK: - Helpers
+
+enum V2ISO8601 {
+    static func parse(_ raw: String) -> Date? {
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFraction.date(from: raw) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: raw)
+    }
+}
+
+/// Incremental UTF-8 SSE line decoder that extracts `data:` payloads while
+/// tolerating multi-byte characters split across transport chunks.
+public struct V2SSEDecoder: Sendable {
+    private var buffer = Data()
+
+    public init() {}
+
+    /// Feeds one byte and returns a decoded `data:` payload string when a full
+    /// line completes, or nil while still accumulating.
+    public mutating func feed(_ byte: UInt8) -> String? {
+        if byte == 0x0A { // '\n'
+            if buffer.last == 0x0D { // strip '\r'
+                buffer.removeLast()
+            }
+            let line = String(decoding: buffer, as: UTF8.self)
+            buffer.removeAll(keepingCapacity: true)
+            return Self.extractDataPayload(fromLine: line)
+        }
+        buffer.append(byte)
+        return nil
+    }
+
+    /// Flushes any trailing unterminated line at EOF.
+    public mutating func flush() -> String? {
+        guard !buffer.isEmpty else { return nil }
+        if buffer.last == 0x0D {
+            buffer.removeLast()
+        }
+        let line = String(decoding: buffer, as: UTF8.self)
+        buffer.removeAll(keepingCapacity: false)
+        return Self.extractDataPayload(fromLine: line)
+    }
+
+    static func extractDataPayload(fromLine line: String) -> String? {
+        guard line.hasPrefix("data:") else { return nil }
+        var rest = line.dropFirst(5)
+        if rest.first == " " {
+            rest = rest.dropFirst()
+        }
+        return String(rest)
+    }
+}
+
+// MARK: - APIClient V2 methods
+
+extension APIClient {
+
+    /// Deterministic 64-char lowercase SHA-256 hex matching the backend's
+    /// `sha256Hex(enclosureUrl.trim())`.
+    public static func episodeKey(forEnclosureURL url: String) -> String {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Decodes a V2 JSON error envelope, falling back to plain-text status info.
+    public static func decodeV2Error(from response: HTTPClient.Response) -> V2Error {
+        decodeV2Error(
+            status: response.status,
+            body: response.body,
+            retryAfterHeader: response.header("Retry-After")
+        )
+    }
+
+    public static func decodeV2Error(
+        status: Int,
+        body: Data,
+        retryAfterHeader: String? = nil
+    ) -> V2Error {
+        let retryAfter = retryAfterHeader.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        if let dto = try? JSONDecoder().decode(V2ErrorEnvelopeDTO.self, from: body) {
+            return V2Error(
+                status: status,
+                code: dto.error.code,
+                message: dto.error.message,
+                retryable: dto.error.retryable ?? (status >= 500 || status == 429),
+                retryAfterSeconds: retryAfter
+            )
+        }
+        let fallbackCode = status == 401 ? "UNAUTHORIZED" : "HTTP_\(status)"
+        let fallbackMessage = String(decoding: body, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return V2Error(
+            status: status,
+            code: fallbackCode,
+            message: fallbackMessage,
+            retryable: status >= 500 || status == 429,
+            retryAfterSeconds: retryAfter
+        )
+    }
+
+    /// Authenticated V2 request with 1x silent token refresh retry on HTTP 401.
+    func authorizedV2Send(
+        url: URL,
+        method: HTTPClient.HTTPMethod = .GET,
+        body: Data? = nil,
+        extraHeaders: [String: String] = [:],
+        timeout: TimeInterval = 15,
+        maxAttempts: Int = 2
+    ) async throws -> HTTPClient.Response {
+        guard let token = try await tokenProvider() else {
+            return HTTPClient.Response(
+                status: 401,
+                body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
+            )
+        }
+
+        func makeRequest(token: String) -> HTTPClient.Request {
+            var headers = extraHeaders
+            headers["Authorization"] = "Bearer \(token)"
+            if body != nil {
+                headers["Content-Type"] = "application/json"
+            }
+            return HTTPClient.Request(
+                url: url,
+                method: method,
+                headers: headers,
+                body: body,
+                timeout: timeout
+            )
+        }
+
+        let first = try await client.send(makeRequest(token: token), maxAttempts: maxAttempts)
+        if first.status == 401,
+           let forceRefreshTokenProvider,
+           let refreshed = try? await forceRefreshTokenProvider(),
+           !refreshed.isEmpty {
+            return try await client.sendOnce(makeRequest(token: refreshed))
+        }
+        return first
+    }
+
+    /// Authenticated V2 streaming request with 1x silent token refresh retry on 401.
+    func authorizedV2Stream(
+        url: URL,
+        method: HTTPClient.HTTPMethod = .POST,
+        body: Data,
+        timeout: TimeInterval = 75
+    ) async throws -> HTTPClient.StreamResponse {
+        guard let token = try await tokenProvider() else {
+            throw V2Error(status: 401, code: "UNAUTHORIZED", message: "Authentication required")
+        }
+
+        func makeRequest(token: String) -> HTTPClient.Request {
+            HTTPClient.Request(
+                url: url,
+                method: method,
+                headers: [
+                    "Authorization": "Bearer \(token)",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                ],
+                body: body,
+                timeout: timeout
+            )
+        }
+
+        let first = try await client.stream(makeRequest(token: token))
+        if first.status == 401,
+           let forceRefreshTokenProvider,
+           let refreshed = try? await forceRefreshTokenProvider(),
+           !refreshed.isEmpty {
+            return try await client.stream(makeRequest(token: refreshed))
+        }
+        return first
+    }
+
+    // MARK: - /api/v2/me
+
+    /// GET /api/v2/me — returns the signed-in user's plan and V2 quota summary
+    /// (Plus: 100/calendar month UTC, Free: 10/lifetime).
+    public func getMeV2() async throws -> V2MeResult {
+        let url = v2Host.appendingPathComponent("api/v2/me")
+        let response = try await authorizedV2Send(url: url, method: .GET, timeout: 10)
+        guard response.is2xx else {
+            return .error(Self.decodeV2Error(from: response))
+        }
+        do {
+            let profile = try JSONDecoder().decode(V2MeProfile.self, from: response.body)
+            return .profile(profile)
+        } catch {
+            throw APIError.invalidJSON
+        }
+    }
+
+    /// DELETE /api/v2/me — deletes Firebase, RevenueCat, and D1 user data
+    /// (recording remote compensation if needed).
+    public func deleteMeV2() async throws -> V2DeleteResult {
+        let url = v2Host.appendingPathComponent("api/v2/me")
+        let response = try await authorizedV2Send(url: url, method: .DELETE, timeout: 15, maxAttempts: 1)
+        guard response.is2xx else {
+            return .error(Self.decodeV2Error(from: response))
+        }
+        guard let dto = try? JSONDecoder().decode(V2DeleteResponseDTO.self, from: response.body),
+              dto.deleted else {
+            throw APIError.invalidJSON
+        }
+        return .deleted(cleanupStatus: dto.cleanupStatus)
+    }
+
+    // MARK: - /api/v2/transcripts
+
+    /// POST /api/v2/transcripts — idempotently unlocks an episode for the user
+    /// and returns either the cached transcript (`succeeded` + `data`) or a
+    /// queued/processing Modal job handle with `poll_after_ms`.
+    public func createTranscriptV2(
+        enclosureURL: String,
+        languageHint: String? = nil,
+        transcriptMode: String = "verbatim"
+    ) async throws -> V2TranscriptResponse {
+        var payload: [String: Any] = [
+            "enclosure_url": enclosureURL,
+            "transcript_mode": transcriptMode,
+        ]
+        if let languageHint, !languageHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["language_hint"] = languageHint
+        }
+        let body = try jsonBody(payload)
+        let url = v2Host.appendingPathComponent("api/v2/transcripts")
+        let response = try await authorizedV2Send(
+            url: url, method: .POST, body: body, timeout: 20, maxAttempts: 2
+        )
+        guard response.is2xx else {
+            return V2TranscriptResponse(status: "failed", error: Self.decodeV2Error(from: response))
+        }
+        return try Self.decodeTranscriptResponse(response)
+    }
+
+    /// GET /api/v2/transcripts/{key}?fields=status|full — polls job status or
+    /// fetches the full word-level transcript payload.
+    public func getTranscriptV2(
+        episodeKey: String,
+        fields: V2TranscriptFields = .status,
+        ifNoneMatch: String? = nil
+    ) async throws -> V2TranscriptResponse {
+        guard var components = URLComponents(
+            url: v2Host.appendingPathComponent("api/v2/transcripts/\(episodeKey)"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw APIError.invalidRequestURL
+        }
+        components.queryItems = [URLQueryItem(name: "fields", value: fields.rawValue)]
+        guard let url = components.url else {
+            throw APIError.invalidRequestURL
+        }
+
+        var headers: [String: String] = [:]
+        if let ifNoneMatch {
+            headers["If-None-Match"] = ifNoneMatch
+        }
+
+        let response = try await authorizedV2Send(
+            url: url,
+            method: .GET,
+            extraHeaders: headers,
+            timeout: fields == .full ? 30 : 10,
+            maxAttempts: 2
+        )
+        if response.status == 304 {
+            return V2TranscriptResponse(
+                status: "succeeded",
+                episodeKey: episodeKey,
+                etag: response.header("ETag") ?? ifNoneMatch,
+                notModified: true
+            )
+        }
+        guard response.is2xx else {
+            return V2TranscriptResponse(
+                status: "failed",
+                episodeKey: episodeKey,
+                error: Self.decodeV2Error(from: response)
+            )
+        }
+        return try Self.decodeTranscriptResponse(response)
+    }
+
+    private static func decodeTranscriptResponse(_ response: HTTPClient.Response) throws -> V2TranscriptResponse {
+        guard let dto = try? JSONDecoder().decode(V2TranscriptResponseDTO.self, from: response.body) else {
+            throw APIError.invalidJSON
+        }
+        return V2TranscriptResponse(
+            status: dto.status,
+            episodeKey: dto.episodeKey,
+            jobId: dto.jobId,
+            pollAfterMs: dto.pollAfterMs,
+            meta: dto.meta,
+            data: dto.data,
+            jobError: dto.error,
+            etag: response.header("ETag"),
+            notModified: false,
+            error: nil
+        )
+    }
+
+    // MARK: - /api/v2/subtitles/chat (SSE)
+
+    /// POST /api/v2/subtitles/chat — streams SSE deltas (`delta` → `finish` →
+    /// `[DONE]`). Pre-stream HTTP errors throw `V2Error`; transport errors
+    /// throw `HTTPClient.ClientError`. Cancelling the calling `Task` aborts
+    /// the underlying URLSession byte stream immediately.
+    public func streamChatV2(
+        enclosureURL: String,
+        messages: [V2ChatMessage],
+        onEvent: @escaping @Sendable (V2ChatStreamEvent) async -> Void
+    ) async throws {
+        struct RequestDTO: Encodable {
+            let enclosureUrl: String
+            let messages: [V2ChatMessage]
+
+            enum CodingKeys: String, CodingKey {
+                case messages
+                case enclosureUrl = "enclosure_url"
+            }
+        }
+        let body = try JSONEncoder().encode(
+            RequestDTO(enclosureUrl: enclosureURL, messages: messages)
+        )
+        let url = v2Host.appendingPathComponent("api/v2/subtitles/chat")
+        let stream = try await authorizedV2Stream(url: url, method: .POST, body: body, timeout: 75)
+
+        if !stream.is2xx {
+            var errorBody = Data()
+            do {
+                for try await byte in stream.bytes {
+                    errorBody.append(byte)
+                    if errorBody.count >= 65_536 { break }
+                }
+            } catch let error as URLError where error.code == .cancelled {
+                throw HTTPClient.ClientError.cancelled
+            } catch is CancellationError {
+                throw HTTPClient.ClientError.cancelled
+            } catch {
+                // Best-effort body read; fall back to status code.
+            }
+            throw Self.decodeV2Error(
+                status: stream.status,
+                body: errorBody,
+                retryAfterHeader: stream.header("Retry-After")
+            )
+        }
+
+        var decoder = V2SSEDecoder()
+        let jsonDecoder = JSONDecoder()
+
+        do {
+            for try await byte in stream.bytes {
+                try Task.checkCancellation()
+                guard let payload = decoder.feed(byte) else { continue }
+                if payload == "[DONE]" { return }
+                if let event = Self.parseChatSSEPayload(payload, decoder: jsonDecoder) {
+                    await onEvent(event)
+                }
+            }
+            if let trailing = decoder.flush(), trailing != "[DONE]",
+               let event = Self.parseChatSSEPayload(trailing, decoder: jsonDecoder) {
+                await onEvent(event)
+            }
+        } catch let error as URLError {
+            if error.code == .cancelled {
+                throw HTTPClient.ClientError.cancelled
+            }
+            throw HTTPClient.ClientError.network(error)
+        } catch is CancellationError {
+            throw HTTPClient.ClientError.cancelled
+        }
+    }
+
+    private static func parseChatSSEPayload(
+        _ payload: String,
+        decoder: JSONDecoder
+    ) -> V2ChatStreamEvent? {
+        guard let data = payload.data(using: .utf8),
+              let frame = try? decoder.decode(V2ChatSSEFrameDTO.self, from: data)
+        else { return nil }
+        if let delta = frame.delta {
+            return .delta(delta)
+        }
+        if let finish = frame.finish {
+            return .finish(kind: finish, finishReason: frame.finishReason)
+        }
+        return nil
+    }
+}
