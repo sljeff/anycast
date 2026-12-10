@@ -192,14 +192,32 @@ struct ReuseStateResetTests {
 
     // MARK: - 4. Channel header cover placeholder
 
+    @Test("Header reuse clears description presentation and takes expansion from its host")
+    func channelHeaderExpansionReuse() {
+        let header = ChannelHeaderCell(frame: CGRect(x: 0, y: 0, width: 390, height: 400))
+        let channel = SubscriptionRow(title: "Show", description: String(repeating: "Description. ", count: 40))
+        header.configure(channel: channel, expanded: true, subscription: .subscribe, loading: false)
+        header.descriptionText.layer.mask = CALayer()
+        header.descriptionText.onToggle = { _ in }
+        header.prepareForReuse()
+        #expect(header.descriptionText.layer.mask == nil)
+        #expect(header.descriptionText.onToggle == nil)
+        #expect(!header.descriptionText.isExpanded)
+        header.configure(channel: channel, expanded: true, subscription: .unsubscribe, loading: false)
+        #expect(header.descriptionText.isExpanded)
+        header.configure(channel: SubscriptionRow(title: "Empty", description: "<p> </p>"),
+                         expanded: false, subscription: .subscribe, loading: false)
+        #expect(header.descriptionText.isHidden)
+        #expect(header.descriptionText.normalizedText.isEmpty)
+    }
+
     @Test("A channel without artwork shows the shared local placeholder")
     func channelHeaderCoverPlaceholder() {
-        let header = ChannelHeaderView(frame: CGRect(x: 0, y: 0, width: 390, height: 400))
+        let header = ChannelCompactBar(frame: CGRect(x: 0, y: 0, width: 390, height: 400))
         header.configure(
             channel: SubscriptionRow(
                 rssFeedUrl: "https://example.com/feed.xml", title: "The Show", description: nil
-            ),
-            dominant: ChannelViewModel.playerWarmColor
+            )
         )
         // The cover slot must carry the initial-on-sand placeholder, not
         // stay empty and not start a remote placeholder request.

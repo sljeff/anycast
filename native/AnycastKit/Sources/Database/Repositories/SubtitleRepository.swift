@@ -21,6 +21,24 @@ public struct SubtitleRepository: Sendable {
         }
     }
 
+    /// Which of `urls` have a succeeded transcript — one batched read.
+    @concurrent
+    public func enclosureURLs(in urls: [String]) async throws -> Set<String> {
+        guard !urls.isEmpty else { return [] }
+        return try await database.queue.read { db in
+            var found = Set<String>()
+            for chunk in urls.chunked(maxLength: 500) {
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                found.formUnion(try String.fetchAll(
+                    db,
+                    sql: "SELECT enclosureUrl FROM subtitle WHERE status = 'succeeded' AND enclosureUrl IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                ))
+            }
+            return found
+        }
+    }
+
     /// Loads the gzipped V2 word-level payload referenced by `row`, or nil when
     /// absent / legacy line-level.
     @concurrent

@@ -60,7 +60,7 @@ struct SkeletonBlocksTests {
         }
 
         // Meta: on the loaded meta label's line.
-        let meta = try #require(Self.label(in: real) { $0.text == "Nov 14 · 42 min" })
+        let meta = try #require(Self.label(in: real) { $0.text == "Nov 14 · 42 min" && !$0.isHidden })
         let metaFrame = meta.convert(meta.bounds, to: real.contentView)
         #expect(abs(blocks[3].frame.midY - metaFrame.midY) <= 0.5)
         #expect(blocks[3].frame.height < metaFrame.height)
