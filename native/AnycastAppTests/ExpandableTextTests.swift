@@ -2,86 +2,117 @@ import UIKit
 import Testing
 @testable import Anycast
 
-/// ExpandableText truncation logic — the Dart `tp.didExceedMaxLines`
-/// equivalent (lib/widgets/expandable_text.dart).
 @MainActor
 struct ExpandableTextTests {
+    private func make(_ text: String, width: CGFloat = 200) -> ExpandableText {
+        let view = ExpandableText(text: text)
+        view.traitOverrides.preferredContentSizeCategory = .large
+        view.frame = CGRect(x: 0, y: 0, width: width, height: 60)
+        view.layoutIfNeeded()
+        return view
+    }
 
-    @Test("Short text is not truncated and is not tappable")
+    private func label(_ view: ExpandableText) -> UILabel { view.subviews.compactMap { $0 as? UILabel }.first! }
+
+    @Test("Fitting text has no token, button trait, or tap action")
     func shortText() {
-        let view = ExpandableText(text: "Short line", style: .defaultText, maxLines: 2)
-        view.frame = CGRect(x: 0, y: 0, width: 300, height: 60)
-        view.layoutIfNeeded()
-
+        let view = make("Short line")
         #expect(!view.isTruncated)
-        #expect(!view.isAccessibilityElement)
+        #expect(label(view).text == "Short line")
+        #expect(!view.accessibilityTraits.contains(.button))
+        #expect(view.accessibilityValue == nil)
+        var toggled = false
+        view.onToggle = { _ in toggled = true }
+        view.handleTap()
+        #expect(!toggled)
     }
 
-    @Test("Two-line text fits exactly; three lines truncate")
+    @Test("Two lines fit; a third line adds an accented trailing more token")
     func boundary() {
-        let twoLines = ExpandableText(
-            text: "First line of text that is long enough\nSecond line",
-            style: .defaultText,
-            maxLines: 2
-        )
-        twoLines.frame = CGRect(x: 0, y: 0, width: 300, height: 80)
-        twoLines.layoutIfNeeded()
-        #expect(!twoLines.isTruncated)
-
-        let threeLines = ExpandableText(
-            text: "First line of text that is long enough\nSecond line continues here\nThird line",
-            style: .defaultText,
-            maxLines: 2
-        )
-        threeLines.frame = CGRect(x: 0, y: 0, width: 300, height: 80)
-        threeLines.layoutIfNeeded()
-        #expect(threeLines.isTruncated)
-        #expect(threeLines.isAccessibilityElement)
-        #expect(threeLines.accessibilityLabel == "Show full text")
+        #expect(!make("First line\nSecond line", width: 300).isTruncated)
+        let view = make("First line\nSecond line\nThird line", width: 300)
+        #expect(view.isTruncated)
+        #expect(label(view).text?.hasSuffix(String(localized: "… more")) == true)
+        let text = label(view).attributedText!
+        #expect(text.attribute(.foregroundColor, at: text.length - 1, effectiveRange: nil) as? UIColor == Theme.primary)
+        #expect(view.accessibilityLabel == "First line\nSecond line\nThird line")
+        #expect(view.accessibilityTraits.contains(.button))
+        #expect(view.accessibilityValue == String(localized: "Collapsed"))
     }
 
-    @Test("Truncated surface collapses blank lines; full text does not")
+    @Test("Tapping the view toggles both directions and exposes the full-text accessibility label")
+    func toggle() {
+        let full = String(repeating: "word ", count: 80).trimmingCharacters(in: .whitespaces)
+        let view = make(full)
+        view.handleTap()
+        #expect(view.isExpanded)
+        #expect(label(view).text == full + String(localized: " less"))
+        #expect(view.accessibilityValue == String(localized: "Expanded"))
+        #expect(view.accessibilityLabel == full)
+        #expect(view.accessibilityActivate())
+        #expect(!view.isExpanded)
+        #expect(view.accessibilityValue == String(localized: "Collapsed"))
+        #expect(label(view).text?.hasSuffix(String(localized: "… more")) == true)
+    }
+
+    @Test("Blank lines collapse in fitting, collapsed and expanded text")
     func blankLineCollapse() {
-        let long = Array(repeating: "paragraph", count: 40).joined(separator: "\n\n")
-        let view = ExpandableText(text: long, style: .defaultText, maxLines: 2)
-        view.frame = CGRect(x: 0, y: 0, width: 200, height: 60)
-        view.layoutIfNeeded()
-        // The truncated copy replaces \n\n with \n (Dart line 71).
-        let truncatedLabel = view.subviews.compactMap { $0 as? UILabel }.first
-        #expect(truncatedLabel?.text?.contains("\n\n") == false)
-
-        // "one\n\ntwo" renders as THREE lines (the blank line counts) —
-        // it must NOT be truncated with a 3-line budget, and the original
-        // blank lines are preserved when not truncated.
-        let fitting = ExpandableText(text: "one\n\ntwo", style: .defaultText, maxLines: 3)
-        fitting.frame = CGRect(x: 0, y: 0, width: 300, height: 80)
-        fitting.layoutIfNeeded()
+        let fitting = make("one\n\n\ntwo", width: 300)
         #expect(!fitting.isTruncated)
-        let plainLabel = fitting.subviews.compactMap { $0 as? UILabel }.first
-        #expect(plainLabel?.text == "one\n\ntwo")
+        #expect(label(fitting).text == "one\ntwo")
+        let view = make(Array(repeating: "paragraph", count: 20).joined(separator: "\n\n"))
+        #expect(label(view).text?.contains("\n\n") == false)
+        view.handleTap()
+        #expect(label(view).text?.contains("\n\n") == false)
+        #expect(view.accessibilityLabel?.contains("\n\n") == false)
     }
 
-    @Test("Tap only presents the full text when truncated")
-    func tapRouting() {
-        var presented: String?
+    @Test("Width and Dynamic Type changes recompute truncation; composed characters stay intact")
+    func measurementChanges() {
+        let view = make(String(repeating: "👨‍👩‍👧‍👦 café ", count: 40), width: 90)
+        #expect(view.isTruncated)
+        view.frame.size.width = 1000
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        #expect(!view.isTruncated)
+        #expect(label(view).text == view.normalizedText)
+        view.frame.size.width = 200
+        view.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        #expect(view.isTruncated)
+        #expect(!label(view).text!.contains("�"))
+        let body = String(label(view).text!.dropLast(String(localized: "… more").count))
+        #expect(Array(view.normalizedText).starts(with: Array(body)))
+    }
 
-        let long = ExpandableText(
-            text: String(repeating: "word ", count: 80),
-            style: .defaultText,
-            maxLines: 2
-        )
-        long.presentFullText = { text, _ in presented = text }
-        long.frame = CGRect(x: 0, y: 0, width: 200, height: 60)
-        long.layoutIfNeeded()
-        long.handleTap()
-        #expect(presented != nil)
+    @Test("Two fallback-font lines fit without a token and truncation fills both lines")
+    func fallbackFontLines() {
+        let view = make("👨‍👩‍👧‍👦 café 中文\n👨‍👩‍👧‍👦 café 中文", width: 300)
+        #expect(!view.isTruncated)
+        #expect(label(view).text == view.normalizedText)
+        view.text += "\nA third line"
+        view.layoutIfNeeded()
+        #expect(view.isTruncated)
+        #expect(label(view).text?.contains("\n") == true)
+        #expect(label(view).text?.hasSuffix(String(localized: "… more")) == true)
+    }
 
-        presented = nil
-        let short = ExpandableText(text: "fits", style: .defaultText, maxLines: 2)
-        short.presentFullText = { text, _ in presented = text }
-        short.frame = CGRect(x: 0, y: 0, width: 200, height: 60)
-        short.layoutIfNeeded()
-        short.handleTap()
-        #expect(presented == nil)   // non-truncated taps do nothing
+    @Test("The host receives state changes and can retain full text during a collapse")
+    func hostOwnsTransition() {
+        let view = make(String(repeating: "word ", count: 80))
+        var changes: [Bool] = []
+        view.onToggle = { expanded in
+            changes.append(expanded)
+            view.setExpanded(expanded, retainingFullText: !expanded)
+        }
+        view.handleTap()
+        view.handleTap()
+        #expect(changes == [true, false])
+        #expect(!view.isExpanded)
+        #expect(label(view).text?.hasSuffix(String(localized: " less")) == true)
+        view.finishTransition()
+        #expect(label(view).text?.hasSuffix(String(localized: "… more")) == true)
+        #expect(view.layer.animationKeys()?.isEmpty != false)
     }
 }

@@ -25,48 +25,25 @@ struct ChannelVisualSmokeTests {
             seed: subscription
         )
 
-        // Give the sheet presentation + initial RSS/palette work some time.
+        // Give the sheet presentation + initial RSS work some time.
         try await Task.sleep(for: .seconds(4))
 
         let channelController = Self.presentedChannel(under: presenter)
         let collectionView = Self.firstCollectionView(in: channelController?.view)
-        let geo = ChannelFoldGeometry(safeAreaTop: channelController?.view.safeAreaInsets.top ?? 59)
-
         await Self.captureWindow(name: "t2-channel-expanded")
-        if let header = collectionView?.visibleSupplementaryViews(
-            ofKind: ChannelViewController.headerElementKind
-        ).first {
-            // The supplementary's absolute height is the measured maxExtent.
-            print("[t2-visual] header maxExtent \(header.bounds.height) safeTop \(geo.safeAreaTop)")
-        }
-
-        // Drive the fold: full collapse, clamped to what the content allows
-        // (episode count is network-dependent).
-        if let collectionView {
-            let target = min(geo.maxShrink, collectionView.maxYOffset)
+        if let collectionView, let channelController {
+            let target = collectionView.maxYOffset
             collectionView.setContentOffset(CGPoint(x: 0, y: target), animated: true)
             try await Task.sleep(for: .milliseconds(1200))
             collectionView.delegate?.scrollViewDidScroll?(collectionView)
             try await Task.sleep(for: .milliseconds(400))
             await Self.captureWindow(name: "t2-channel-collapsed")
-            // The pinned supplementary must remain visible (hosting the
-            // whole single section keeps it pinned for the entire scroll) —
-            // pinned, not just attached to a scrolled-away position.
-            let supplementary = collectionView.visibleSupplementaryViews(
-                ofKind: ChannelViewController.headerElementKind
-            )
-            let header = (supplementary.first as? ChannelHeaderView)?
-                .convert(.init(x: 0, y: 0, width: 1, height: 1), to: nil).minY
-            #expect(
-                supplementary.count >= 1,
-                "pinned channel header disappeared at offset \(collectionView.contentOffset.y)")
-            if let header {
-                #expect(header >= -1, "pinned channel header scrolled above the window (minY \(header))")
-            }
-            print(
-                "[t2-visual] offset \(collectionView.contentOffset.y) target \(target) "
-                    + "supplementary \(supplementary.count) windowMinY \(header ?? -1)"
-            )
+            let bar = try #require(channelController.view.subviews.compactMap { $0 as? ChannelCompactBar }.first)
+            #expect(bar.frame.minY == 0)
+            #expect(!bar.isHidden)
+            if target > 100 { #expect(bar.progress == 1) }
+            let attributes = collectionView.collectionViewLayout.layoutAttributesForElements(in: collectionView.bounds) ?? []
+            #expect(!attributes.contains { $0.representedElementCategory == .supplementaryView })
         }
 
         await MainActor.run { channelController?.dismiss(animated: false) }

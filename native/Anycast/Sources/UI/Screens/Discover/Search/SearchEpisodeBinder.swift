@@ -75,7 +75,15 @@ final class SearchEpisodeBinder {
             descriptionHTML: nil,
             imageURL: episode.imageUrl ?? item.channel.imageUrl,
             layout: .show,
-            inPlaylist: inPlaylist
+            inPlaylist: inPlaylist,
+            // Date and duration stay separate tokens so a narrow card keeps
+            // the date and drops the duration whole.
+            showMeta: ShowCardMetaMapper.meta(
+                pubDateMilliseconds: episode.pubDate,
+                feedDurationMilliseconds: episode.duration,
+                facts: .init(inPlaylist: inPlaylist),
+                live: .init()
+            )
         )
         cell.configure(content, actions: detailActions(for: item))
         cell.onCardTap = { [weak self] in
