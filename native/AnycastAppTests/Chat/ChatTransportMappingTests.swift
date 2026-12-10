@@ -3,19 +3,13 @@ import Testing
 import AnycastKit
 @testable import Anycast
 
-/// APIClientChatTransport boundary: APIClient.chat results and thrown
-/// transport errors fold into the ChatTransportOutcome cases ChatConversation
-/// consumes (K8/K27 routing happens downstream of these values).
-///
-/// Serialized: the canned URLProtocol response is process-global state, and
-/// Swift Testing's default parallelism would let one test's `set` clobber
-/// another test's in-flight request.
+/// APIClientChatTransport V2 SSE boundary: verifies live deltas, finish reasons,
+/// pre-stream V2Error envelopes, and transport failures fold cleanly into
+/// `ChatTransportOutcome`.
 @MainActor
 @Suite(.serialized)
 struct ChatTransportMappingTests {
 
-    /// URLProtocol stub replying with a canned status/body or failing the
-    /// request — feeds APIClient through its public protocolClasses hook.
     nonisolated final class CannedProtocol: URLProtocol, @unchecked Sendable {
         nonisolated(unsafe) private static var canned: Result<(Int, Data), URLError>?
         private static let lock = NSLock()
@@ -63,42 +57,117 @@ struct ChatTransportMappingTests {
         )
     }
 
-    @Test("2xx result body maps to a reply")
+    private let sampleMessages = [V2ChatMessage(role: .user, content: "i")]
+
+    @Test("200 SSE stream delivers deltas and maps finish=stop to a reply")
     func replyMapping() async {
-        CannedProtocol.set(.success((200, Data(#"{"result":"hello"}"#.utf8))))
-        let outcome = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
-        #expect(outcome == .reply("hello"))
+        let sse = """
+        data: {"delta":"hel"}
+
+        data: {"delta":"lo"}
+
+        data: {"finish":"stop","finish_reason":"stop"}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(sse.utf8))))
+        var deltas: [String] = []
+        let outcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { deltas.append($0) }
+        #expect(deltas == ["hel", "lo"])
+        #expect(outcome == .reply("hello", finish: .stop))
     }
 
-    @Test("401 maps to loginRequired (K27 / 03 §10.1)")
+    @Test("SSE non-stop finish preserves partial text and maps finish reason")
+    func truncatedFinishMapping() async {
+        let sse = """
+        data: {"delta":"cut off"}
+
+        data: {"finish":"length","finish_reason":"length"}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(sse.utf8))))
+        let outcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(outcome == .reply("cut off", finish: .length))
+    }
+
+    @Test("SSE finish=total_deadline maps to totalTimeout and finish_reason=content_filter maps to contentFilter")
+    func deadlineAndContentFilterMapping() async {
+        let deadlineSSE = """
+        data: {"delta":"halfway"}
+
+        data: {"finish":"total_deadline","finish_reason":null}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(deadlineSSE.utf8))))
+        let deadlineOutcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(deadlineOutcome == .reply("halfway", finish: .totalTimeout))
+        #expect(ChatFinishReason.totalTimeout.truncatedNote == "Response timed out")
+
+        let filteredSSE = """
+        data: {"delta":"partial"}
+
+        data: {"finish":"other","finish_reason":"content_filter"}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(filteredSSE.utf8))))
+        let filteredOutcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(filteredOutcome == .reply("partial", finish: .contentFilter))
+        #expect(ChatFinishReason.contentFilter.truncatedNote == "Response filtered")
+    }
+
+    @Test("401 V2Error maps to loginRequired")
     func unauthorizedMapsToLogin() async {
-        CannedProtocol.set(.success((401, Data("Unauthorized".utf8))))
-        let outcome = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
+        CannedProtocol.set(.success((401, Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8))))
+        let outcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
         #expect(outcome == .failure(.loginRequired))
     }
 
-    @Test("403 code=2 maps to loginRequired; other codes carry the server error")
-    func forbiddenMapping() async {
-        CannedProtocol.set(.success((403, Data(#"{"error":"no quota","code":2}"#.utf8))))
-        let code2 = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
-        #expect(code2 == .failure(.loginRequired))
+    @Test("429 and 404 V2Error envelopes surface the server message")
+    func structuredErrorsMapping() async {
+        CannedProtocol.set(.success((429, Data(#"{"error":{"code":"RATE_LIMITED","message":"Too many requests","retryable":true}}"#.utf8))))
+        let rateLimited = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(rateLimited == .failure(.errorMessage("Too many requests")))
 
-        CannedProtocol.set(.success((403, Data(#"{"error":"no quota","code":7}"#.utf8))))
-        let other = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
-        #expect(other == .failure(.errorMessage("no quota")))
+        CannedProtocol.set(.success((404, Data(#"{"error":{"code":"TRANSCRIPT_NOT_FOUND","message":"Subtitle not found","retryable":false}}"#.utf8))))
+        let notFound = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(notFound == .failure(.errorMessage("Subtitle not found")))
     }
 
-    @Test("other non-2xx maps to errorBody carrying the raw body (K8)")
-    func errorBodyMapping() async {
-        CannedProtocol.set(.success((500, Data("boom".utf8))))
-        let outcome = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
-        #expect(outcome == .failure(.errorBody(status: 500, body: "boom")))
-    }
-
-    @Test("transport-level failure folds into networkFailure (Dart line wedged isLoading here)")
+    @Test("transport-level failure folds into networkFailure")
     func networkFailureMapping() async {
         CannedProtocol.set(.failure(URLError(.cannotConnectToHost)))
-        let outcome = await makeTransport().chat(enclosureURL: "u", input: "i", history: [])
+        let outcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
         #expect(outcome == .failure(.networkFailure))
     }
 }

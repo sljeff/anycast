@@ -142,4 +142,95 @@ struct LyricDocumentTests {
         #expect(lines.indices.contains(index))
         #expect(lines[index].startMilliseconds == 1_000)
     }
+
+    // MARK: - V2 Modal word-level rendering & fallback
+
+    @Test("V2 word-level payload maps English and CJK words onto character spans and aligns translations")
+    func v2WordLevelMappingAndProgress() {
+        let payload = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .word,
+            detectedLanguage: "zh",
+            duration: 6.0,
+            segments: [
+                V2TranscriptSegment(
+                    id: 0,
+                    start: 0.0,
+                    end: 2.0,
+                    text: "Hello, world!",
+                    words: [
+                        V2TranscriptWord(w: "Hello", s: 0.2, e: 0.8, p: ","),
+                        V2TranscriptWord(w: "world", s: 1.0, e: 1.9, p: "!"),
+                    ]
+                ),
+                V2TranscriptSegment(
+                    id: 1,
+                    start: 2.1,
+                    end: 4.5,
+                    text: "今天聊播客。",
+                    words: [
+                        V2TranscriptWord(w: "今天", s: 2.1, e: 2.6),
+                        V2TranscriptWord(w: "聊", s: 2.7, e: 3.1),
+                        V2TranscriptWord(w: "播客", s: 3.2, e: 4.4, p: "。"),
+                    ]
+                ),
+            ]
+        )
+        let translation = "[00:00.000]你好，世界！\n[00:02.100]Talking podcasts today.\n"
+        let lines = LyricDocument.build(from: payload, translationLRC: translation)
+
+        let english = lines[0]
+        #expect(english.text == "Hello, world!")
+        #expect(english.translation == "你好，世界！")
+        #expect(english.words?.count == 2)
+        #expect(LyricDocument.spokenCharacterCount(for: english, positionMilliseconds: 100, nextLineStartMilliseconds: 2_100) == 0)
+        #expect(LyricDocument.spokenCharacterCount(for: english, positionMilliseconds: 500, nextLineStartMilliseconds: 2_100) == 6) // "Hello,"
+        #expect(LyricDocument.spokenCharacterCount(for: english, positionMilliseconds: 1_100, nextLineStartMilliseconds: 2_100) == 13) // "Hello, world!"
+
+        let cjk = lines[1]
+        #expect(cjk.text == "今天聊播客。")
+        #expect(cjk.translation == "Talking podcasts today.")
+        #expect(LyricDocument.spokenCharacterCount(for: cjk, positionMilliseconds: 2_200, nextLineStartMilliseconds: 4_500) == 2) // "今天"
+        #expect(LyricDocument.spokenCharacterCount(for: cjk, positionMilliseconds: 2_800, nextLineStartMilliseconds: 4_500) == 3) // "今天聊"
+        #expect(LyricDocument.spokenCharacterCount(for: cjk, positionMilliseconds: 3_500, nextLineStartMilliseconds: 4_500) == 6) // "今天聊播客。"
+    }
+
+    @Test("V2 line-granularity payload degrades smoothly to line-duration estimation")
+    func v2LineGranularityFallback() {
+        let payload = V2TranscriptPayload(
+            engine: "replicate-whisperx",
+            granularity: .line,
+            detectedLanguage: "en",
+            duration: 4.0,
+            segments: [
+                V2TranscriptSegment(id: 0, start: 0.0, end: 4.0, text: "First second third"),
+            ]
+        )
+        let lines = LyricDocument.build(from: payload, translationLRC: nil)
+        #expect(lines[0].words == nil)
+        let mid = LyricDocument.spokenCharacterCount(
+            for: lines[0], positionMilliseconds: 2_000, nextLineStartMilliseconds: 4_000
+        )
+        #expect(mid > 0 && mid <= lines[0].text.count)
+    }
+
+    @Test("V2 build keeps each segment ahead of its equal-timestamp end spacer")
+    func v2BuildPreservesSegmentBeforeEqualTimestampSpacer() {
+        let payload = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .line,
+            detectedLanguage: "en",
+            duration: 5.0,
+            segments: [
+                V2TranscriptSegment(id: 0, start: 1.0, end: 1.0, text: "Instant"),
+                V2TranscriptSegment(id: 1, start: 3.0, end: 3.0, text: "Later"),
+            ]
+        )
+        let lines = LyricDocument.build(from: payload, translationLRC: nil)
+        #expect(lines.count == 4)
+        #expect(lines[0].startMilliseconds == 1_000 && lines[0].text == "Instant")
+        #expect(lines[1].startMilliseconds == 1_000 && lines[1].text == "")
+        #expect(lines[2].startMilliseconds == 3_000 && lines[2].text == "Later")
+        #expect(lines[3].startMilliseconds == 3_000 && lines[3].text == "")
+    }
 }

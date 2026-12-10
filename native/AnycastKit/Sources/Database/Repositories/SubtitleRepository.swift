@@ -5,7 +5,12 @@ import GRDB
 
 public struct SubtitleRepository: Sendable {
     let database: AppDatabase
-    init(database: AppDatabase) { self.database = database }
+    let wordStore: TranscriptWordStore?
+
+    init(database: AppDatabase, wordStore: TranscriptWordStore? = nil) {
+        self.database = database
+        self.wordStore = wordStore
+    }
 
     @concurrent
     public func get(byEnclosureURL url: String) async throws -> SubtitleRow? {
@@ -14,6 +19,14 @@ public struct SubtitleRepository: Sendable {
                 db, sql: "SELECT * FROM subtitle WHERE enclosureUrl = ?", arguments: [url]
             )
         }
+    }
+
+    /// Loads the gzipped V2 word-level payload referenced by `row`, or nil when
+    /// absent / legacy line-level.
+    @concurrent
+    public func loadWordPayload(for row: SubtitleRow) async -> V2TranscriptPayload? {
+        guard let wordStore, let path = row.wordPayloadPath, !path.isEmpty else { return nil }
+        return await wordStore.load(relativePath: path)
     }
 
     /// url → status map for the polling set (subtitle.dart `list`).
@@ -51,10 +64,63 @@ public struct SubtitleRepository: Sendable {
         }
     }
 
+    /// Persists a V2 transcript payload: writes the gzipped word-level file
+    /// when `granularity == .word` and a `wordStore` is configured, then
+    /// upserts the compact line-level `subtitle` row with V2 metadata. Cleans
+    /// up any superseded `.json.gz` file on overwrite or newly written file on
+    /// database failure so disk storage stays in sync with SQLite.
+    @concurrent
+    public func saveV2Payload(_ payload: V2TranscriptPayload, forEnclosureURL url: String) async throws {
+        guard let language = payload.resolvedLanguage else { return }
+        let lineJSON = SubtitleSegment.encode(payload.subtitleSegments)
+        guard !lineJSON.isEmpty, lineJSON != "null" else { return }
+
+        let existingWordPath = try? await database.queue.read { db in
+            try String.fetchOne(
+                db, sql: "SELECT wordPayloadPath FROM subtitle WHERE enclosureUrl = ?", arguments: [url]
+            )
+        }
+
+        var wordPath: String?
+        if payload.granularity == .word, let wordStore {
+            wordPath = try? await wordStore.save(payload, forEnclosureURL: url)
+        }
+
+        let row = SubtitleRow(
+            enclosureUrl: url,
+            status: "succeeded",
+            subtitle: lineJSON,
+            language: language,
+            summary: nil,
+            engine: payload.engine,
+            granularity: payload.granularity.rawValue,
+            payloadVersion: payload.schemaVersion,
+            wordPayloadPath: wordPath
+        )
+        do {
+            try await insert(row)
+        } catch {
+            if let wordStore, let wordPath, !wordPath.isEmpty, wordPath != existingWordPath {
+                await wordStore.remove(relativePath: wordPath)
+            }
+            throw error
+        }
+        if let wordStore, let existingWordPath, !existingWordPath.isEmpty, existingWordPath != wordPath {
+            await wordStore.remove(relativePath: existingWordPath)
+        }
+    }
+
     @concurrent
     public func delete(byEnclosureURL url: String) async throws {
-        try await database.queue.write { db in
+        let wordPath = try await database.queue.write { db -> String? in
+            let existingPath = try String.fetchOne(
+                db, sql: "SELECT wordPayloadPath FROM subtitle WHERE enclosureUrl = ?", arguments: [url]
+            )
             try db.execute(sql: "DELETE FROM subtitle WHERE enclosureUrl = ?", arguments: [url])
+            return existingPath
+        }
+        if let wordStore, let wordPath, !wordPath.isEmpty {
+            await wordStore.remove(relativePath: wordPath)
         }
     }
 }

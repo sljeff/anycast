@@ -55,6 +55,7 @@ final class UIContext {
     let api: APIClient
 
     let paths: ApplicationPaths
+    let wordStore: TranscriptWordStore
 
     // The M2 audio stack (PlaybackStack members, flattened for screens).
     let playback: PlaybackService
@@ -97,6 +98,7 @@ final class UIContext {
         self.database = database
         self.api = api
         self.paths = paths
+        self.wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
         self.playback = playback
         self.cacheStore = cacheStore
         self.sleepTimer = sleepTimer

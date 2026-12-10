@@ -228,10 +228,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Homebrew ships no versioned xcodegen formula, so the pin is a
-          # post-install assertion (same pin as CI).
-          brew install xcodegen
-          test "$(xcodegen --version)" = "Version: 2.46.0"
+          # Download the pinned XcodeGen release artifact bundle directly (same
+          # pin and digest as CI).
+          xcodegen_version="2.49.0"
+          xcodegen_sha256="06e03a845e559e433f7f74e44c95f40e098ce0a0b9eb55a46fccabd83ed0db18"
+          xcodegen_dir="${RUNNER_TEMP%/}/xcodegen"
+          xcodegen_zip="${RUNNER_TEMP%/}/xcodegen-${xcodegen_version}.zip"
+          curl -fsSL \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${xcodegen_version}/xcodegen.artifactbundle.zip" \
+            -o "${xcodegen_zip}"
+          echo "${xcodegen_sha256}  ${xcodegen_zip}" | shasum -a 256 -c -
+          rm -rf "${xcodegen_dir}"
+          unzip -q "${xcodegen_zip}" -d "${xcodegen_dir}"
+          export PATH="${xcodegen_dir}/xcodegen.artifactbundle/xcodegen-${xcodegen_version}-macosx/bin:${PATH}"
+          test "$(xcodegen --version)" = "Version: ${xcodegen_version}"
           (
             cd native
             xcodegen generate
@@ -284,11 +294,11 @@ jobs:
 
           verify_profile_uuid \
             "${app_path}" \
-            8556542b-9ee1-4053-87f9-7a8a939124e5 \
+            eb433807-1250-415c-9005-74a037c51af6 \
             Anycast
           verify_profile_uuid \
             "${share_app}" \
-            64282043-b776-4bbb-9f70-7b4bbc5a3a39 \
+            96c653fc-285b-4f20-b879-0ddb7f53cca4 \
             "Share Extension"
           codesign --verify --deep --strict "${app_path}"
 
@@ -322,11 +332,11 @@ jobs:
           fi
           verify_profile_uuid \
             "${exported_app}" \
-            8556542b-9ee1-4053-87f9-7a8a939124e5 \
+            eb433807-1250-415c-9005-74a037c51af6 \
             "Exported Anycast"
           verify_profile_uuid \
             "${exported_app}/PlugIns/ShareExtension.appex" \
-            64282043-b776-4bbb-9f70-7b4bbc5a3a39 \
+            96c653fc-285b-4f20-b879-0ddb7f53cca4 \
             "Exported Share Extension"
           codesign --verify --deep --strict "${exported_app}"
 

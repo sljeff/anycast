@@ -350,6 +350,9 @@ final class ChatViewController: UIViewController {
         inputBar.onSend = { [weak self] text in
             self?.handleSend(text)
         }
+        inputBar.onStop = { [weak self] in
+            self?.conversation.stopStreaming()
+        }
     }
 
     private func buildEmptyState() {
@@ -545,6 +548,24 @@ final class ChatViewController: UIViewController {
             }
             let paths = (oldCount..<currentCount).map { IndexPath(item: $0, section: 0) }
             updateAnimated { self.collectionView.insertItems(at: paths) }
+        case .updatedStreaming(let index):
+            guard collectionView.window != nil,
+                  cachedCount == currentCount,
+                  conversation.messages.indices.contains(index)
+            else {
+                reloadWithoutAnimation()
+                return
+            }
+            let indexPath = IndexPath(item: index, section: 0)
+            UIView.performWithoutAnimation {
+                if let cell = collectionView.cellForItem(at: indexPath)
+                    as? ContainerCollectionViewCell<ChatBubbleView> {
+                    cell.customView.configure(with: conversation.messages[index])
+                }
+                chatLayout.invalidateLayout()
+                collectionView.layoutIfNeeded()
+            }
+            scrollToBottom()
         case .replaced(let index):
             guard collectionView.window != nil, cachedCount == currentCount else {
                 reloadWithoutAnimation()

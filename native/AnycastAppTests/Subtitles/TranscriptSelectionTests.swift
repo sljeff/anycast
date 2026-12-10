@@ -16,6 +16,74 @@ struct TranscriptSelectionTests {
             == "About this part of the episode: \"abc\"\n\nCan you explain this part?")
     }
 
+    @Test("Selection survives V2 async word-payload reload and clears when switching episodes")
+    func selectionSurvivesWordPayloadReload() {
+        let lyrics = LyricsView()
+        let window = LyricsViewScrollTests.mount(lyrics, size: CGSize(width: 402, height: 420))
+        defer { window.isHidden = true }
+
+        let lineOnly = [
+            LyricLine(startMilliseconds: 0, endMilliseconds: 2_000, text: "First sentence.", translation: nil),
+            LyricLine(startMilliseconds: 2_500, endMilliseconds: 5_000, text: "Second sentence.", translation: nil),
+        ]
+        lyrics.updateDocument(lines: lineOnly, positionMilliseconds: 0)
+        window.layoutIfNeeded()
+
+        lyrics.select(1)
+        #expect(lyrics.selectedIndex == 1)
+
+        // Async V2 word-level hydration & translation arrival for the same transcript must not wipe selection.
+        let hydratedWithWords = [
+            LyricLine(
+                startMilliseconds: 0,
+                endMilliseconds: 2_000,
+                text: "First sentence.",
+                translation: "第一句。",
+                words: [LyricWord(startMilliseconds: 0, endMilliseconds: 900, endCharacterCount: 5)]
+            ),
+            LyricLine(
+                startMilliseconds: 2_500,
+                endMilliseconds: 5_000,
+                text: "Second sentence.",
+                translation: "第二句。",
+                words: [LyricWord(startMilliseconds: 2_500, endMilliseconds: 3_500, endCharacterCount: 6)]
+            ),
+        ]
+        lyrics.updateDocument(lines: hydratedWithWords, positionMilliseconds: 0)
+        #expect(lyrics.selectedIndex == 1, "same-line V2 word/translation reload must keep selection")
+
+        // Replacing with a different episode's transcript clears the selection.
+        let otherEpisode = [
+            LyricLine(startMilliseconds: 0, endMilliseconds: 2_000, text: "Different episode.", translation: nil),
+        ]
+        lyrics.updateDocument(lines: otherEpisode, positionMilliseconds: 0)
+        #expect(lyrics.selectedIndex == nil, "switching episodes must clear selection")
+    }
+
+    @Test("ChatInputBar with a quote chip keeps the V2 Stop button active while streaming")
+    func quotedChatInputBarKeepsStopButton() throws {
+        let bar = ChatInputBar()
+        var stopped = false
+        bar.onStop = { stopped = true }
+        bar.setQuote("Quoted transcript line")
+
+        let send = try #require(Self.findButton(in: bar, labeled: "Send message"))
+        #expect(send.isEnabled, "quote alone enables Send when idle")
+
+        bar.setSending(true)
+        #expect(send.isEnabled && send.accessibilityLabel == "Stop generating")
+        send.sendActions(for: .touchUpInside)
+        #expect(stopped, "tapping Stop during streaming must invoke onStop even when a quote chip is attached")
+    }
+
+    private static func findButton(in view: UIView, labeled label: String) -> UIButton? {
+        if let button = view as? UIButton, button.accessibilityLabel == label { return button }
+        for subview in view.subviews {
+            if let found = findButton(in: subview, labeled: label) { return found }
+        }
+        return nil
+    }
+
     @Test("Selecting, moving and clearing a line; tap seeks only without a selection")
     func selectMoveClear() async throws {
         guard let context = (UIApplication.shared.delegate as? AppDelegate)?.environment.uiContext,
