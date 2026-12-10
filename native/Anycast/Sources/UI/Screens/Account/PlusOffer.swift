@@ -28,7 +28,7 @@ nonisolated enum PlusOffer {
     static let name = "Anycast Plus"
     static let headline = "Understand any podcast, in any language"
 
-    /// "50 AI transcripts a month", the headline benefit.
+    /// "100 AI transcripts a month", the headline benefit.
     static var transcriptsLine: String { "\(plusTotal) AI transcripts a month" }
 
     /// One line for tight places: the plates and the paywall's feature line.

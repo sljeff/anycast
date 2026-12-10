@@ -83,10 +83,10 @@ struct PaywallModelTests {
 
     @Test("USD under a dollar renders cents per transcript")
     func perTranscriptUSD() {
-        // 23.99 / 12 / 50 = $0.0400
-        #expect(Self.ready(Self.usdPlans()).perTranscript == "≈4¢")
-        // 29.99 / 12 / 50 = $0.04998 rounds to 5¢.
-        #expect(Self.ready(Self.usdPlans(yearly: Decimal(string: "29.99"))).perTranscript == "≈5¢")
+        // 23.99 / 12 / 100 = $0.01999 -> 2¢
+        #expect(Self.ready(Self.usdPlans()).perTranscript == "≈2¢")
+        // 35.99 / 12 / 100 = $0.02999 -> 3¢
+        #expect(Self.ready(Self.usdPlans(yearly: Decimal(string: "35.99"))).perTranscript == "≈3¢")
         // Never "≈0¢".
         #expect(Self.ready(Self.usdPlans(yearly: 1)).perTranscript == "≈1¢")
     }
@@ -94,16 +94,16 @@ struct PaywallModelTests {
     @Test("A non-USD currency uses the product's formatter")
     func perTranscriptEuro() {
         let model = Self.ready(Self.euroPlans())
-        // 24.99 / 12 / 50 = 0.04165
-        #expect(model.perTranscript == "≈€0.04")
+        // 24.99 / 12 / 100 = 0.020825
+        #expect(model.perTranscript == "≈€0.02")
         // 24.99 / 12 = 2.0825
         #expect(model.yearlyPerMonth == "€2.08")
     }
 
     @Test("USD at a dollar or more uses the formatter instead of cents")
     func perTranscriptLargeUSD() {
-        // 1200 / 12 / 50 = $2.00
-        #expect(Self.ready(Self.usdPlans(yearly: 1200)).perTranscript == "≈$2.00")
+        // 1200 / 12 / 100 = $1.00
+        #expect(Self.ready(Self.usdPlans(yearly: 1200)).perTranscript == "≈$1.00")
     }
 
     @Test("Yearly per month is annual divided by twelve")
@@ -225,7 +225,7 @@ struct PaywallModelTests {
     func features() {
         let features = Self.ready(Self.usdPlans()).features
         #expect(features.map(\.title) == [
-            "50 AI transcripts a month", "Bilingual subtitles", "Follows your account",
+            "100 AI transcripts a month", "Bilingual subtitles", "Follows your account",
         ])
         #expect(features[0].subtitle == "Free accounts get 10 in total")
         #expect(features[1].subtitle == "Read along in 11 languages")
@@ -239,7 +239,7 @@ struct PaywallModelTests {
         let standard = PaywallModel(variant: .standard)
         #expect(standard.headline == "Understand any podcast, in any language")
         #expect(standard.contextLine == nil)
-        #expect(PaywallModel.featureLine == "50 AI transcripts a month · bilingual subtitles")
+        #expect(PaywallModel.featureLine == "100 AI transcripts a month · bilingual subtitles")
 
         let quota = PaywallModel(variant: .quota(Self.episode))
         #expect(quota.headline == "Keep going with this episode")
@@ -248,12 +248,12 @@ struct PaywallModelTests {
         #expect(quota.episode == Self.episode)
     }
 
-    @Test("Quota figures are 50 and the per-transcript price")
+    @Test("Quota figures are 100 and the per-transcript price")
     func figures() {
         let figures = Self.ready(Self.usdPlans(), variant: .quota(Self.episode)).figures
         #expect(figures == [
-            PaywallModel.Figure(value: "50", caption: "more every month"),
-            PaywallModel.Figure(value: "≈4¢", caption: "each, on Yearly"),
+            PaywallModel.Figure(value: "100", caption: "more every month"),
+            PaywallModel.Figure(value: "≈2¢", caption: "each, on Yearly"),
         ])
     }
 

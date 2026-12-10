@@ -20,7 +20,7 @@ nonisolated enum AccountPageModel {
 
     /// AI transcripts included per period.
     static let freeTotal = 10
-    static let plusTotal = 50
+    static let plusTotal = 100
     // The offer copy (PlusOffer) derives from these two numbers.
 
     // MARK: - Plus entitlement snapshot
@@ -225,20 +225,32 @@ nonisolated enum AccountPageModel {
         var accessibilityValue: String { valueText }
     }
 
-    /// Plus gets the monthly pool; free and expired accounts the lifetime 10.
-    /// The API reports no reset date, so Plus only says "Resets monthly".
-    static func usage(isSubscribed: Bool, remaining: Int?) -> UsageContent {
-        let total = isSubscribed ? plusTotal : freeTotal
-        let note = isSubscribed ? "Resets monthly" : "\(freeTotal) in total"
+    /// Plus gets the monthly pool (100/calendar month UTC); free and expired
+    /// accounts get the lifetime 10. When `/api/v2/me` provides `reset_at`,
+    /// Plus names the reset date; otherwise it falls back to "Resets monthly".
+    static func usage(
+        isSubscribed: Bool,
+        remaining: Int?,
+        total: Int? = nil,
+        resetAt: Date? = nil,
+        timeZone: TimeZone = .current
+    ) -> UsageContent {
+        let resolvedTotal = max(1, total ?? (isSubscribed ? plusTotal : freeTotal))
+        let note: String
+        if isSubscribed {
+            note = resetAt.map { "Resets \(formatDate($0, timeZone: timeZone))" } ?? "Resets monthly"
+        } else {
+            note = "\(resolvedTotal) in total"
+        }
         guard let remaining else {
-            return UsageContent(title: "AI transcripts", left: nil, total: total,
+            return UsageContent(title: "AI transcripts", left: nil, total: resolvedTotal,
                                 valueText: "…", fraction: 0, note: note)
         }
-        let left = clamp(remaining, to: total)
+        let left = clamp(remaining, to: resolvedTotal)
         return UsageContent(
-            title: "AI transcripts", left: left, total: total,
-            valueText: "\(left) of \(total) left",
-            fraction: Double(left) / Double(total), note: note
+            title: "AI transcripts", left: left, total: resolvedTotal,
+            valueText: "\(left) of \(resolvedTotal) left",
+            fraction: Double(left) / Double(resolvedTotal), note: note
         )
     }
 

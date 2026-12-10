@@ -31,6 +31,7 @@ final class ChatInputBar: UIView {
     }
 
     var onSend: ((String) -> Void)?
+    var onStop: (() -> Void)?
 
     private let glass = GlassContainerView(cornerRadius: Metrics.pillRadius)
     private let textView = UITextView()
@@ -205,6 +206,10 @@ final class ChatInputBar: UIView {
     }
 
     private func submit() {
+        if isSending {
+            onStop?()
+            return
+        }
         guard hasText else { return }
         onSend?(textView.text)
     }
@@ -215,17 +220,21 @@ final class ChatInputBar: UIView {
     }
 
     private func refreshSendState() {
-        let canSend = hasText && !isSending
-        let changed = sendButton.isEnabled != canSend
-        sendButton.isEnabled = canSend
+        let showStop = isSending
+        let isVisible = showStop || hasText
+        let glyphName = showStop ? "stop.fill" : "arrow.up"
+        sendButton.setImage(UIImage(systemName: glyphName), for: .normal)
+        sendButton.accessibilityLabel = showStop ? "Stop generating" : "Send message"
+        let changed = sendButton.isEnabled != isVisible
+        sendButton.isEnabled = isVisible
         placeholderLabel.isHidden = !textView.text.isEmpty
         guard changed else { return }
         guard window != nil else {
-            applySendVisibility(canSend)
+            applySendVisibility(isVisible)
             return
         }
         UIView.animate(withDuration: Motion.quick) {
-            self.applySendVisibility(canSend)
+            self.applySendVisibility(isVisible)
         }
     }
 

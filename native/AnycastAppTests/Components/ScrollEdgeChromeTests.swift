@@ -226,8 +226,10 @@ struct ScrollEdgeChromeTests {
     // MARK: - Helpers
 
     private final class SilentTransport: ChatTransport {
-        func chat(
-            enclosureURL: String, input: String, history: [[String: String]]
+        func streamChat(
+            enclosureURL: String,
+            messages: [V2ChatMessage],
+            onDelta: @escaping @MainActor (String) -> Void
         ) async -> ChatTransportOutcome {
             .reply("ok")
         }

@@ -1,9 +1,10 @@
+import AnycastKit
 import Foundation
 
-/// `GET /api/user`'s `remaining`, read in one place so the Settings account
-/// rows, the Membership page and the transcript refusal path agree. Nil when
-/// the request fails or answers login-required (callers decide whether that
-/// escalates; none of them do).
+/// `GET /api/v2/me` reader shared by the Settings account rows, the Membership
+/// page, and the transcript refusal path. Nil when the request fails or
+/// answers unauthorized (callers decide whether that escalates; none of them
+/// do).
 @MainActor
 enum AccountRemaining {
 
@@ -11,9 +12,35 @@ enum AccountRemaining {
         #if DEBUG
         if let state = PlusDebug.state { return state.remaining }
         #endif
-        guard let result = try? await context.api.getUser(), case .user(let user) = result else {
+        return await fetchProfile(context: context)?.quota.remaining
+    }
+
+    static func fetchProfile(context: UIContext) async -> V2MeProfile? {
+        #if DEBUG
+        if let state = PlusDebug.state {
+            let isPlus = state.isSubscribed
+            let total = isPlus ? AccountPageModel.plusTotal : AccountPageModel.freeTotal
+            let remaining = state.remaining ?? total
+            return V2MeProfile(
+                uid: "debug",
+                plan: isPlus ? .plus : .free,
+                plusExpiredAt: nil,
+                quota: V2Quota(
+                    unit: "episode",
+                    window: isPlus ? .monthly : .lifetime,
+                    total: total,
+                    used: max(0, total - remaining),
+                    remaining: remaining,
+                    resetAt: nil
+                )
+            )
+        }
+        #endif
+        guard let result = try? await context.api.getMeV2(),
+              case .profile(let profile) = result
+        else {
             return nil
         }
-        return user.remaining
+        return profile
     }
 }

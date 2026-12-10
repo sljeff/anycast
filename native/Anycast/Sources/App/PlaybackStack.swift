@@ -48,19 +48,29 @@ final class PlaybackStack {
             }
         )
 
-        // Static, thread-safe token accessor — the closure captures nothing.
-        let api = APIClient(client: HTTPClient(), tokenProvider: {
-            try await AuthController.currentToken()
-        })
+        // Static, thread-safe token accessors — closures capture nothing.
+        let api = APIClient(
+            host: AppConfiguration.apiHost,
+            v2Host: AppConfiguration.v2APIHost,
+            client: HTTPClient(),
+            tokenProvider: {
+                try await AuthController.currentToken(forcingRefresh: false)
+            },
+            forceRefreshTokenProvider: {
+                try await AuthController.currentToken(forcingRefresh: true)
+            }
+        )
+        let wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
+        let subtitleRepository = database.subtitleRepository(wordStore: wordStore)
 
         let subtitles = SubtitlePollController(
             api: api,
-            subtitles: database.subtitleRepository()
+            subtitles: subtitleRepository
         )
         let translations = TranslationPollController(
             api: api,
             translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
+            subtitles: subtitleRepository,
             targetLanguage: { [weak box] in box?.current.targetLanguage ?? "" },
             subtitleStatuses: { [weak subtitles] in subtitles?.statuses ?? [:] }
         )

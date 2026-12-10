@@ -10,8 +10,8 @@ struct PlusOfferTests {
         #expect(PlusOffer.freeTotal == AccountPageModel.freeTotal)
         #expect(PlusOffer.plusTotal == AccountPageModel.plusTotal)
         #expect(PlusOffer.languageCount == 11)
-        #expect(PlusOffer.transcriptsLine == "50 AI transcripts a month")
-        #expect(PlusOffer.shortLine == "50 AI transcripts a month · bilingual subtitles")
+        #expect(PlusOffer.transcriptsLine == "100 AI transcripts a month")
+        #expect(PlusOffer.shortLine == "100 AI transcripts a month · bilingual subtitles")
         #expect(PlusOffer.freePitch == "10 free AI transcripts")
     }
 
@@ -20,7 +20,7 @@ struct PlusOfferTests {
         let benefits = PlusOffer.benefits()
         #expect(benefits.map(\.icon) == [.transcripts, .subtitles, .account])
         #expect(benefits.map(\.title) == [
-            "50 AI transcripts a month", "Bilingual subtitles", "Follows your account",
+            "100 AI transcripts a month", "Bilingual subtitles", "Follows your account",
         ])
         for benefit in benefits {
             #expect(!benefit.title.contains("$"))
@@ -31,9 +31,9 @@ struct PlusOfferTests {
 
     @Test("Plate line: the offer, or the plain fact that the free pool is gone")
     func plateSubtitle() {
-        #expect(PlusOffer.plateSubtitle(remaining: nil, signedIn: false) == "50 AI transcripts a month")
-        #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: false) == "50 AI transcripts a month")
-        #expect(PlusOffer.plateSubtitle(remaining: 3, signedIn: true) == "50 AI transcripts a month")
+        #expect(PlusOffer.plateSubtitle(remaining: nil, signedIn: false) == "100 AI transcripts a month")
+        #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: false) == "100 AI transcripts a month")
+        #expect(PlusOffer.plateSubtitle(remaining: 3, signedIn: true) == "100 AI transcripts a month")
         #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: true) == "You've used all 10 free transcripts")
     }
 
@@ -42,7 +42,7 @@ struct PlusOfferTests {
         #expect(PaywallModel.loadingMessage == "Loading prices")
         #expect(PaywallModel.unavailableMessage == "Prices aren't available right now")
         #expect(PaywallModel.retryTitle == "Retry")
-        #expect(PaywallModel.welcomeToast == "Plus is on · 50 AI transcripts a month")
+        #expect(PaywallModel.welcomeToast == "Plus is on · 100 AI transcripts a month")
         var model = PaywallModel(variant: .standard)
         #expect(model.availability == .loading)
         #expect(model.planRows.isEmpty)

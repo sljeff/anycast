@@ -8,7 +8,7 @@ public enum Schema {
 
     /// `PRAGMA user_version` — the database schema version, not the app
     /// version (AGENTS.md).
-    public static let version = 5
+    public static let version = 6
 
     /// Historical migration steps, ported from `migrations` in helper.dart.
     /// Keys are target schema versions; released steps are append-only.
@@ -23,6 +23,15 @@ public enum Schema {
         // id-DESC order via the tie-break.
         5: [
             "ALTER TABLE historyEpisode ADD COLUMN lastPlayedAt INTEGER",
+        ],
+        // 5 -> 6. V2 Modal word-level transcript metadata. Existing rows keep
+        // NULL engine/granularity/wordPayloadPath and payloadVersion = 1, so
+        // they continue rendering seamlessly at line granularity.
+        6: [
+            "ALTER TABLE subtitle ADD COLUMN engine TEXT",
+            "ALTER TABLE subtitle ADD COLUMN granularity TEXT",
+            "ALTER TABLE subtitle ADD COLUMN payloadVersion INTEGER DEFAULT 1",
+            "ALTER TABLE subtitle ADD COLUMN wordPayloadPath TEXT",
         ],
     ]
 
@@ -107,7 +116,11 @@ public enum Schema {
           status TEXT,
           subtitle TEXT,
           language TEXT,
-          summary TEXT
+          summary TEXT,
+          engine TEXT,
+          granularity TEXT,
+          payloadVersion INTEGER DEFAULT 1,
+          wordPayloadPath TEXT
         )
         """,
         """

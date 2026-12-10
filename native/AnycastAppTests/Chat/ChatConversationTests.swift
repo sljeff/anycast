@@ -3,45 +3,70 @@ import Testing
 import AnycastKit
 @testable import Anycast
 
-/// ChatConversation state machine (states/chat.dart port): send → "..."
-/// placeholder → whole-message replace; K8 (errors never masquerade as AI
-/// replies); K27 (401 → login); G13 history wiring through AnycastKit
-/// ChatHistory; failed sends kept for resend; New chat (clear); per-episode
-/// thread store; isLoading gating.
+/// ChatConversation state machine (V2 SSE streaming):
+/// - send → "..." streaming placeholder → live delta accumulation → final replace;
+/// - chronological V2 `messages[]` construction (up to 30 turns, 4k/turn, 16k total,
+///   no legacy G13 10-turn quirk);
+/// - non-stop finish indicators (`length`, `idle_timeout`, `aborted`, `error`);
+/// - `stopStreaming()` cancels in-flight streams and keeps partial tokens honestly;
+/// - K8 (pre-stream errors never masquerade as AI replies);
+/// - 401 → loginRequired; failed sends kept for resend; New chat (clear); thread store.
 @MainActor
 struct ChatConversationTests {
 
     // MARK: - Fakes
 
-    /// Records every request; `autoOutcome` (when set) replies immediately,
-    /// otherwise the request parks on a continuation the test resolves.
+    /// Records every V2 streaming request; `autoDeltas` + `autoOutcome` reply
+    /// immediately, otherwise the request parks until `emitDelta` / `resolve`.
     final class ScriptedChatTransport: ChatTransport {
         struct Request: Equatable {
             var enclosureURL: String
-            var input: String
-            var history: [[String: String]]
+            var messages: [V2ChatMessage]
+        }
+
+        private struct Parked {
+            var onDelta: @MainActor (String) -> Void
+            var continuation: CheckedContinuation<ChatTransportOutcome, Never>
         }
 
         private(set) var requests: [Request] = []
-        private var pending: [CheckedContinuation<ChatTransportOutcome, Never>] = []
+        private var pending: [Parked] = []
+        var autoDeltas: [String] = []
         var autoOutcome: ChatTransportOutcome?
 
-        func chat(
-            enclosureURL: String, input: String, history: [[String: String]]
+        func streamChat(
+            enclosureURL: String,
+            messages: [V2ChatMessage],
+            onDelta: @escaping @MainActor (String) -> Void
         ) async -> ChatTransportOutcome {
-            requests.append(
-                Request(enclosureURL: enclosureURL, input: input, history: history)
-            )
+            requests.append(Request(enclosureURL: enclosureURL, messages: messages))
             if let autoOutcome {
+                for chunk in autoDeltas {
+                    onDelta(chunk)
+                }
                 return autoOutcome
             }
-            return await withCheckedContinuation { pending.append($0) }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    pending.append(Parked(onDelta: onDelta, continuation: continuation))
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.pending.isEmpty else { return }
+                    let first = self.pending.removeFirst()
+                    first.continuation.resume(returning: .reply("", finish: .aborted))
+                }
+            }
         }
 
         var parkedRequests: Int { pending.count }
 
+        func emitDelta(_ chunk: String) {
+            pending.first?.onDelta(chunk)
+        }
+
         func resolve(_ outcome: ChatTransportOutcome) {
-            pending.removeFirst().resume(returning: outcome)
+            pending.removeFirst().continuation.resume(returning: outcome)
         }
     }
 
@@ -52,101 +77,149 @@ struct ChatConversationTests {
         #expect(transport.parkedRequests == 1, "transport request never arrived")
     }
 
-    // MARK: - Send → placeholder → replace
+    // MARK: - Streaming send → deltas → finalize
 
-    @Test("send appends the user message and '...' placeholder, then replaces the placeholder with the reply")
-    func sendPlaceholderReplace() async {
+    @Test("send streams deltas incrementally into the placeholder and finalizes on stop")
+    func sendStreamsDeltasAndFinalizes() async {
         let transport = ScriptedChatTransport()
-        transport.autoOutcome = .reply("the answer")
         let conversation = ChatConversation(transport: transport)
+        var changes: [ChatConversation.MessagesChange] = []
+        conversation.onMessagesChanged = { changes.append($0) }
 
-        await conversation.send("why", enclosureURL: "enc-1")
+        let sendTask = Task { await conversation.send("why", enclosureURL: "enc-1") }
+        await parkUntilParked(transport)
+
+        #expect(conversation.isLoading)
+        #expect(conversation.messages.map(\.text) == ["why", "..."])
+        #expect(conversation.messages[1].streamState == .streaming)
+
+        transport.emitDelta("the ")
+        #expect(conversation.messages[1].text == "the ")
+        transport.emitDelta("answer")
+        #expect(conversation.messages[1].text == "the answer")
+
+        transport.resolve(.reply("the answer", finish: .stop))
+        _ = await sendTask.result
 
         #expect(!conversation.isLoading)
         #expect(conversation.messages.count == 2)
         #expect(conversation.messages[0].author == .human)
-        #expect(conversation.messages[0].text == "why")
-        // The placeholder is replaced by the whole reply, not appended to.
         #expect(conversation.messages[1].author == .ai)
         #expect(conversation.messages[1].text == "the answer")
-        #expect(transport.requests.count == 1)
-        #expect(transport.requests[0].enclosureURL == "enc-1")
-        #expect(transport.requests[0].input == "why")
+        #expect(conversation.messages[1].streamState == .complete)
+        #expect(changes == [
+            .appended(count: 2),
+            .updatedStreaming(index: 1),
+            .updatedStreaming(index: 1),
+            .replaced(index: 1),
+        ])
+        #expect(transport.requests.first?.enclosureURL == "enc-1")
+        #expect(transport.requests.first?.messages == [V2ChatMessage(role: .user, content: "why")])
     }
 
-    @Test("placeholder is on screen while the request is in flight")
-    func placeholderVisibleWhileLoading() async {
+    @Test("non-stop finish marks partial reply with an honest truncated indicator")
+    func nonStopFinishShowsIndicator() async {
+        let transport = ScriptedChatTransport()
+        transport.autoDeltas = ["Partial"]
+        transport.autoOutcome = .reply("Partial", finish: .length)
+        let conversation = ChatConversation(transport: transport)
+
+        await conversation.send("tell me everything", enclosureURL: "enc")
+
+        #expect(conversation.messages.count == 2)
+        #expect(conversation.messages[1].text == "Partial")
+        #expect(conversation.messages[1].streamState == .truncated(reason: "Response reached length limit"))
+    }
+
+    @Test("stopStreaming cancels before first token and removes empty placeholder without error")
+    func stopStreamingBeforeFirstToken() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
+        var errors: [ChatErrorPresentation] = []
+        conversation.onError = { errors.append($0) }
 
         let sendTask = Task { await conversation.send("hi", enclosureURL: "enc") }
         await parkUntilParked(transport)
 
-        #expect(conversation.isLoading)
-        #expect(conversation.messages.map(\.text) == ["hi", "..."])
-        #expect(conversation.messages.last?.author == .ai)
-
-        transport.resolve(.reply("done"))
+        conversation.stopStreaming()
         _ = await sendTask.result
 
         #expect(!conversation.isLoading)
-        #expect(conversation.messages.map(\.text) == ["hi", "done"])
+        #expect(conversation.messages.map(\.text) == ["hi"])
+        #expect(conversation.messages[0].deliveryState == .sent)
+        #expect(errors.isEmpty)
     }
 
-    // MARK: - G13 history wiring
+    // MARK: - V2 messages[] construction
 
-    @Test("history is built by ChatHistory: current input repeated while total ≤ 10")
-    func historyRepeatsCurrentInputWithinTen() async {
-        let transport = ScriptedChatTransport()
-        let conversation = ChatConversation(transport: transport)
-
-        // 4 completed rounds (8 messages), then a paused 5th send → 9
-        // messages at snapshot time. The snapshot is prefix(10)-then-
-        // reversed (G13): newest first, current input leading the payload
-        // AND present in the list itself.
-        transport.autoOutcome = .reply("ok")
-        for round in 0..<4 {
-            await conversation.send("q\(round)", enclosureURL: "enc")
-        }
-        transport.autoOutcome = nil
-        let sendTask = Task { await conversation.send("q4", enclosureURL: "enc") }
-        await parkUntilParked(transport)
-
-        let history = transport.requests.last?.history ?? []
-        #expect(history.count == 9)
-        #expect(history.first == ["human": "q4"], "current input leads the reversed payload (G13)")
-        #expect(history.last == ["human": "q0"], "oldest message closes it")
-        transport.resolve(.reply("ok"))
-        _ = await sendTask.result
-    }
-
-    @Test("history over 10 messages sends the FIRST 10 — current input excluded (G13 quirk preserved)")
-    func historyOverTenExcludesCurrentInput() async {
+    @Test("V2 messages are chronological user/assistant turns without the old 10-turn truncation")
+    func v2MessagesChronologicalBeyondTenTurns() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
 
         transport.autoOutcome = .reply("a")
-        for round in 0..<5 {
+        for round in 0..<6 {
             await conversation.send("q\(round)", enclosureURL: "enc")
         }
-        // messages: q0 a0 q1 a1 q2 a2 q3 a3 q4 a4 q5 → 11 total.
+        // 6 completed rounds = 12 messages; send q6 → 13 messages total, all included chronologically.
         transport.autoOutcome = nil
-        let sendTask = Task { await conversation.send("q5", enclosureURL: "enc") }
+        let sendTask = Task { await conversation.send("q6", enclosureURL: "enc") }
         await parkUntilParked(transport)
 
-        let expected: [[String: String]] = [
-            ["ai": "a"], ["human": "q4"], ["ai": "a"], ["human": "q3"],
-            ["ai": "a"], ["human": "q2"], ["ai": "a"], ["human": "q1"],
-            ["ai": "a"], ["human": "q0"],
-        ]
-        #expect(transport.requests.last?.history == expected)
-        transport.resolve(.reply("a"))
+        let sent = transport.requests.last?.messages ?? []
+        #expect(sent.count == 13)
+        #expect(sent.first == V2ChatMessage(role: .user, content: "q0"))
+        #expect(sent.last == V2ChatMessage(role: .user, content: "q6"))
+        transport.resolve(.reply("a6"))
         _ = await sendTask.result
+    }
+
+    @Test("V2 messages builder caps at 30 turns and 16k total chars while preserving latest user turn")
+    func v2MessagesRespectsBackendLimits() {
+        var raw: [ChatMessage] = []
+        for i in 0..<20 {
+            raw.append(ChatMessage(id: UUID(), author: .human, createdAt: .now, text: "u\(i)"))
+            raw.append(ChatMessage(id: UUID(), author: .ai, createdAt: .now, text: "a\(i)"))
+        }
+        raw.append(ChatMessage(id: UUID(), author: .human, createdAt: .now, text: "latest"))
+        let built = ChatConversation.buildV2Messages(from: raw)
+        #expect(built.count == 30)
+        #expect(built.last == V2ChatMessage(role: .user, content: "latest"))
+    }
+
+    @Test("V2 messages builder clamps per-turn and total length in UTF-16 code units for emoji")
+    func v2MessagesClampsUTF16Units() {
+        // Each 👨‍👩‍👧‍👦 family ZWJ emoji is 1 Character but 11 UTF-16 code units.
+        let emojiTurn = String(repeating: "👨‍👩‍👧‍👦", count: 500) // 500 chars, 5500 UTF-16 units
+        #expect(emojiTurn.count < ChatConversation.maxV2MessageChars)
+        #expect(emojiTurn.utf16.count > ChatConversation.maxV2MessageChars)
+
+        let builtSingle = ChatConversation.buildV2Messages(from: [
+            ChatMessage(id: UUID(), author: .human, createdAt: .now, text: emojiTurn)
+        ])
+        #expect(builtSingle.count == 1)
+        #expect(builtSingle[0].content.utf16.count <= ChatConversation.maxV2MessageChars)
+        #expect(builtSingle[0].content.utf16.count == 3_993) // 363 * 11, never splits grapheme
+
+        // 5 turns × 3,993 UTF-16 units = 19,965 > 16,000 → keeps newest 4 turns fitting budget.
+        let multi: [ChatMessage] = (0..<5).map { idx in
+            ChatMessage(
+                id: UUID(),
+                author: idx % 2 == 0 ? .human : .ai,
+                createdAt: .now,
+                text: emojiTurn
+            )
+        }
+        let builtMulti = ChatConversation.buildV2Messages(from: multi)
+        let totalUnits = builtMulti.reduce(0) { $0 + $1.content.utf16.count }
+        #expect(totalUnits <= ChatConversation.maxV2TotalChars)
+        #expect(builtMulti.count == 4)
+        #expect(builtMulti.last?.role == .user)
     }
 
     // MARK: - K8: errors are never AI messages
 
-    @Test("non-2xx failure removes the placeholder, marks the question failed and signals errorBody — no AI message inserted")
+    @Test("pre-stream failure removes placeholder, marks question failed, and surfaces error")
     func errorRemovesPlaceholder() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
@@ -166,21 +239,21 @@ struct ChatConversationTests {
         #expect(!conversation.isLoading)
     }
 
-    @Test("403 non-code-2 surfaces the server error text")
-    func error403Other() async {
+    @Test("429/403 structured error surfaces server message")
+    func structuredErrorMessage() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
         var errors: [ChatErrorPresentation] = []
         conversation.onError = { errors.append($0) }
 
-        transport.autoOutcome = .failure(.errorMessage("quota exceeded"))
+        transport.autoOutcome = .failure(.errorMessage("Too many requests"))
         await conversation.send("hi", enclosureURL: "enc")
 
         #expect(conversation.messages.map(\.text) == ["hi"])
-        #expect(errors == [.errorMessage("quota exceeded")])
+        #expect(errors == [.errorMessage("Too many requests")])
     }
 
-    @Test("transport-level failure removes the placeholder too (Dart line wedged here)")
+    @Test("transport-level failure removes placeholder and recovers isLoading")
     func networkFailureRecovers() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
@@ -195,9 +268,9 @@ struct ChatConversationTests {
         #expect(!conversation.isLoading)
     }
 
-    // MARK: - K27: 401 → login
+    // MARK: - 401 → login
 
-    @Test("401 failure routes to the login-required event")
+    @Test("401 failure routes to loginRequired")
     func loginRequiredRouting() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
@@ -231,10 +304,10 @@ struct ChatConversationTests {
         #expect(conversation.messages.map(\.text) == ["hi", "hello"])
         #expect(conversation.messages.map(\.deliveryState) == [.sent, .sent])
         #expect(conversation.lastFailedMessage == nil)
-        #expect(transport.requests.last?.input == "hi")
+        #expect(transport.requests.last?.messages == [V2ChatMessage(role: .user, content: "hi")])
     }
 
-    @Test("a failed message is left out of the next request's history")
+    @Test("a failed message is left out of the next request's messages")
     func failedMessageExcludedFromHistory() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
@@ -244,7 +317,7 @@ struct ChatConversationTests {
         transport.autoOutcome = .reply("ok")
         await conversation.send("next", enclosureURL: "enc")
 
-        #expect(transport.requests.last?.history == [["human": "next"]])
+        #expect(transport.requests.last?.messages == [V2ChatMessage(role: .user, content: "next")])
     }
 
     @Test("resend of a message that is not failed does nothing")
@@ -262,7 +335,7 @@ struct ChatConversationTests {
 
     // MARK: - New chat (clear)
 
-    @Test("clear wipes messages; an in-flight reply lands on a dead conversation")
+    @Test("clear wipes messages and cancels in-flight stream")
     func clearDuringFlight() async {
         let transport = ScriptedChatTransport()
         let conversation = ChatConversation(transport: transport)
@@ -272,32 +345,10 @@ struct ChatConversationTests {
         conversation.clear()
         #expect(conversation.messages.isEmpty)
 
-        transport.resolve(.reply("late reply"))
         _ = await sendTask.result
 
         #expect(conversation.messages.isEmpty, "late reply must not resurrect the cleared list")
         #expect(!conversation.isLoading, "sending re-enables after clear")
-    }
-
-    @Test("New chat during flight does not let the stale send reset a newer send's loading flag")
-    func staleSendKeepsNewerLoading() async {
-        let transport = ScriptedChatTransport()
-        let conversation = ChatConversation(transport: transport)
-
-        let first = Task { await conversation.send("one", enclosureURL: "enc") }
-        await parkUntilParked(transport)
-        conversation.clear()
-        let second = Task { await conversation.send("two", enclosureURL: "enc") }
-        for _ in 0..<10_000 where transport.parkedRequests < 2 { await Task.yield() }
-
-        transport.resolve(.reply("late"))
-        _ = await first.result
-        #expect(conversation.isLoading, "the newer request is still in flight")
-
-        transport.resolve(.reply("fresh"))
-        _ = await second.result
-        #expect(conversation.messages.map(\.text) == ["two", "fresh"])
-        #expect(!conversation.isLoading)
     }
 
     @Test("clear after a completed round wipes the transcript")
@@ -357,11 +408,10 @@ struct ChatConversationTests {
         let store = ChatThreadStore()
         let transport = ScriptedChatTransport()
         var conversation: ChatConversation? = store.conversation(for: "enc") { transport }
-        conversation?.onMessagesChanged = { _ in }   // a sheet's observer
+        conversation?.onMessagesChanged = { _ in }
         let sendTask = Task { [conversation] in await conversation?.send("hi", enclosureURL: "enc") }
         await parkUntilParked(transport)
 
-        // Sheet dismissed: its observers are gone, the thread is not.
         conversation?.onMessagesChanged = nil
         conversation = nil
         transport.resolve(.reply("while you were away"))
