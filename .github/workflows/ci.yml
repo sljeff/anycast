@@ -112,7 +112,7 @@ jobs:
           # post-install assertion: an unexpected toolchain bump fails the
           # job loudly instead of silently regenerating the project.
           brew install xcodegen
-          test "$(xcodegen --version)" = "Version: 2.48.0"
+          test "$(xcodegen --version)" = "Version: 2.49.0"
           (
             cd native
             xcodegen generate
