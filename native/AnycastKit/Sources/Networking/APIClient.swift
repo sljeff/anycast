@@ -17,18 +17,26 @@ import Foundation
 public struct APIClient: Sendable {
 
     public let host: URL
+    public let v2Host: URL
     public let client: HTTPClient
     /// Firebase ID token, or nil when signed out.
     public let tokenProvider: @Sendable () async throws -> String?
+    /// Optional forced-refresh token provider used by V2 endpoints to retry
+    /// once on HTTP 401 before surfacing `.loginRequired`.
+    public let forceRefreshTokenProvider: (@Sendable () async throws -> String?)?
 
     public init(
         host: URL = URL(string: "https://anycast.website")!,
+        v2Host: URL = URL(string: "https://api.anycast.website")!,
         client: HTTPClient,
-        tokenProvider: @escaping @Sendable () async throws -> String?
+        tokenProvider: @escaping @Sendable () async throws -> String?,
+        forceRefreshTokenProvider: (@Sendable () async throws -> String?)? = nil
     ) {
         self.host = host
+        self.v2Host = v2Host
         self.client = client
         self.tokenProvider = tokenProvider
+        self.forceRefreshTokenProvider = forceRefreshTokenProvider
     }
 
     // MARK: - Error model

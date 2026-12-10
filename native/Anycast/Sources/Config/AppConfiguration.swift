@@ -6,6 +6,9 @@ enum AppConfiguration {
     /// `https://anycast.website` (lib/api/podcasts.dart:8 et al.)
     static let apiHost = URL(string: "https://anycast.website")!
 
+    /// Dedicated API origin for V2 endpoints (`https://api.anycast.website`).
+    static let v2APIHost = URL(string: "https://api.anycast.website")!
+
     /// Short-link domain, `https://s.kindjeff.com/<key>` (lib/api/share.dart).
     static let shortlinkHost = URL(string: "https://s.kindjeff.com")!
 

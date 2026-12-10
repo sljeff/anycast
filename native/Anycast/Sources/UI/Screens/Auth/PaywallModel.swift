@@ -222,8 +222,8 @@ nonisolated struct PaywallModel: Equatable, Sendable {
         return Self.format(yearly.price / 12, in: yearly)
     }
 
-    /// Annual ÷ 12 ÷ 50: "≈4¢" for a USD value under one dollar, otherwise
-    /// the product formatter's amount ("≈€0.04").
+    /// Annual ÷ 12 ÷ 100: "≈2¢" for a USD value under one dollar, otherwise
+    /// the product formatter's amount ("≈€0.02").
     var perTranscript: String? {
         guard let yearly = plans?.yearly else { return nil }
         let amount = yearly.price / 12 / Decimal(Self.transcriptsPerMonth)
@@ -309,7 +309,7 @@ nonisolated struct PaywallModel: Equatable, Sendable {
 
     // MARK: - Quota figures (C)
 
-    /// "50 more every month" and "≈4¢ each, on Yearly"; the second is
+    /// "100 more every month" and "≈2¢ each, on Yearly"; the second is
     /// dropped when no yearly price is known.
     var figures: [Figure] {
         var figures = [Figure(value: "\(Self.transcriptsPerMonth)", caption: "more every month")]
