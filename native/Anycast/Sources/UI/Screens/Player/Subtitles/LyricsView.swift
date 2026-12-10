@@ -652,15 +652,23 @@ enum LyricsTextStyling {
             let backgroundAlpha = highlight.isCurrentMatch
                 ? currentMatchHighlightAlpha
                 : matchHighlightAlpha
-            let highlightAttributes: [NSAttributedString.Key: Any] = [
+            let backgroundColor = Theme.primary.withAlphaComponent(backgroundAlpha)
+            let isActiveLine: Bool
+            if case .active = state { isActiveLine = true } else { isActiveLine = false }
+            // Preserve the V2 word-level spoken/unspoken foreground alpha split on
+            // the active line instead of flattening matched words to full alpha.
+            let textHighlightAttributes: [NSAttributedString.Key: Any] = isActiveLine
+                ? [.backgroundColor: backgroundColor]
+                : [.foregroundColor: Theme.playerText, .backgroundColor: backgroundColor]
+            let translationHighlightAttributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: Theme.playerText,
-                .backgroundColor: Theme.primary.withAlphaComponent(backgroundAlpha),
+                .backgroundColor: backgroundColor,
             ]
             let textUTF16Length = (line.text as NSString).length
             for nsRange in highlight.textRanges
             where nsRange.location != NSNotFound && nsRange.length > 0 && NSMaxRange(nsRange) <= textUTF16Length {
                 if NSMaxRange(nsRange) <= attributed.length {
-                    attributed.addAttributes(highlightAttributes, range: nsRange)
+                    attributed.addAttributes(textHighlightAttributes, range: nsRange)
                 }
             }
             if let translation = line.translation, !translation.isEmpty {
@@ -673,7 +681,7 @@ enum LyricsTextStyling {
                         length: localRange.length
                     )
                     if NSMaxRange(nsRange) <= attributed.length {
-                        attributed.addAttributes(highlightAttributes, range: nsRange)
+                        attributed.addAttributes(translationHighlightAttributes, range: nsRange)
                     }
                 }
             }

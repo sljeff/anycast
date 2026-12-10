@@ -216,6 +216,40 @@ struct TranscriptSearchAndBrowseTests {
         #expect(find.matches.map(\.lineIndex) == [1])
     }
 
+    @Test("Find highlight on an active line preserves the V2 word-level spoken/unspoken foreground alpha split")
+    func activeLineFindHighlightPreservesWordAlphaSplit() throws {
+        let line = LyricLine(
+            startMilliseconds: 0,
+            endMilliseconds: 3_000,
+            text: "Hello world podcast",
+            translation: nil
+        )
+        // Highlight spans "world" (UTF-16 range 6..<11), while spokenCharacters = 8 ("Hello wo") splits right across it.
+        let highlight = TranscriptLineHighlight(
+            textRanges: [NSRange(location: 6, length: 5)],
+            translationRanges: [],
+            isCurrentMatch: true
+        )
+        let rendered = LyricsTextStyling.attributedText(
+            for: line,
+            state: .active(spokenCharacters: 8),
+            highlight: highlight,
+            traits: nil
+        )
+        let spokenColor = try #require(rendered.attribute(.foregroundColor, at: 6, effectiveRange: nil) as? UIColor)
+        let unspokenColor = try #require(rendered.attribute(.foregroundColor, at: 9, effectiveRange: nil) as? UIColor)
+        let bgColor = try #require(rendered.attribute(.backgroundColor, at: 9, effectiveRange: nil) as? UIColor)
+
+        var spokenAlpha: CGFloat = 0
+        var unspokenAlpha: CGFloat = 0
+        spokenColor.getRed(nil, green: nil, blue: nil, alpha: &spokenAlpha)
+        unspokenColor.getRed(nil, green: nil, blue: nil, alpha: &unspokenAlpha)
+
+        #expect(abs(spokenAlpha - 1.0) < 0.01)
+        #expect(abs(unspokenAlpha - LyricsTextStyling.activeRestAlpha) < 0.01)
+        #expect(bgColor.cgColor.alpha > 0)
+    }
+
     // MARK: - Finding 2: Cross-episode single-seek adoption & Undo restoration (logic level)
 
     @Test("Cross-episode adoption starts directly at target time in one seek and Undo restores episode, position, play state, and browse target")
