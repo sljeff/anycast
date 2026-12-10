@@ -39,7 +39,8 @@ final class ChatViewController: UIViewController {
     /// Explicit target overrides; nil members resolve from
     /// playback.currentEpisode so the player call site needs no arguments.
     private let titleText: String
-    private let draftQuestion: String?
+    /// A transcript line to ask about, shown as a chip above the input.
+    private let quote: String?
     private let currentLineProvider: (() -> String?)?
     /// Plays from a moment a reply cites; the sheet closes first so the
     /// transcript (and its Undo) is in view.
@@ -71,7 +72,7 @@ final class ChatViewController: UIViewController {
         episodeTitle: String? = nil,
         enclosureURL: String? = nil,
         conversation: ChatConversation? = nil,
-        draftQuestion: String? = nil,
+        quote: String? = nil,
         currentLineProvider: (() -> String?)? = nil,
         onJump: ((Int) -> Void)? = nil
     ) {
@@ -81,7 +82,7 @@ final class ChatViewController: UIViewController {
         let url = (enclosureURL ?? episode?.enclosureUrl ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.resolvedEnclosureURL = url.isEmpty ? nil : url
-        self.draftQuestion = draftQuestion
+        self.quote = quote
         self.currentLineProvider = currentLineProvider
         self.onJump = onJump
         if let conversation {
@@ -128,8 +129,8 @@ final class ChatViewController: UIViewController {
         if !conversation.messages.isEmpty {
             reloadWithoutAnimation()
         }
-        if let draftQuestion {
-            inputBar.setText(draftQuestion)
+        if let quote {
+            inputBar.setQuote(quote)
         }
     }
 
@@ -138,7 +139,7 @@ final class ChatViewController: UIViewController {
         if !didScrollOnAppear {
             didScrollOnAppear = true
             scrollToBottom()
-            if draftQuestion != nil { inputBar.focus() }
+            if quote != nil { inputBar.focus() }
         }
     }
 
@@ -446,13 +447,22 @@ final class ChatViewController: UIViewController {
         conversation.clear()
     }
 
+    /// The question sent for a composer text over an optional quoted line.
+    static func question(text: String, quote: String?) -> String {
+        guard let quote else { return text }
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "About this part of the episode: \"\(quote)\"\n\n\(typed.isEmpty ? "Can you explain this part?" : typed)"
+    }
+
     private func handleSend(_ text: String) {
         // Keyboard down so the reply area is visible.
         view.endEditing(true)
+        let question = Self.question(text: text, quote: inputBar.quote)
         // Composer InputClearMode.always: the field clears on submit even
         // when the send itself is gated by isLoading (states/chat.dart).
         inputBar.clearText()
-        send(text)
+        inputBar.setQuote(nil)
+        send(question)
     }
 
     /// The request runs on the conversation, not on this controller: it
