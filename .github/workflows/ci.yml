@@ -111,7 +111,7 @@ jobs:
           # Homebrew ships no versioned xcodegen formula, so the pin is a
           # post-install assertion: an unexpected toolchain bump fails the
           # job loudly instead of silently regenerating the project.
-          brew install xcodegen
+          HOMEBREW_NO_AUTO_UPDATE=0 brew install xcodegen
           test "$(xcodegen --version)" = "Version: 2.49.0"
           (
             cd native
