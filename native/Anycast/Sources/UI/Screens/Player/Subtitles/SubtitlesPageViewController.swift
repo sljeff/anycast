@@ -21,8 +21,26 @@ final class SubtitlesPageViewController: UIViewController {
     private enum Layout {
         static let headerArtwork: CGFloat = 44
         static let headerArtworkRadius: CGFloat = 14
+        static let findBarMinHeight: CGFloat = AnycastIconButton.standardDiameter
+        static let findLeadingWidth: CGFloat = 40
+        static let findVerticalInset: CGFloat = 8
         /// Gap between the lyrics and the status capsule slot.
         static let lyricsToCapsule: CGFloat = Spacing.md
+    }
+
+    private struct PendingBrowseLaunch {
+        var enclosureURL: String
+        var targetMilliseconds: Int?
+        var highlightQuery: String?
+        var didApplyQuery: Bool = false
+    }
+
+    struct MomentSource: Equatable {
+        var enclosureURL: String
+        var rssFeedURL: String?
+        var episodeTitle: String
+        var showTitle: String
+        var artworkURL: String?
     }
 
     /// In-memory for now (no persisted setting): when false, a loaded
@@ -36,6 +54,9 @@ final class SubtitlesPageViewController: UIViewController {
     private var headerArtworkURL: String?
     private let headerTitleLabel = UILabel()
     private let titleLabel = UILabel()
+    private let findBar = UIView()
+    private let findField = UITextField()
+    private let findTrailingButton = UIButton(type: .system)
     private let contentHost = UIView()
     private let capsule = TranscriptStatusCapsuleView()
     private lazy var transport = PlayerTransportView(context: context)
@@ -54,7 +75,13 @@ final class SubtitlesPageViewController: UIViewController {
     /// that is not the one playing. Playback is left alone until the user
     /// taps play here.
     private var pinnedTranscript: TranscriptBrowseTarget?
-    private var adoptPinned: (() async -> Bool)?
+    private var adoptPinned: ((Int?) async -> Bool)?
+    private var isRestoringCrossEpisodeUndo = false
+    /// Carries initial target timestamp + highlight query from `pinTranscript`
+    /// across async transcript/translation row fetches, including when the
+    /// browsed episode is already the current item.
+    private var pendingBrowseLaunch: PendingBrowseLaunch?
+    private(set) var findState = TranscriptFindState()
     private var loadedURL: String?
     private var rowPhase: TranscriptRowPhase = .fetching
     private var subtitleRow: SubtitleRow?
@@ -104,9 +131,28 @@ final class SubtitlesPageViewController: UIViewController {
         refreshAllowance()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        findField.resignFirstResponder()
+        if TextSearch.normalizedQuery(findField.text ?? "").isEmpty {
+            clearFind(hideBar: true)
+        }
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         speedSleep.pageDidDisappear()
+        if isBeingDismissed {
+            resetForContainerClose()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let barHeight = findBar.bounds.height
+        if barHeight > 0 {
+            findBar.layer.cornerRadius = min(barHeight / 2, Layout.findBarMinHeight / 2)
+        }
     }
 
     override func viewDidLoad() {
@@ -117,6 +163,10 @@ final class SubtitlesPageViewController: UIViewController {
 
         lyricsView.onTapLine = { [weak self] index in self?.jumpToLine(index) }
         jumpUndo.onChange = { [weak self] in self?.updateCapsule() }
+        lyricsView.onUserDragBegan = { [weak self] in
+            self?.pendingBrowseLaunch = nil
+            self?.jumpUndo.clear()
+        }
         lyricsView.onFollowingChanged = { [weak self] isFollowing in
             // Dragging away means the user moved on from the jump.
             if !isFollowing { self?.jumpUndo.clear() }
@@ -171,17 +221,61 @@ final class SubtitlesPageViewController: UIViewController {
     }
 
     /// Shows `target`'s transcript without replacing the playing item.
-    /// `adopt` runs when the user taps play on this page and should make
-    /// `target` the current episode.
-    func pinTranscript(_ target: TranscriptBrowseTarget, adopt: @escaping () async -> Bool) {
-        pinnedTranscript = target
+    /// `adopt` runs when the user taps play or a line on this page and should
+    /// make `target` the current episode (starting directly at the optional
+    /// millisecond offset when supplied).
+    func pinTranscript(_ target: TranscriptBrowseTarget, adopt: @escaping (Int?) async -> Bool) {
+        isRestoringCrossEpisodeUndo = false
+        jumpUndo.clear()
+        if isViewLoaded {
+            findField.resignFirstResponder()
+            clearFind(hideBar: true)
+        } else {
+            findState.clear()
+        }
+        var normalized = target
+        normalized.enclosureURL = Self.trimmedURL(target.enclosureURL)
+        let trimmedFeed = target.rssFeedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.rssFeedURL = (trimmedFeed?.isEmpty == false) ? trimmedFeed : nil
+        pinnedTranscript = normalized
         adoptPinned = adopt
+        pendingBrowseLaunch = PendingBrowseLaunch(
+            enclosureURL: normalized.enclosureURL,
+            targetMilliseconds: normalized.targetMilliseconds,
+            highlightQuery: normalized.highlightQuery
+        )
+        if isViewLoaded {
+            refreshState()
+        }
+    }
+
+    /// Resets transient find, pinned-browse, and jump-undo state when the
+    /// enclosing player sheet closes.
+    func resetForContainerClose() {
+        isRestoringCrossEpisodeUndo = false
+        pinnedTranscript = nil
+        adoptPinned = nil
+        pendingBrowseLaunch = nil
+        jumpUndo.clear()
+        if isViewLoaded {
+            transport.onPlay = nil
+            findField.resignFirstResponder()
+            clearFind(hideBar: true)
+            refreshState()
+        } else {
+            findState.clear()
+        }
+    }
+
+    private static func trimmedURL(_ url: String?) -> String {
+        url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     private var isBrowsingOtherEpisode: Bool {
         guard let pinnedTranscript else { return false }
-        let current = context.playback.currentEpisode?.enclosureUrl ?? ""
-        return pinnedTranscript.enclosureURL != current
+        if isRestoringCrossEpisodeUndo { return true }
+        return Self.trimmedURL(pinnedTranscript.enclosureURL)
+            != Self.trimmedURL(context.playback.currentEpisode?.enclosureUrl)
     }
 
     deinit {
@@ -238,8 +332,14 @@ final class SubtitlesPageViewController: UIViewController {
         titles.setContentHuggingPriority(.defaultLow, for: .horizontal)
         header.alignment = .center
         header.spacing = Spacing.gap
-        header.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(header)
+
+        buildFindBar()
+        let headerStack = UIStackView(arrangedSubviews: [header, findBar])
+        headerStack.axis = .vertical
+        headerStack.alignment = .fill
+        headerStack.spacing = Spacing.row
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(headerStack)
 
         contentHost.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(contentHost)
@@ -256,15 +356,15 @@ final class SubtitlesPageViewController: UIViewController {
         speedSleep.install(in: transport)
 
         NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: PlayerLayout.column),
-            header.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -PlayerLayout.column),
-            header.topAnchor.constraint(equalTo: view.topAnchor, constant: Spacing.pageHeader),
+            headerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: PlayerLayout.column),
+            headerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -PlayerLayout.column),
+            headerStack.topAnchor.constraint(equalTo: view.topAnchor, constant: Spacing.pageHeader),
             headerArtwork.widthAnchor.constraint(equalToConstant: Layout.headerArtwork),
             headerArtwork.heightAnchor.constraint(equalToConstant: Layout.headerArtwork),
 
             contentHost.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: PlayerLayout.column),
             contentHost.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -PlayerLayout.column),
-            contentHost.topAnchor.constraint(equalTo: header.bottomAnchor, constant: Spacing.gap),
+            contentHost.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: Spacing.gap),
 
             lyricsView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
             lyricsView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
@@ -299,78 +399,331 @@ final class SubtitlesPageViewController: UIViewController {
         askAIButton.addAction(UIAction { [weak self] _ in self?.openChat() }, for: .touchUpInside)
     }
 
+    private func buildFindBar() {
+        findBar.overrideUserInterfaceStyle = .dark
+        findBar.isHidden = true
+        findBar.backgroundColor = Theme.playerText.withAlphaComponent(0.08)
+        findBar.layer.cornerRadius = Layout.findBarMinHeight / 2
+        findBar.layer.cornerCurve = .continuous
+        findBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let leadingContainer = UIView(
+            frame: CGRect(x: 0, y: 0, width: Layout.findLeadingWidth, height: Layout.findBarMinHeight)
+        )
+        let searchIcon = UIImageView(image: AppIcons.search)
+        searchIcon.tintColor = Theme.playerSecondary
+        searchIcon.contentMode = .center
+        searchIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .body)
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        leadingContainer.addSubview(searchIcon)
+        let leadingHeight = leadingContainer.heightAnchor.constraint(equalToConstant: Layout.findBarMinHeight)
+        leadingHeight.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            leadingContainer.widthAnchor.constraint(equalToConstant: Layout.findLeadingWidth),
+            leadingHeight,
+            searchIcon.centerXAnchor.constraint(equalTo: leadingContainer.centerXAnchor, constant: 2),
+            searchIcon.centerYAnchor.constraint(equalTo: leadingContainer.centerYAnchor),
+        ])
+
+        findTrailingButton.tintColor = Theme.playerSecondary
+        findTrailingButton.frame = CGRect(
+            x: 0, y: 0, width: IconMetrics.minimumHit, height: IconMetrics.minimumHit
+        )
+        findTrailingButton.translatesAutoresizingMaskIntoConstraints = false
+        let trailingHeight = findTrailingButton.heightAnchor.constraint(equalToConstant: IconMetrics.minimumHit)
+        trailingHeight.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            findTrailingButton.widthAnchor.constraint(equalToConstant: IconMetrics.minimumHit),
+            trailingHeight,
+        ])
+        findTrailingButton.enableIconLargeContentViewer()
+        findTrailingButton.addAction(UIAction { [weak self] _ in
+            self?.findTrailingButtonTapped()
+        }, for: .touchUpInside)
+
+        findField.overrideUserInterfaceStyle = .dark
+        findField.borderStyle = .none
+        findField.font = TypographyV2.body.font()
+        findField.adjustsFontForContentSizeCategory = true
+        findField.textColor = Theme.playerText
+        findField.tintColor = Theme.primary
+        findField.attributedPlaceholder = NSAttributedString(
+            string: "Find in transcript",
+            attributes: [.foregroundColor: Theme.playerSecondary.withAlphaComponent(0.6)]
+        )
+        findField.returnKeyType = .done
+        findField.autocorrectionType = .no
+        findField.autocapitalizationType = .none
+        findField.clearButtonMode = .never
+        findField.leftView = leadingContainer
+        findField.leftViewMode = .always
+        findField.rightView = findTrailingButton
+        findField.rightViewMode = .always
+        findField.accessibilityLabel = "Find in transcript"
+        findField.accessibilityIdentifier = "transcript-find-field"
+        findField.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        findField.setContentCompressionResistancePriority(UILayoutPriority(999), for: .vertical)
+        findField.translatesAutoresizingMaskIntoConstraints = false
+        findField.addAction(UIAction { [weak self] _ in
+            self?.handleFindQueryChanged()
+        }, for: .editingChanged)
+        findField.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.findField.resignFirstResponder()
+            if TextSearch.normalizedQuery(self.findField.text ?? "").isEmpty {
+                self.clearFind(hideBar: true)
+            }
+        }, for: .primaryActionTriggered)
+        findField.addAction(UIAction { [weak self] _ in
+            self?.updateFindBarBorder()
+        }, for: .editingDidBegin)
+        findField.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.updateFindBarBorder()
+            if TextSearch.normalizedQuery(self.findField.text ?? "").isEmpty {
+                self.clearFind(hideBar: true)
+            }
+        }, for: .editingDidEnd)
+
+        findBar.addSubview(findField)
+        // Priority 999 coexists cleanly with UIStackView's required height == 0
+        // constraint while `findBar.isHidden == true`, and grows >= 44 pt under
+        // accessibility Dynamic Type sizes when visible.
+        let minBarHeight = findBar.heightAnchor.constraint(greaterThanOrEqualToConstant: Layout.findBarMinHeight)
+        minBarHeight.priority = UILayoutPriority(999)
+        let preferredBarHeight = findBar.heightAnchor.constraint(equalToConstant: Layout.findBarMinHeight)
+        preferredBarHeight.priority = .defaultHigh
+        let fieldTop = findField.topAnchor.constraint(equalTo: findBar.topAnchor, constant: Layout.findVerticalInset)
+        fieldTop.priority = UILayoutPriority(999)
+        let fieldBottom = findField.bottomAnchor.constraint(equalTo: findBar.bottomAnchor, constant: -Layout.findVerticalInset)
+        fieldBottom.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([
+            minBarHeight,
+            preferredBarHeight,
+            findField.leadingAnchor.constraint(equalTo: findBar.leadingAnchor),
+            findField.trailingAnchor.constraint(equalTo: findBar.trailingAnchor),
+            fieldTop,
+            fieldBottom,
+        ])
+        refreshFindTrailingButton()
+    }
+
+    private func updateFindBarBorder() {
+        findBar.layer.borderWidth = findField.isEditing ? 0.5 : 0
+        findBar.layer.borderColor = Theme.primary.withAlphaComponent(0.5)
+            .resolvedColor(with: findBar.traitCollection).cgColor
+    }
+
+    private func refreshFindTrailingButton() {
+        let hasText = !(findField.text ?? "").isEmpty
+        if hasText {
+            findTrailingButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+            findTrailingButton.setPreferredSymbolConfiguration(
+                UIImage.SymbolConfiguration(textStyle: .body, scale: .medium),
+                forImageIn: .normal
+            )
+            findTrailingButton.accessibilityLabel = "Clear text"
+        } else {
+            findTrailingButton.setImage(AppIcons.close, for: .normal)
+            findTrailingButton.setPreferredSymbolConfiguration(
+                UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold),
+                forImageIn: .normal
+            )
+            findTrailingButton.accessibilityLabel = "Close find"
+        }
+        findTrailingButton.largeContentTitle = findTrailingButton.accessibilityLabel
+        findTrailingButton.largeContentImage = findTrailingButton.image(for: .normal)
+    }
+
+    private func findTrailingButtonTapped() {
+        pendingBrowseLaunch = nil
+        let hasText = !(findField.text ?? "").isEmpty
+        if hasText {
+            if findField.isFirstResponder {
+                clearFind(hideBar: false)
+            } else {
+                clearFind(hideBar: true)
+            }
+        } else {
+            findField.resignFirstResponder()
+            clearFind(hideBar: true)
+        }
+    }
+
+    func openFindBar(focus: Bool = true) {
+        setFindBarVisible(true)
+        refreshFindTrailingButton()
+        if focus {
+            findField.becomeFirstResponder()
+        }
+    }
+
+    private func setFindBarVisible(_ visible: Bool) {
+        guard findBar.isHidden == visible else { return }
+        findBar.isHidden = !visible
+        updateFindBarBorder()
+    }
+
+    private func clearFind(hideBar: Bool) {
+        findField.text = ""
+        findState.clear()
+        lyricsView.setFindState(findState)
+        refreshFindTrailingButton()
+        if hideBar {
+            setFindBarVisible(false)
+        }
+        updateCapsule()
+    }
+
+    private var isBilingualDisplayActive: Bool {
+        Self.showsTranslation && renderedState == .ready(translation: .bilingual)
+    }
+
+    private func handleFindQueryChanged() {
+        pendingBrowseLaunch = nil
+        jumpUndo.clear()
+        let query = findField.text ?? ""
+        if TextSearch.normalizedQuery(query).isEmpty, !findField.isFirstResponder {
+            clearFind(hideBar: true)
+            return
+        }
+        refreshFindTrailingButton()
+        findState.update(
+            lines: lyricsView.lines,
+            query: query,
+            includeTranslation: isBilingualDisplayActive
+        )
+        lyricsView.setFindState(findState)
+        if let matchLine = findState.selectedLineIndex {
+            lyricsView.detachFollowing()
+            lyricsView.scrollToLine(matchLine, animated: false)
+        }
+        updateCapsule()
+    }
+
+    func stepFindNext() {
+        stepFind(forward: true)
+    }
+
+    func stepFindPrevious() {
+        stepFind(forward: false)
+    }
+
+    private func stepFind(forward: Bool) {
+        pendingBrowseLaunch = nil
+        jumpUndo.clear()
+        let nextLine = forward ? findState.stepNext() : findState.stepPrevious()
+        guard let lineIndex = nextLine else { return }
+        lyricsView.setFindState(findState)
+        lyricsView.detachFollowing()
+        lyricsView.scrollToLine(lineIndex, animated: true)
+        updateCapsule()
+        if let announcement = findState.accessibilityCountText {
+            let lineSnippet = lyricsView.lines.indices.contains(lineIndex)
+                ? lyricsView.lines[lineIndex].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let spoken = lineSnippet.isEmpty ? announcement : "\(announcement), \(lineSnippet)"
+            UIAccessibility.post(notification: .announcement, argument: spoken)
+        }
+    }
+
     // MARK: - State refresh (observation → row loads → render)
 
     private func refreshState() {
         #if DEBUG
         if demoMode {
-            render()
+            if renderedState == .ready(translation: .bilingual) {
+                reloadLyrics()
+            } else {
+                render()
+            }
             return
         }
         #endif
-        if let pinned = pinnedTranscript,
-           pinned.enclosureURL == (context.playback.currentEpisode?.enclosureUrl ?? "") {
+        let currentURL = Self.trimmedURL(context.playback.currentEpisode?.enclosureUrl)
+        if !isRestoringCrossEpisodeUndo,
+           let pinned = pinnedTranscript,
+           Self.trimmedURL(pinned.enclosureURL) == currentURL {
             pinnedTranscript = nil
             adoptPinned = nil
         }
         transport.onPlay = isBrowsingOtherEpisode ? { [weak self] in
-            Task { await self?.adoptPinnedEpisode() }
+            Task { _ = await self?.adoptPinnedEpisode() }
         } : nil
 
         if let pinned = pinnedTranscript {
             showPinnedHeader(pinned)
-            loadURL(pinned.enclosureURL)
+            loadURL(Self.trimmedURL(pinned.enclosureURL))
             return
         }
 
         let episode = context.playback.currentEpisode
         updateHeader(episode: episode)
 
-        let url = (episode?.enclosureUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        loadURL(url)
+        loadURL(currentURL)
     }
 
     private func loadURL(_ url: String) {
-        if url != loadedURL {
-            loadedURL = url
+        let normalizedURL = Self.trimmedURL(url)
+        if normalizedURL != loadedURL {
+            loadedURL = normalizedURL
+            if Self.trimmedURL(pendingBrowseLaunch?.enclosureURL) != normalizedURL {
+                pendingBrowseLaunch = nil
+                findField.resignFirstResponder()
+                clearFind(hideBar: true)
+            }
             subtitleRow = nil
             wordPayload = nil
             translationRow = nil
             rowPhase = .fetching
             translationRowPhase = .idle
-            if !url.isEmpty {
-                loadTranscriptRow(url: url)
+            if !normalizedURL.isEmpty {
+                loadTranscriptRow(url: normalizedURL)
             }
-        } else if TranscriptStateReducer.shouldReloadStoredRow(
-            url: url,
-            subtitleStatus: context.subtitles.statuses[url],
-            row: rowPhase
-        ) {
-            // Status flipped to succeeded after an earlier empty/failed
-            // fetch for the same URL (Generate while the page stayed open,
-            // or a poller round that just persisted).
-            loadTranscriptRow(url: url)
+        } else {
+            if Self.trimmedURL(pendingBrowseLaunch?.enclosureURL) == normalizedURL, isReady {
+                reloadLyrics()
+            }
+            if TranscriptStateReducer.shouldReloadStoredRow(
+                url: normalizedURL,
+                subtitleStatus: context.subtitles.statuses[normalizedURL],
+                row: rowPhase
+            ) {
+                // Status flipped to succeeded after an earlier empty/failed
+                // fetch for the same URL (Generate while the page stayed open,
+                // or a poller round that just persisted).
+                loadTranscriptRow(url: normalizedURL)
+            }
         }
-        if let status = context.subtitles.statuses[url], status == "succeeded",
-           !url.isEmpty, translationRowPhase == .idle {
-            loadTranslationRow(url: url)
+        if let status = context.subtitles.statuses[normalizedURL], status == "succeeded",
+           !normalizedURL.isEmpty, translationRowPhase == .idle {
+            loadTranslationRow(url: normalizedURL)
         }
         render()
     }
 
-    private func adoptPinnedEpisode() async {
-        guard let adoptPinned else { return }
-        let adopted = await adoptPinned()
+    @discardableResult
+    private func adoptPinnedEpisode(startMilliseconds: Int? = nil) async -> Bool {
+        pendingBrowseLaunch = nil
+        guard let adoptPinned else { return false }
+        let adopted = await adoptPinned(startMilliseconds)
         guard adopted else {
             if let window = view.window {
                 ToastPresenter.shared.show("Couldn't open this transcript", in: window, duration: 3)
             }
-            return
+            return false
         }
+        #if DEBUG
+        if demoMode, let startMilliseconds {
+            demoPositionMilliseconds = startMilliseconds
+        }
+        #endif
+        isRestoringCrossEpisodeUndo = false
         pinnedTranscript = nil
         self.adoptPinned = nil
         transport.onPlay = nil
         refreshState()
+        return true
     }
 
     private func showPinnedHeader(_ pinned: TranscriptBrowseTarget) {
@@ -397,6 +750,9 @@ final class SubtitlesPageViewController: UIViewController {
                 fetched = (.failed, nil)
             }
             guard self.loadedURL == url else { return }
+            #if DEBUG
+            if self.demoMode { return }
+            #endif
             // The read above can predate a persist that just landed
             // (Generate, or a poll round). Confirm before deleting so a
             // usable row is not thrown away. `rowPhase` stays `.fetching`
@@ -414,6 +770,9 @@ final class SubtitlesPageViewController: UIViewController {
                 }
             }
             guard self.loadedURL == url else { return }
+            #if DEBUG
+            if self.demoMode { return }
+            #endif
             if phase.0 == .empty {
                 if TranscriptStateReducer.shouldMarkUnusable(
                     subtitleStatus: self.context.subtitles.statuses[url]
@@ -422,6 +781,9 @@ final class SubtitlesPageViewController: UIViewController {
                 }
                 try? await repository.delete(byEnclosureURL: url)
                 guard self.loadedURL == url else { return }
+                #if DEBUG
+                if self.demoMode { return }
+                #endif
             }
             var loadedWordPayload: V2TranscriptPayload?
             if phase.0 == .loaded, let row = phase.1,
@@ -446,10 +808,16 @@ final class SubtitlesPageViewController: UIViewController {
                 let row = try await self.context.database.translationRepository()
                     .get(byEnclosureURL: url, language: language)
                 guard self.loadedURL == url else { return }
+                #if DEBUG
+                if self.demoMode { return }
+                #endif
                 self.translationRow = row
                 self.translationRowPhase = .loaded
             } catch {
                 guard self.loadedURL == url else { return }
+                #if DEBUG
+                if self.demoMode { return }
+                #endif
                 self.translationRowPhase = .failed
             }
             self.render()
@@ -518,6 +886,17 @@ final class SubtitlesPageViewController: UIViewController {
             reloadLyrics()
         } else {
             lyricsView.isHidden = true
+            if wasReady || state == .unavailable || rowPhase != .fetching {
+                pendingBrowseLaunch = nil
+            }
+            if state == .unavailable {
+                isRestoringCrossEpisodeUndo = false
+                pinnedTranscript = nil
+                adoptPinned = nil
+                transport.onPlay = nil
+            }
+            findField.resignFirstResponder()
+            clearFind(hideBar: true)
             jumpUndo.clear()
         }
         askAIButton.isEnabled = isReady
@@ -580,12 +959,33 @@ final class SubtitlesPageViewController: UIViewController {
             if let undo = jumpUndo.capsuleContent(undo: { [weak self] in self?.undoJump() }) {
                 return undo
             }
+            if let countText = findState.countText {
+                return .init(
+                    id: "find-\(findState.selectedMatchIndex)-\(findState.matches.count)",
+                    message: countText,
+                    accessibilityMessage: findState.accessibilityCountText,
+                    usesTabularDigits: true,
+                    stepper: .init(
+                        onPrevious: { [weak self] in self?.stepFindPrevious() },
+                        onNext: { [weak self] in self?.stepFindNext() }
+                    )
+                )
+            }
+            if findState.showsNoMatches {
+                return .init(
+                    id: "find-empty",
+                    message: TranscriptFindState.noMatchesMessage
+                )
+            }
             if !lyricsView.isFollowing {
                 return .init(
                     id: "backToNow", style: .filledButton,
                     leading: .icon(UIImage(systemName: "chevron.down")),
                     message: "Back to now",
-                    action: ("Back to now", { [weak self] in self?.lyricsView.returnToNow() })
+                    action: ("Back to now", { [weak self] in
+                        self?.pendingBrowseLaunch = nil
+                        self?.lyricsView.returnToNow()
+                    })
                 )
             }
             switch translation {
@@ -605,14 +1005,58 @@ final class SubtitlesPageViewController: UIViewController {
 
     // MARK: - Tap to jump
 
+    private func captureCrossEpisodeOrigin() -> (
+        previous: PlaybackJumpUndo.PreviousPlayback,
+        adopt: (Int?) async -> Bool
+    )? {
+        guard let pinned = pinnedTranscript, let adopt = adoptPinned else { return nil }
+        var restoredTarget = pinned
+        restoredTarget.targetMilliseconds = nil
+        restoredTarget.highlightQuery = nil
+        let currentEpisode = context.playback.currentEpisode
+        let previous = PlaybackJumpUndo.PreviousPlayback(
+            episode: currentEpisode,
+            playlistId: context.playback.currentPlaylistId ?? currentEpisode?.playlistId,
+            positionMilliseconds: Int(context.playback.positionData.positionMilliseconds),
+            isPlaying: context.playback.isPlaying,
+            pinnedTarget: restoredTarget
+        )
+        return (previous, adopt)
+    }
+
     /// A line tap seeks to the line's start and keeps the play state. The
     /// list does not scroll: the touched line stays put and only the
-    /// highlight moves. The capsule offers Undo for a few seconds.
+    /// highlight moves. In the pinned state, tapping a line snapshots the
+    /// prior episode/position/play state, adopts the pinned episode directly
+    /// at the line's timestamp (one seek), and offers the 4 s Undo capsule.
     private func jumpToLine(_ index: Int) {
         guard lyricsView.lines.indices.contains(index) else { return }
         let line = lyricsView.lines[index]
         // Blank spacer lines (the LRC `[end]` rows) are not jump targets.
         guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        pendingBrowseLaunch = nil
+
+        if isBrowsingOtherEpisode {
+            let targetMilliseconds = line.startMilliseconds
+            let origin = captureCrossEpisodeOrigin()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard await self.adoptPinnedEpisode(startMilliseconds: targetMilliseconds) else {
+                    return
+                }
+                if self.lyricsView.lines.indices.contains(index) {
+                    self.lyricsView.jump(toLine: index)
+                }
+                if let origin {
+                    self.jumpUndo.recordCrossEpisode(
+                        previous: origin.previous,
+                        adopt: origin.adopt,
+                        to: targetMilliseconds
+                    )
+                }
+            }
+            return
+        }
 
         let previous = Int(context.playback.positionData.positionMilliseconds)
         lyricsView.jump(toLine: index)
@@ -623,23 +1067,77 @@ final class SubtitlesPageViewController: UIViewController {
     /// A moment an AI reply cites: the same jump as a line tap, landing on
     /// the line playing at that time.
     private func jump(toMilliseconds milliseconds: Int) {
+        pendingBrowseLaunch = nil
         let previous = Int(context.playback.positionData.positionMilliseconds)
         if isReady, !lyricsView.lines.isEmpty {
-            lyricsView.jump(toLine: LyricDocument.activeLineIndex(
+            let target = LyricDocument.targetLineIndex(
+                lines: lyricsView.lines, targetMilliseconds: milliseconds
+            ) ?? LyricDocument.activeLineIndex(
                 lines: lyricsView.lines, positionMilliseconds: milliseconds
-            ))
+            )
+            lyricsView.jump(toLine: target, scrollsToAnchor: true)
         }
         seek(toMilliseconds: milliseconds)
         jumpUndo.record(from: previous, to: milliseconds)
     }
 
     private func undoJump() {
-        guard let jump = jumpUndo.take() else { return }
+        guard let taken = jumpUndo.takeWithAdopt() else { return }
+        let jump = taken.jump
+        if let crossEpisode = jump.crossEpisode, let adopt = taken.adopt {
+            isRestoringCrossEpisodeUndo = true
+            pinnedTranscript = crossEpisode.pinnedTarget
+            adoptPinned = adopt
+            lyricsView.detachFollowing()
+            updateCapsule()
+            let playlist = context.database.playlistRepository()
+            let playback = context.playback
+            Task { @MainActor [weak self] in
+                defer {
+                    self?.isRestoringCrossEpisodeUndo = false
+                    self?.refreshState()
+                }
+                await Self.restorePlaybackSnapshot(
+                    crossEpisode,
+                    playlist: playlist,
+                    playback: playback
+                )
+            }
+            return
+        }
         let index = LyricDocument.activeLineIndex(
             lines: lyricsView.lines, positionMilliseconds: jump.previousMilliseconds
         )
-        lyricsView.jump(toLine: index)
+        lyricsView.jump(toLine: index, scrollsToAnchor: lyricsView.isFollowing)
         seek(toMilliseconds: jump.previousMilliseconds)
+    }
+
+    /// Restores the pre-adoption episode, position, and play/pause state on a
+    /// cross-episode Undo.
+    static func restorePlaybackSnapshot(
+        _ snapshot: PlaybackJumpUndo.PreviousPlayback,
+        playlist: PlaylistRepository,
+        playback: PlaybackService
+    ) async {
+        guard var episode = snapshot.episode,
+              let rawURL = episode.enclosureUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawURL.isEmpty
+        else {
+            await playback.clear()
+            return
+        }
+        let playlistId = snapshot.playlistId ?? episode.playlistId ?? 1
+        let position = Int64(max(0, snapshot.positionMilliseconds))
+        episode.playlistId = playlistId
+        episode.playedDuration = position
+        try? await playlist.insertOrUpdateByIndex(episode, playlistId: playlistId, index: 0)
+        try? await playlist.updatePlayedDuration(position, byEnclosureURL: rawURL)
+        if snapshot.isPlaying {
+            await playback.playByEpisode(episode)
+            await playback.reloadQueue()
+        } else {
+            await playback.restoreCurrentPaused(enclosureURL: rawURL, playlistId: playlistId)
+        }
     }
 
     private func seek(toMilliseconds milliseconds: Int) {
@@ -718,21 +1216,86 @@ final class SubtitlesPageViewController: UIViewController {
     // MARK: - Lyrics
 
     private func reloadLyrics() {
+        let lines = currentLyricLines()
+        let currentLoadedURL = Self.trimmedURL(loadedURL)
+        let activeLaunch: PendingBrowseLaunch?
+        if let launch = pendingBrowseLaunch,
+           Self.trimmedURL(launch.enclosureURL) == currentLoadedURL {
+            activeLaunch = launch
+        } else {
+            activeLaunch = nil
+        }
+
+        if let activeLaunch, !activeLaunch.didApplyQuery {
+            var updated = activeLaunch
+            updated.didApplyQuery = true
+            pendingBrowseLaunch = updated
+            let trimmed = TextSearch.normalizedQuery(activeLaunch.highlightQuery ?? "")
+            if trimmed.isEmpty {
+                clearFind(hideBar: true)
+            } else {
+                findField.text = trimmed
+                setFindBarVisible(true)
+                refreshFindTrailingButton()
+            }
+        }
+
+        let targetLine = activeLaunch?.targetMilliseconds.flatMap {
+            LyricDocument.targetLineIndex(lines: lines, targetMilliseconds: $0)
+        }
+        let normalizedLaunchQuery = TextSearch.normalizedQuery(activeLaunch?.highlightQuery ?? "")
+        if targetLine != nil || !normalizedLaunchQuery.isEmpty {
+            lyricsView.detachFollowing()
+        }
+
+        // Recompute findState BEFORE updating lyricsView so cell configuration
+        // never runs against stale match state.
+        findState.update(
+            lines: lines,
+            query: findField.text ?? "",
+            includeTranslation: isBilingualDisplayActive,
+            preferredLineIndex: targetLine
+        )
+
+        let positionMilliseconds: Int
+        if isBrowsingOtherEpisode {
+            positionMilliseconds = activeLaunch?.targetMilliseconds ?? 0
+        } else {
+            positionMilliseconds = Int(context.playback.positionData.positionMilliseconds)
+        }
         lyricsView.updateDocument(
-            lines: currentLyricLines(),
-            positionMilliseconds: Int(context.playback.positionData.positionMilliseconds)
+            lines: lines,
+            positionMilliseconds: positionMilliseconds,
+            findState: findState
         )
         syncKeptMarks()
+
+        if activeLaunch != nil {
+            if let anchorLine = targetLine ?? findState.selectedLineIndex {
+                if isBrowsingOtherEpisode, let targetLine {
+                    lyricsView.jump(toLine: targetLine)
+                }
+                lyricsView.detachFollowing()
+                lyricsView.scrollToLine(anchorLine, animated: false)
+                pendingBrowseLaunch = nil
+            } else if normalizedLaunchQuery.isEmpty || translationRowPhase != .fetching {
+                pendingBrowseLaunch = nil
+            }
+        }
+        updateCapsule()
     }
 
     /// Marks the lines of this transcript that are kept as moments.
     private func syncKeptMarks() {
-        guard let url = loadedURL, !url.isEmpty else {
+        let url = Self.trimmedURL(loadedURL)
+        guard !url.isEmpty else {
             lyricsView.keptStarts = []
             return
         }
         lyricsView.keptStarts = Set(
-            momentStore.all.filter { $0.enclosureURL == url }.map(\.startMilliseconds)
+            momentStore.all
+                .filter { Self.trimmedURL($0.enclosureURL) == url }
+                .map(\.startMilliseconds)
         )
     }
 
@@ -779,20 +1342,59 @@ final class SubtitlesPageViewController: UIViewController {
 
     // MARK: - Moments
 
+    /// Pure seam for resolving the moment metadata of the shown transcript:
+    /// the pinned episode (including its `rssFeedURL`) when browsing another
+    /// episode, otherwise the playing episode.
+    static func resolveMomentSource(
+        loadedURL: String?,
+        pinned: TranscriptBrowseTarget?,
+        currentEpisode: PlaylistEpisodeRow?
+    ) -> MomentSource? {
+        let url = trimmedURL(loadedURL)
+        guard !url.isEmpty else { return nil }
+        if let pinned, trimmedURL(pinned.enclosureURL) == url {
+            let trimmedFeed = pinned.rssFeedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return MomentSource(
+                enclosureURL: url,
+                rssFeedURL: (trimmedFeed?.isEmpty == false) ? trimmedFeed : nil,
+                episodeTitle: pinned.title,
+                showTitle: pinned.channelTitle ?? "",
+                artworkURL: pinned.imageURL
+            )
+        }
+        if let episode = currentEpisode, trimmedURL(episode.enclosureUrl) == url {
+            let trimmedFeed = episode.rssFeedUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return MomentSource(
+                enclosureURL: url,
+                rssFeedURL: (trimmedFeed?.isEmpty == false) ? trimmedFeed : nil,
+                episodeTitle: episode.title ?? "",
+                showTitle: episode.channelTitle ?? "",
+                artworkURL: episode.imageUrl
+            )
+        }
+        return nil
+    }
+
     /// The transcript being shown, as a moment records it: the pinned
     /// episode when browsing another one, otherwise the playing episode.
-    private func momentSource() -> (
-        enclosureURL: String, rssFeedURL: String?, episodeTitle: String, showTitle: String, artworkURL: String?
-    )? {
-        guard let url = loadedURL, !url.isEmpty else { return nil }
-        if let pinned = pinnedTranscript, pinned.enclosureURL == url {
-            return (url, nil, pinned.title, pinned.channelTitle ?? "", pinned.imageURL)
-        }
-        if let episode = context.playback.currentEpisode, episode.enclosureUrl == url {
-            return (url, episode.rssFeedUrl, episode.title ?? "", episode.channelTitle ?? "", episode.imageUrl)
+    func momentSource() -> MomentSource? {
+        if let resolved = Self.resolveMomentSource(
+            loadedURL: loadedURL,
+            pinned: pinnedTranscript,
+            currentEpisode: context.playback.currentEpisode
+        ) {
+            return resolved
         }
         #if DEBUG
-        if demoMode { return (url, nil, "Demo episode", "Demo show", nil) }
+        if demoMode, let url = loadedURL, !url.isEmpty {
+            return MomentSource(
+                enclosureURL: url,
+                rssFeedURL: nil,
+                episodeTitle: "Demo episode",
+                showTitle: "Demo show",
+                artworkURL: nil
+            )
+        }
         #endif
         return nil
     }
@@ -836,7 +1438,13 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func moreMenuElements() -> [UIMenuElement] {
         let enabled: UIMenuElement.Attributes = isReady ? [] : .disabled
-        var elements: [UIMenuElement] = []
+        var elements: [UIMenuElement] = [
+            UIAction(
+                title: "Find in transcript", image: AppIcons.search, attributes: enabled
+            ) { [weak self] _ in
+                self?.openFindBar(focus: true)
+            },
+        ]
         // The toggle only exists once a translation has actually loaded.
         if case .ready(.bilingual)? = renderedState {
             elements.append(UIAction(
@@ -883,10 +1491,26 @@ final class SubtitlesPageViewController: UIViewController {
             onJump: { [weak self] milliseconds in
                 guard let self else { return }
                 if self.isBrowsingOtherEpisode {
-                    Task { @MainActor in
-                        await self.adoptPinnedEpisode()
-                        if !self.isBrowsingOtherEpisode {
-                            self.jump(toMilliseconds: milliseconds)
+                    let origin = self.captureCrossEpisodeOrigin()
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        guard await self.adoptPinnedEpisode(startMilliseconds: milliseconds) else {
+                            return
+                        }
+                        if self.isReady, !self.lyricsView.lines.isEmpty {
+                            let target = LyricDocument.targetLineIndex(
+                                lines: self.lyricsView.lines, targetMilliseconds: milliseconds
+                            ) ?? LyricDocument.activeLineIndex(
+                                lines: self.lyricsView.lines, positionMilliseconds: milliseconds
+                            )
+                            self.lyricsView.jump(toLine: target, scrollsToAnchor: true)
+                        }
+                        if let origin {
+                            self.jumpUndo.recordCrossEpisode(
+                                previous: origin.previous,
+                                adopt: origin.adopt,
+                                to: milliseconds
+                            )
                         }
                     }
                 } else {

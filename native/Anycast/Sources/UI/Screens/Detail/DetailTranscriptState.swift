@@ -383,12 +383,19 @@ nonisolated enum TranscriptOpenPlan: Equatable, Sendable {
     var requiresSuccessfulPrepare: Bool { self == .loadWithoutPlaying }
 }
 
-/// The episode a transcript page can show without becoming the current item.
+/// The episode a transcript page can show without becoming the current item,
+/// optionally anchored at a target timestamp and pre-filled with a find query.
 nonisolated struct TranscriptBrowseTarget: Equatable, Sendable {
     var enclosureURL: String
+    var rssFeedURL: String? = nil
     var title: String
-    var channelTitle: String?
-    var imageURL: String?
+    var channelTitle: String? = nil
+    var imageURL: String? = nil
+    /// Target timestamp (ms) to place on the ~30% viewport anchor in detached
+    /// mode without seeking audio.
+    var targetMilliseconds: Int? = nil
+    /// Search query to highlight in place and pre-fill in the find bar.
+    var highlightQuery: String? = nil
 }
 
 /// Short-lived memory of `GET /api/user`'s `remaining`, shared by the

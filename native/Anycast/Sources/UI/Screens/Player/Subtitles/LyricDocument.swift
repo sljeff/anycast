@@ -236,6 +236,29 @@ enum LyricDocument {
         return result < 0 ? 0 : result
     }
 
+    /// Resolves a target timestamp (ms) to the spoken (non-blank) line index
+    /// to anchor on load. Blank `[end]` spacer rows are ignored even when they
+    /// share a timestamp with the following spoken line.
+    static func targetLineIndex(lines: [LyricLine], targetMilliseconds: Int) -> Int? {
+        var firstSpoken: Int?
+        var lastAtOrBefore: Int?
+        for (index, line) in lines.enumerated() {
+            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+            if firstSpoken == nil {
+                firstSpoken = index
+            }
+            if line.startMilliseconds == targetMilliseconds {
+                return index
+            }
+            if line.startMilliseconds <= targetMilliseconds {
+                lastAtOrBefore = index
+            }
+        }
+        return lastAtOrBefore ?? firstSpoken
+    }
+
     /// Plain text of the transcript for "Copy transcript": blank spacer
     /// lines dropped, each line's translation (when present) on the line
     /// below it, and a blank line between bilingual pairs.
