@@ -217,9 +217,20 @@ struct HistoryMigrationTests {
     private func writeVersion4Database(at url: URL) throws {
         let queue = try DatabaseQueue(path: url.path)
         try queue.write { db in
-            for sql in Schema.tableCreators where !sql.contains("historyEpisode") {
+            for sql in Schema.tableCreators
+            where !sql.contains("historyEpisode") && !sql.contains("CREATE TABLE IF NOT EXISTS subtitle (") {
                 try db.execute(sql: sql)
             }
+            try db.execute(sql: """
+                CREATE TABLE subtitle (
+                  id INTEGER PRIMARY KEY,
+                  enclosureUrl TEXT UNIQUE,
+                  status TEXT,
+                  subtitle TEXT,
+                  language TEXT,
+                  summary TEXT
+                )
+                """)
             try db.execute(sql: """
                 CREATE TABLE historyEpisode (
                   id INTEGER PRIMARY KEY,

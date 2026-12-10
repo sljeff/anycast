@@ -49,38 +49,38 @@ public struct MainPollTimerFactory: PollTimerFactory {
     }
 }
 
-// MARK: - Transcription polling (states/subtitle.dart)
+// MARK: - Transcription polling (V2 Modal async + status/full split)
 
-/// The transcription state machine: user `add()` triggers + the background
-/// poller converge on one idempotent endpoint. Port decisions:
-/// - cadence exactly 15 s (red line; "no processing → no request" is the
-///   built-in idle path);
-/// - **K27**: background errors are SILENT — transport failures and 5xx/429
-///   keep the `processing` state and the poller running (the server is
-///   idempotent by enclosure_url); only 401/login surfaces, to any page;
-///   user-triggered `add()` still returns its error signal for a dialog;
-/// - a server `failed` answer deletes the local row and keeps an in-memory
-///   `failed` status for this run (Retry). A relaunch reseeds from the
-///   database, which no longer has the row, and the UI returns to Generate;
-/// - iteration runs over a snapshot key list — the old concurrent
-///   modification crash (08 §12.1-6) is not ported.
+/// The transcription state machine:
+/// - `add(url:)` unlocks and triggers via `POST /api/v2/transcripts` (returning
+///   cached `succeeded` immediately when available, or a queued/processing handle
+///   with `poll_after_ms`);
+/// - background ticks check `GET /api/v2/transcripts/{key}?fields=status` on a
+///   base 5 s cadence while honoring server `poll_after_ms` backoff (5 → 8 → 12 → 15 s);
+/// - on `succeeded`, fetches `GET /api/v2/transcripts/{key}?fields=full`, writes
+///   the gzipped word-level payload (`.json.gz`) and SQLite row, and verifies a
+///   usable row exists before advertising `succeeded`;
+/// - background errors are silent (transport errors and 5xx/429 keep polling);
+///   if 401 persists after APIClient's 1x silent token refresh during background
+///   polling, polling pauses silently without popping a login sheet over playback;
+///   user-triggered `add()` still surfaces login/quota/error signals;
+/// - a server `failed` answer deletes the local row and `.json.gz` file and keeps
+///   an in-memory `failed` status for this run (Retry).
 @MainActor
 @Observable
 public final class SubtitlePollController {
 
-    nonisolated public static let pollIntervalMilliseconds: Int64 = 15_000
+    nonisolated public static let pollIntervalMilliseconds: Int64 = 5_000
 
-    /// url → status ("processing" / "succeeded" / server strings pass
-    /// through), the old `subtitleUrls` map.
+    /// url → status ("processing" / "succeeded" / "failed" / pass-through).
     public private(set) var statuses: [String: String] = [:]
     /// Every write to `statuses` re-renders each screen observing it (the
     /// whole map is one observed property), so a status that did not
-    /// change is not written — a retrying translation stays `processing`
-    /// across rounds.
+    /// change is not written.
     private func setStatus(_ status: String?, for url: String) {
         if statuses[url] != status { statuses[url] = status }
     }
-    /// K27: 401 during background polling still routes to the login sheet.
+    /// Fired when a user-triggered `add()` fails auth (401 after 1x refresh).
     public var onLoginRequired: (() -> Void)?
 
     private let api: APIClient
@@ -88,6 +88,11 @@ public final class SubtitlePollController {
     private let timerFactory: any PollTimerFactory
     private var timer: (any PollTimer)?
     private var isRefreshing = false
+    /// Per-URL remaining delay (ms) requested by the server's `poll_after_ms`.
+    private var pendingWaitMs: [String: Int64] = [:]
+    /// Pauses background polling silently after an unrecoverable 401 so we
+    /// never spam requests or interrupt playback; cleared on foreground or add().
+    private var pausedForAuth = false
 
     public init(api: APIClient, subtitles: SubtitleRepository,
                 timerFactory: any PollTimerFactory = MainPollTimerFactory()) {
@@ -97,20 +102,21 @@ public final class SubtitlePollController {
     }
 
     /// Startup (after settings load — the DAG rules): seed from stored rows
-    /// (only `succeeded` rows exist on disk, 01 §1.1) and schedule the 15 s
-    /// poller.
+    /// and schedule the 5 s base poller.
     public func start() async {
         statuses = (try? await subtitles.listStatuses()) ?? [:]
         guard timer == nil else { return }
         timer = timerFactory.periodic(milliseconds: Self.pollIntervalMilliseconds) { [weak self] in
-            await self?.refreshProcessing()
+            await self?.timerTick()
         }
     }
 
     /// 08 §4.1: background suspends the poller; returning to the foreground
-    /// runs one immediate round (covering what was missed) and resumes.
+    /// clears auth-pause & backoff waits, runs one immediate round, and resumes.
     public func setActive(_ active: Bool) async {
         if active {
+            pausedForAuth = false
+            pendingWaitMs.removeAll()
             await start()
             await refreshProcessing()
         } else {
@@ -119,35 +125,92 @@ public final class SubtitlePollController {
         }
     }
 
-    /// One polling round: every `processing` URL, sequentially — exactly the
-    /// Dart `refreshProcessing` minus the CME.
+    private func timerTick() async {
+        guard !pausedForAuth else { return }
+        for url in Array(pendingWaitMs.keys) {
+            let next = (pendingWaitMs[url] ?? 0) - Self.pollIntervalMilliseconds
+            if next <= 0 {
+                pendingWaitMs.removeValue(forKey: url)
+            } else {
+                pendingWaitMs[url] = next
+            }
+        }
+        await refreshProcessing(respectWait: true)
+    }
+
+    /// One polling round over every `processing` URL, sequentially.
     public func refreshProcessing() async {
-        guard !isRefreshing else { return }
+        await refreshProcessing(respectWait: false)
+    }
+
+    private func refreshProcessing(respectWait: Bool) async {
+        guard !isRefreshing, !pausedForAuth else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
         for url in statuses.keys.sorted() where statuses[url] == "processing" {
-            await apply(url: url, result: try? await api.getSubtitles(enclosureURL: url))
+            if respectWait, (pendingWaitMs[url] ?? 0) > 0 { continue }
+            await pollSingleEpisode(url: url)
+            if pausedForAuth { break }
+        }
+    }
+
+    private func pollSingleEpisode(url: String) async {
+        let key = APIClient.episodeKey(forEnclosureURL: url)
+        guard let statusResponse = try? await api.getTranscriptV2(
+            episodeKey: key, fields: .status
+        ) else {
+            // Transport-level failure in background: silent, keep polling.
+            return
+        }
+
+        if let err = statusResponse.error {
+            if err.isUnauthorized {
+                // V2 rule: background polling pauses silently on 401 (no popup).
+                pausedForAuth = true
+                return
+            }
+            if err.status == 403 && err.code == "FORBIDDEN" {
+                // Not unlocked yet (e.g. recovered via markUnusable): re-submit.
+                if let created = try? await api.createTranscriptV2(enclosureURL: url) {
+                    _ = await applyV2Response(url: url, response: created, userTriggered: false)
+                }
+                return
+            }
+            return
+        }
+
+        switch statusResponse.status {
+        case "succeeded":
+            guard let fullResponse = try? await api.getTranscriptV2(
+                episodeKey: key, fields: .full
+            ) else {
+                return
+            }
+            _ = await applyV2Response(url: url, response: fullResponse, userTriggered: false)
+        case "missing":
+            if let created = try? await api.createTranscriptV2(enclosureURL: url) {
+                _ = await applyV2Response(url: url, response: created, userTriggered: false)
+            }
+        default:
+            _ = await applyV2Response(url: url, response: statusResponse, userTriggered: false)
         }
     }
 
     /// User-triggered transcription ("Generate transcript"). Returns the
-    /// error signal for the UI to present (K27: user-initiated failures
-    /// stay visible; nil = no dialog).
+    /// error signal for the UI to present (nil = no dialog).
     @discardableResult
     public func add(url: String) async -> APIClient.ErrorSignal? {
+        pausedForAuth = false
+        pendingWaitMs.removeValue(forKey: url)
         let previous = statuses[url]
         setStatus("processing", for: url)
         do {
-            let result = try await api.getSubtitles(enclosureURL: url)
-            let signal = await apply(url: url, result: result, userTriggered: true)
+            let response = try await api.createTranscriptV2(enclosureURL: url)
+            let signal = await applyV2Response(url: url, response: response, userTriggered: true)
             if signal != nil {
-                // A refused user trigger (quota 403 and any other
-                // dialog-worthy error) must not leave the optimistic
-                // processing flag. 401 returns nil from apply and keeps
-                // processing until the login sheet is dismissed. Background
-                // rounds never enter add(); they keep processing on
-                // transport errors (K27).
+                // A refused user trigger (quota 403 and any other dialog-worthy
+                // error) must not leave the optimistic processing flag.
                 setStatus(previous, for: url)
             }
             return signal
@@ -157,90 +220,74 @@ public final class SubtitlePollController {
         }
     }
 
-    /// The Dart `_applyResult` (+ error-signal routing).
-    private func apply(url: String, result: APIClient.SubtitleResult?,
-                       userTriggered: Bool = false) async -> APIClient.ErrorSignal? {
-        guard let result else {
-            // Transport-level throw during a background round: silent, keep
-            // polling (K27). (add() handles its own catch.)
-            return nil
-        }
-
-        if let signal = result.error {
-            if case .loginRequired = signal {
-                onLoginRequired?()
+    private func applyV2Response(
+        url: String,
+        response: V2TranscriptResponse,
+        userTriggered: Bool
+    ) async -> APIClient.ErrorSignal? {
+        if let error = response.error {
+            if error.isUnauthorized {
+                if userTriggered {
+                    onLoginRequired?()
+                } else {
+                    pausedForAuth = true
+                }
                 return nil
             }
-            // K27: server text on a user trigger; silent in the background
-            // round (processing continues).
-            return userTriggered ? signal : nil
+            return userTriggered ? error.toErrorSignal() : nil
         }
 
-        switch result.status {
+        switch response.status {
         case "succeeded":
-            // Persist first. `SubtitleRepository.insert` is a silent no-op
-            // when language is nil or the payload is empty / "null".
-            // Advertising "succeeded" before a usable row exists leaves the
-            // poll map stuck: this loop only revisits "processing" URLs, so
-            // the transcript page spins on a row that never arrives.
-            let payload = SubtitleSegment.encode(result.segments ?? [])
-            try? await subtitles.insert(SubtitleRow(
-                enclosureUrl: url,
-                status: "succeeded",
-                subtitle: payload,
-                language: result.language,
-                summary: nil
-            ))
+            pendingWaitMs.removeValue(forKey: url)
+            if let payload = response.data {
+                try? await subtitles.saveV2Payload(payload, forEnclosureURL: url)
+            }
             if let stored = try? await subtitles.get(byEnclosureURL: url),
                stored.hasUsableTranscriptPayload {
                 setStatus("succeeded", for: url)
             } else {
-                // A blank / "null" row would reseed "succeeded" on the next
-                // foreground `start()` and stick the spinner again. Keep
-                // "processing" so the 15 s round retries.
+                // Never advertise succeeded without a usable row on disk.
                 try? await subtitles.delete(byEnclosureURL: url)
                 setStatus("processing", for: url)
             }
         case "failed":
-            // Visible for this run so the UI can offer Retry. The local row
-            // is deleted, so a relaunch — which reseeds from the database —
-            // returns to Generate.
+            pendingWaitMs.removeValue(forKey: url)
             setStatus("failed", for: url)
             try? await subtitles.delete(byEnclosureURL: url)
+        case "queued", "processing":
+            if let pollAfterMs = response.pollAfterMs, pollAfterMs > 0 {
+                pendingWaitMs[url] = max(Int64(pollAfterMs), Self.pollIntervalMilliseconds)
+            }
+            setStatus("processing", for: url)
         default:
-            break // still processing
+            break
         }
         return nil
     }
 
     /// Flutter player.dart:783-784: an unusable stored payload is deleted
-    /// and the poll map returns to "processing" so the 15 s loop retries
+    /// and the poll map returns to "processing" so the loop retries
     /// instead of leaving a permanent succeeded-with-no-row spinner.
     public func markUnusable(url: String) {
+        pendingWaitMs.removeValue(forKey: url)
         setStatus("processing", for: url)
     }
 
-    /// Drops the URL's subtitle state and row. Not called on queue removal
-    /// or completion (no K3 cascade: transcripts are paid for and stay).
+    /// Drops the URL's subtitle state, row, and word-level file. Not called on
+    /// queue removal or completion (transcripts are paid for and stay).
     public func remove(url: String) async {
+        pendingWaitMs.removeValue(forKey: url)
         setStatus(nil, for: url)
         try? await subtitles.delete(byEnclosureURL: url)
     }
 
     /// Login-cancel rollback for pending generates. While signed out,
     /// every `processing` entry is unpollable local state — its requests
-    /// 401 — so the rollback always restores a truthful UI: the Generate
-    /// button on every page observing `statuses`, and a URL set that the
-    /// 15 s poller no longer touches (no more re-401 → re-present login
-    /// rounds). Clearing a genuinely server-accepted in-flight entry from
-    /// a pre-sign-out tap is deliberate: the endpoint is idempotent by
-    /// enclosure_url, so Generate can be tapped again once signed in.
-    /// (`start()` reseeds `statuses` from the DB when the app returns to
-    /// the foreground, and shipped releases persist only `succeeded`
-    /// rows.) Iteration is safe — Dictionary for-in enumerates a
-    /// snapshot, so clearing inside the loop cannot trap.
+    /// 401 — so the rollback restores the Generate button.
     public func cancelLoginGatedProcessing() {
         for (url, status) in statuses where status == "processing" {
+            pendingWaitMs.removeValue(forKey: url)
             setStatus(nil, for: url)
         }
     }

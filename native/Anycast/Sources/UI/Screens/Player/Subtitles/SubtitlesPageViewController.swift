@@ -58,6 +58,8 @@ final class SubtitlesPageViewController: UIViewController {
     private var loadedURL: String?
     private var rowPhase: TranscriptRowPhase = .fetching
     private var subtitleRow: SubtitleRow?
+    /// Gzipped V2 word-level payload when `subtitleRow?.granularity == "word"`.
+    private var wordPayload: V2TranscriptPayload?
     private var translationRowPhase: TranslationRowPhase = .idle
     private var translationRow: TranslationRow?
     private var renderedState: TranscriptVisualState?
@@ -332,6 +334,7 @@ final class SubtitlesPageViewController: UIViewController {
         if url != loadedURL {
             loadedURL = url
             subtitleRow = nil
+            wordPayload = nil
             translationRow = nil
             rowPhase = .fetching
             translationRowPhase = .idle
@@ -385,7 +388,7 @@ final class SubtitlesPageViewController: UIViewController {
         rowPhase = .fetching
         render()
         Task { @MainActor in
-            let repository = self.context.database.subtitleRepository()
+            let repository = self.context.database.subtitleRepository(wordStore: self.context.wordStore)
             let fetched: (TranscriptRowPhase, SubtitleRow?)
             do {
                 let row = try await repository.get(byEnclosureURL: url)
@@ -412,13 +415,6 @@ final class SubtitlesPageViewController: UIViewController {
             }
             guard self.loadedURL == url else { return }
             if phase.0 == .empty {
-                // Dart reaches this cleanup from the succeeded FutureBuilder
-                // (player.dart:775+): delete the unusable row and return the
-                // poll map to processing (player.dart:782-786). A fetch while
-                // status is still nil is the Generate prompt;
-                // `shouldMarkUnusable` stays false there so that prompt remains.
-                // Flip the poll map before the delete await so a queued
-                // observation does not reload this URL as succeeded-with-no-row.
                 if TranscriptStateReducer.shouldMarkUnusable(
                     subtitleStatus: self.context.subtitles.statuses[url]
                 ) {
@@ -427,8 +423,16 @@ final class SubtitlesPageViewController: UIViewController {
                 try? await repository.delete(byEnclosureURL: url)
                 guard self.loadedURL == url else { return }
             }
+            var loadedWordPayload: V2TranscriptPayload?
+            if phase.0 == .loaded, let row = phase.1,
+               row.granularity == V2TranscriptGranularity.word.rawValue,
+               row.wordPayloadPath != nil {
+                loadedWordPayload = await repository.loadWordPayload(for: row)
+                guard self.loadedURL == url else { return }
+            }
             self.rowPhase = phase.0
             self.subtitleRow = phase.1
+            self.wordPayload = loadedWordPayload
             self.render()
         }
     }
@@ -734,11 +738,14 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func currentLyricLines() -> [LyricLine] {
         guard let subtitleRow else { return [] }
-        let mainLRC = LRC.render(rawJSON: subtitleRow.subtitle)
         var translationLRC: String? {
             guard Self.showsTranslation, case .ready(.bilingual)? = renderedState else { return nil }
             return LRC.render(rawJSON: translationRow?.translation)
         }
+        if let wordPayload, wordPayload.granularity == .word {
+            return LyricDocument.build(from: wordPayload, translationLRC: translationLRC)
+        }
+        let mainLRC = LRC.render(rawJSON: subtitleRow.subtitle)
         return LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
     }
 

@@ -3,7 +3,7 @@ import AnycastKit
 
 /// The permanent account-deletion flow (login.dart:735-789) shared by the
 /// Login sheet and the Membership page: confirmation alert → full-screen
-/// spinner → DELETE /api/user → sign out. Errors surface as alerts.
+/// spinner → DELETE /api/v2/me → sign out. Errors surface as alerts.
 @MainActor
 enum AccountDeletionFlow {
 
@@ -44,18 +44,21 @@ enum AccountDeletionFlow {
         let spinner = FullScreenSpinnerViewController.present(over: presenter)
         Task { @MainActor [weak presenter] in
             do {
-                let result = try await context.api.deleteUser()
+                let result = try await context.api.deleteMeV2()
                 spinner.dismissSpinner {
                     switch result {
                     case .deleted:
-                        // DELETE 200 → sign out (login.dart:760-763); backend
-                        // cascade removes Firebase + RevenueCat records.
+                        // DELETE 200 → sign out; backend purges local D1 +
+                        // Firebase + RevenueCat (recording compensation on
+                        // partial remote failures).
                         Task { @MainActor in
                             await context.auth.signOut(purchases: context.purchases)
                             onDeleted()
                         }
-                    case .error(let signal):
-                        if let presenter { presentErrorSignal(signal, from: presenter, context: context) }
+                    case .error(let v2Error):
+                        if let presenter {
+                            presentErrorSignal(v2Error.toErrorSignal(), from: presenter, context: context)
+                        }
                     }
                 }
             } catch {

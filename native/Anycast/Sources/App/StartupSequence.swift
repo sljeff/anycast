@@ -149,6 +149,8 @@ struct ApplicationPaths {
     var episodeCacheDirectory: URL { caches.appendingPathComponent("anycast_episode", isDirectory: true) }
     var coverCacheMetaDatabaseURL: URL { AppConfiguration.coverCacheMetaDatabaseURL(appSupport: applicationSupport) }
     var coverCacheDirectory: URL { caches.appendingPathComponent("libCachedImageData", isDirectory: true) }
+    /// Gzipped V2 word-level transcript payloads (`<sha256>.json.gz`).
+    var transcriptWordDirectory: URL { applicationSupport.appendingPathComponent("Transcripts", isDirectory: true) }
 
     static func standard() -> ApplicationPaths {
         let fileManager = FileManager.default

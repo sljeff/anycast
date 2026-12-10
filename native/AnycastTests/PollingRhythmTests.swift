@@ -81,9 +81,33 @@ struct PollingRhythmTests {
         )
     }
 
-    // MARK: - Subtitle poller
+    // MARK: - Subtitle poller (V2 Modal)
 
-    @Test("subtitle poller: exactly 15s cadence; one round per tick; idle rounds emit nothing")
+    private func v2SucceededJSON(
+        language: String = "en",
+        granularity: String = "word",
+        segments: String = #"[{"id":0,"start":0.0,"end":4.0,"text":"Hello","words":[{"w":"Hello","s":0.0,"e":1.0}]},{"id":1,"start":4.2,"end":8.2,"text":"World","words":[{"w":"World","s":4.2,"e":5.2}]}]"#
+    ) -> String {
+        """
+        {
+          "status": "succeeded",
+          "episode_key": "0000000000000000000000000000000000000000000000000000000000000000",
+          "poll_after_ms": null,
+          "data": {
+            "schema_version": 1,
+            "engine": "cohere-transcribe-2.0",
+            "granularity": "\(granularity)",
+            "transcript_mode": "verbatim",
+            "detected_language": "\(language)",
+            "duration": 8.2,
+            "paragraphs": null,
+            "segments": \(segments)
+          }
+        }
+        """
+    }
+
+    @Test("subtitle poller V2: 5s base cadence, honors server poll_after_ms backoff, idle rounds emit nothing")
     func subtitleCadence() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
@@ -94,30 +118,43 @@ struct PollingRhythmTests {
             timerFactory: factory
         )
 
-        L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status": "processing"}"#)
+        L2ContractTests.ReplayProtocol.reset { req in
+            if req.httpMethod == "POST" {
+                return .response(status: 200, body: #"{"status":"queued","episode_key":"k","job_id":"j1","poll_after_ms":5000}"#)
+            }
+            return .response(status: 200, body: #"{"status":"processing","episode_key":"k","job_id":"j1","poll_after_ms":10000}"#)
         }
         await controller.start()
 
-        // The red line is the interval handed to the timer factory.
         #expect(factory.intervals == [SubtitlePollController.pollIntervalMilliseconds])
-        #expect(SubtitlePollController.pollIntervalMilliseconds == 15_000)
+        #expect(SubtitlePollController.pollIntervalMilliseconds == 5_000)
 
         // No processing entries → a full round emits zero requests.
         await factory.timers.first!.tick()
         #expect(L2ContractTests.ReplayProtocol.requests().isEmpty,
                 "idle rounds must not hit the server")
 
-        // One processing URL → one request per tick, no extras.
+        // add() hits POST /api/v2/transcripts (poll_after_ms = 5000).
         await controller.add(url: "https://x.example/ep1.mp3")
-        let firstCount = L2ContractTests.ReplayProtocol.requests().count
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1)
+        #expect(L2ContractTests.ReplayProtocol.requests().first?.url?.path == "/api/v2/transcripts")
+
+        // 1st 5s tick polls GET /api/v2/transcripts/{key}?fields=status, which returns poll_after_ms=10000.
         await factory.timers.first!.tick()
-        let secondCount = L2ContractTests.ReplayProtocol.requests().count
-        #expect(secondCount == firstCount + 1,
-                "exactly one request per round per processing URL — never faster than the cadence")
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 2)
+        #expect(L2ContractTests.ReplayProtocol.requests().last?.url?.query == "fields=status")
+
+        // 2nd 5s tick skips because 10000ms backoff requires two 5s ticks.
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 2,
+                "must honor server poll_after_ms backoff")
+
+        // 3rd 5s tick (10s elapsed) polls again.
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 3)
     }
 
-    @Test("subtitle poller K27: background 5xx keeps processing silently; 401 routes to login")
+    @Test("subtitle poller V2: background 5xx keeps processing silently; background 401 pauses silently without popup")
     func subtitleBackgroundSilence() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
@@ -130,70 +167,118 @@ struct PollingRhythmTests {
         let loginFired = L2ContractTests.Locked(false)
         controller.onLoginRequired = { loginFired.with { $0 = true } }
 
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: #"{"status":"queued","episode_key":"k","job_id":"j1","poll_after_ms":5000}"#)
+        }
         await controller.add(url: "https://x.example/ep1.mp3") // → processing (in-memory)
 
         // Background round hits 500: silent, processing survives.
-        L2ContractTests.ReplayProtocol.reset { _ in .response(status: 500, body: "boom") }
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 500, body: #"{"error":{"code":"INTERNAL_ERROR","message":"boom","retryable":true}}"#)
+        }
         await controller.refreshProcessing()
         #expect(controller.statuses["https://x.example/ep1.mp3"] == "processing",
-                "K27: transient 5xx must not roll the UI back to Generate")
+                "transient 5xx must not roll the UI back to Generate")
 
-        // 401 → login signal, still processing.
-        L2ContractTests.ReplayProtocol.reset { _ in .response(status: 401, body: "Unauthorized") }
+        // Background 401: pauses silently without popping a login sheet over playback.
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 401, body: #"{"error":{"code":"UNAUTHORIZED","message":"Unauthorized","retryable":false}}"#)
+        }
         await controller.refreshProcessing()
-        #expect(loginFired.with { $0 })
+        #expect(!loginFired.with { $0 }, "background 401 must pause silently without interrupting playback")
         #expect(controller.statuses["https://x.example/ep1.mp3"] == "processing")
+
+        // Subsequent background round while paused emits zero requests.
+        L2ContractTests.ReplayProtocol.reset { _ in .response(status: 200, body: "{}") }
+        await controller.refreshProcessing()
+        #expect(L2ContractTests.ReplayProtocol.requests().isEmpty)
     }
 
-    @Test("subtitle add(): succeeded persists the row; failed deletes it; user-visible error signals surface")
+    @Test("subtitle add() V2: succeeded persists row + .json.gz; failed deletes both; quota 403 surfaces")
     func subtitleAddBranches() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let wordStore = TranscriptWordStore(directory: databaseDirectory.appendingPathComponent("Transcripts"))
+        let repo = database.subtitleRepository(wordStore: wordStore)
         let controller = SubtitlePollController(
             api: makeAPI(),
-            subtitles: database.subtitleRepository(),
+            subtitles: repo,
             timerFactory: ManualPollTimerFactory()
         )
         let url = "https://x.example/ep1.mp3"
 
-        // succeeded → row lands with the JSON payload + language.
+        // Immediate succeeded (server cache hit) → persists SQLite row + .json.gz.
+        let succeededBody = v2SucceededJSON()
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"succeeded","subtitle":{"detected_language":"en","segments":[{"start":0.0,"end":4.0,"text":"Hello"},{"start":4.2,"end":8.2,"text":"World"}]}}"#)
+            .response(status: 200, body: succeededBody)
         }
         let ok = await controller.add(url: url)
         #expect(ok == nil)
         #expect(controller.statuses[url] == "succeeded")
-        let stored = try await database.subtitleRepository().get(byEnclosureURL: url)
+        let stored = try await repo.get(byEnclosureURL: url)
         #expect(stored?.status == "succeeded")
         #expect(stored?.language == "en")
+        #expect(stored?.granularity == "word")
+        #expect(stored?.engine == "cohere-transcribe-2.0")
         #expect((stored?.segments ?? []).count == 2)
+        #expect(await repo.loadWordPayload(for: stored!)?.segments.first?.words?.count == 1)
 
-        // failed → local record removed. The in-memory status stays
-        // "failed" for this run so the UI can offer Retry; a relaunch
-        // reseeds from the database and returns to Generate.
+        // failed → local row + .json.gz removed.
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"failed"}"#)
+            .response(status: 200, body: #"{"status":"failed","episode_key":"k","error":{"code":"TRANSCRIPTION_FAILED","message":"decode failed","retryable":true}}"#)
         }
         await controller.add(url: url)
         #expect(controller.statuses[url] == "failed")
-        #expect(try await database.subtitleRepository().get(byEnclosureURL: url) == nil)
+        #expect(try await repo.get(byEnclosureURL: url) == nil)
 
-        // User-triggered 403 quota → the server's error text returns for
-        // the dialog (K27: user-initiated failures stay visible), and the
-        // optimistic processing flag rolls back to whatever it was.
+        // User-triggered 403 quota → V2 error message surfaces and optimistic flag rolls back.
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 403, body: #"{"error":"Monthly transcription quota exhausted","code":1}"#)
+            .response(status: 403, body: #"{"error":{"code":"QUOTA_EXCEEDED_FREE","message":"Insufficient transcription quota","retryable":false}}"#)
         }
         let quota = await controller.add(url: url)
-        #expect(quota == .errorMessage("Monthly transcription quota exhausted"))
+        #expect(quota == .errorMessage("Insufficient transcription quota"))
         #expect(controller.statuses[url] == "failed",
                 "a refused add restores the status from before the optimistic processing flag")
 
         let fresh = "https://x.example/ep-quota.mp3"
         let freshQuota = await controller.add(url: fresh)
-        #expect(freshQuota == .errorMessage("Monthly transcription quota exhausted"))
+        #expect(freshQuota == .errorMessage("Insufficient transcription quota"))
         #expect(controller.statuses[fresh] == nil,
                 "a refused add on a never-started episode does not stick on Generating")
+    }
+
+    @Test("subtitle background status -> full fetch persists word transcript")
+    func subtitleBackgroundStatusThenFull() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let wordStore = TranscriptWordStore(directory: databaseDirectory.appendingPathComponent("Transcripts"))
+        let repo = database.subtitleRepository(wordStore: wordStore)
+        let controller = SubtitlePollController(
+            api: makeAPI(),
+            subtitles: repo,
+            timerFactory: ManualPollTimerFactory()
+        )
+        let url = "https://x.example/ep-async.mp3"
+
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: #"{"status":"queued","episode_key":"k","job_id":"j1","poll_after_ms":5000}"#)
+        }
+        await controller.add(url: url)
+        #expect(controller.statuses[url] == "processing")
+
+        let fullBody = v2SucceededJSON(language: "zh")
+        L2ContractTests.ReplayProtocol.reset { req in
+            if req.url?.query == "fields=status" {
+                return .response(status: 200, body: #"{"status":"succeeded","episode_key":"k","poll_after_ms":null,"meta":{"engine":"cohere-transcribe-2.0","granularity":"word","detected_language":"zh","duration":8,"segment_count":2,"word_count":2}}"#)
+            }
+            return .response(status: 200, body: fullBody)
+        }
+        await controller.refreshProcessing()
+        #expect(controller.statuses[url] == "succeeded")
+        #expect(L2ContractTests.ReplayProtocol.requests().map { $0.url?.query } == ["fields=status", "fields=full"])
+        let stored = try await repo.get(byEnclosureURL: url)
+        #expect(stored?.language == "zh")
+        #expect(stored?.wordPayloadPath != nil)
     }
 
     @Test("succeeded without a persistable row stays processing (no permanent spinner)")
@@ -207,11 +292,10 @@ struct PollingRhythmTests {
         )
         let url = "https://x.example/ep-nolang.mp3"
 
-        // Server says succeeded but omits detected_language — the insert
-        // gate rejects the write. The poll map must not advertise succeeded
-        // or the UI spinner never exits (the poller skips non-processing URLs).
+        // Server says succeeded with blank detected_language — insert gate rejects.
+        let badBody = v2SucceededJSON(language: "")
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"succeeded","subtitle":{"segments":[{"start":0.0,"end":1.0,"text":"Hi"}]}}"#)
+            .response(status: 200, body: badBody)
         }
         let signal = await controller.add(url: url)
         #expect(signal == nil)
@@ -225,16 +309,19 @@ struct PollingRhythmTests {
         controller.markUnusable(url: url)
         #expect(controller.statuses[url] == "processing")
 
-        // The next round, with a complete payload, persists and only then
-        // advertises succeeded — the spinner can leave.
-        L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"succeeded","subtitle":{"detected_language":"en","segments":[{"start":0.0,"end":1.0,"text":"Hi"}]}}"#)
+        // Next round with complete payload persists and advertises succeeded.
+        let goodBody = v2SucceededJSON(language: "en")
+        L2ContractTests.ReplayProtocol.reset { req in
+            if req.url?.query == "fields=status" {
+                return .response(status: 200, body: #"{"status":"succeeded","episode_key":"k","poll_after_ms":null}"#)
+            }
+            return .response(status: 200, body: goodBody)
         }
         await controller.refreshProcessing()
         #expect(controller.statuses[url] == "succeeded")
         let stored = try await database.subtitleRepository().get(byEnclosureURL: url)
         #expect(stored?.language == "en")
-        #expect(stored?.segments?.first?.text == "Hi")
+        #expect(stored?.segments?.first?.text == "Hello")
     }
 
     @Test("a blank stored payload is not advertised as succeeded")
@@ -247,8 +334,6 @@ struct PollingRhythmTests {
             timerFactory: ManualPollTimerFactory()
         )
         let url = "https://x.example/ep-blank.mp3"
-        // The insert gate allows whitespace (it only rejects empty / "null"),
-        // which the page then treats as unusable.
         try await database.subtitleRepository().insert(SubtitleRow(
             enclosureUrl: url,
             status: "succeeded",
@@ -256,8 +341,9 @@ struct PollingRhythmTests {
             language: "en"
         ))
 
+        let badBody = v2SucceededJSON(language: "")
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"succeeded","subtitle":{"segments":[{"start":0.0,"end":1.0,"text":"Hi"}]}}"#)
+            .response(status: 200, body: badBody)
         }
         await controller.add(url: url)
         #expect(controller.statuses[url] == "processing")
@@ -282,8 +368,9 @@ struct PollingRhythmTests {
             language: "en"
         ))
 
+        let badBody = v2SucceededJSON(language: "")
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status":"succeeded","subtitle":{"segments":[{"start":0.0,"end":1.0,"text":"Hi"}]}}"#)
+            .response(status: 200, body: badBody)
         }
         await controller.add(url: url)
         #expect(controller.statuses[url] == "succeeded")
@@ -305,8 +392,6 @@ struct PollingRhythmTests {
         let done = "https://x.example/ep2.mp3"
         let passthrough = "https://x.example/ep3.mp3"
 
-        // DB-seeded rows survive `start()` as-is: one succeeded row, one
-        // row carrying an arbitrary pass-through status string.
         try await seedSubtitle(database: database, url: done, language: "en")
         try await database.subtitleRepository().insert(SubtitleRow(
             enclosureUrl: passthrough,
@@ -318,11 +403,8 @@ struct PollingRhythmTests {
         #expect(controller.statuses[done] == "succeeded")
         #expect(controller.statuses[passthrough] == "queued")
 
-        // An optimistic "processing" entry, seeded via a 200
-        // still-processing replay (the 401 variant is exercised by the
-        // after-loginRequired test below).
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status": "processing"}"#)
+            .response(status: 200, body: #"{"status":"queued","episode_key":"k","poll_after_ms":5000}"#)
         }
         await controller.add(url: pending)
         #expect(controller.statuses[pending] == "processing")
@@ -351,12 +433,10 @@ struct PollingRhythmTests {
 
         await controller.start()
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"status": "processing"}"#)
+            .response(status: 200, body: #"{"status":"processing","episode_key":"k","poll_after_ms":5000}"#)
         }
         await controller.add(url: url)
 
-        // Before the rollback every round re-requests the URL (the
-        // re-401 → re-present loop of the bug).
         await controller.refreshProcessing()
         #expect(!L2ContractTests.ReplayProtocol.requests().isEmpty)
 
@@ -365,8 +445,6 @@ struct PollingRhythmTests {
             .response(status: 401, body: "Unauthorized")
         }
 
-        // After the rollback the URL left the poll set: a full tick emits
-        // nothing, so the poller cannot re-401 and re-present login.
         await factory.timers.first!.tick()
         #expect(L2ContractTests.ReplayProtocol.requests().isEmpty,
                 "a reverted URL must not be polled anymore")
@@ -385,21 +463,14 @@ struct PollingRhythmTests {
         let loginFired = L2ContractTests.Locked(false)
         controller.onLoginRequired = { loginFired.with { $0 = true } }
 
-        // Signed-out Generate: the request 401s, the login signal fires,
-        // `add()` returns nil (the sheet is the handling — apply routes
-        // loginRequired to onLoginRequired), and the optimistic
-        // "processing" stays (the sheet is pending, the user may still
-        // sign in).
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 401, body: "Unauthorized")
+            .response(status: 401, body: #"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#)
         }
         let signal = await controller.add(url: url)
         #expect(signal == nil)
         #expect(loginFired.with { $0 })
         #expect(controller.statuses[url] == "processing")
 
-        // The user dismisses the sheet WITHOUT signing in: the rollback
-        // frees the UI back to the Generate button.
         controller.cancelLoginGatedProcessing()
         #expect(controller.statuses[url] == nil)
         #expect(try await database.subtitleRepository().get(byEnclosureURL: url) == nil,

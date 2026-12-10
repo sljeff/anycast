@@ -1,11 +1,38 @@
+import AnycastKit
 import Foundation
 
-/// One rendered lyric line: a start timestamp, the main text, and the
-/// translation aligned by exact millisecond (flutter_lyric `LyricLine`).
+/// Word-level timing span aligned to a character prefix of `LyricLine.text`.
+struct LyricWord: Equatable, Sendable {
+    let startMilliseconds: Int
+    let endMilliseconds: Int
+    /// Number of `Character`s from the start of `LyricLine.text` covered once
+    /// this word (and its attached punctuation) has been spoken.
+    let endCharacterCount: Int
+}
+
+/// One rendered lyric line: a start timestamp, the main text, the
+/// translation aligned by exact millisecond (flutter_lyric `LyricLine`), and
+/// optional Modal word-level timings when `granularity == "word"`.
 struct LyricLine: Equatable {
     let startMilliseconds: Int
+    let endMilliseconds: Int?
     let text: String
     let translation: String?
+    let words: [LyricWord]?
+
+    init(
+        startMilliseconds: Int,
+        endMilliseconds: Int? = nil,
+        text: String,
+        translation: String?,
+        words: [LyricWord]? = nil
+    ) {
+        self.startMilliseconds = startMilliseconds
+        self.endMilliseconds = endMilliseconds
+        self.text = text
+        self.translation = translation
+        self.words = words
+    }
 }
 
 /// Port of the flutter_lyric 3.0.2 LRC path used by the player
@@ -42,6 +69,140 @@ enum LyricDocument {
             }
         }
         return lines.sorted { $0.startMilliseconds < $1.startMilliseconds }
+    }
+
+    /// Builds lyric lines directly from a V2 transcript payload, preserving
+    /// Modal word-level timing spans when `payload.granularity == .word` and
+    /// aligning translations by the same exact-ms LRC floor key.
+    static func build(from payload: V2TranscriptPayload, translationLRC: String?) -> [LyricLine] {
+        let translationMap = extractTranslationMap(translationLRC)
+        var lines: [LyricLine] = []
+        lines.reserveCapacity(payload.segments.count * 2)
+
+        for (idx, segment) in payload.segments.enumerated() {
+            let startMs = floorMilliseconds(segment.start)
+            let endMs = floorMilliseconds(segment.end)
+            let text = segment.text
+            let mappedWords: [LyricWord]?
+            if payload.granularity == .word, let rawWords = segment.words, !rawWords.isEmpty {
+                mappedWords = mapWords(rawWords, onto: text)
+            } else {
+                mappedWords = nil
+            }
+            lines.append(LyricLine(
+                startMilliseconds: startMs,
+                endMilliseconds: endMs,
+                text: text,
+                translation: text.isEmpty ? nil : translationMap[startMs],
+                words: mappedWords
+            ))
+            // Keep a blank spacer after the segment only when there is a real
+            // pause before the next segment (or after the final segment), so
+            // long silences don't leave the previous line stuck highlighted.
+            let nextStartMs = idx + 1 < payload.segments.count
+                ? floorMilliseconds(payload.segments[idx + 1].start)
+                : nil
+            if nextStartMs == nil || (nextStartMs! - endMs) > 500 {
+                lines.append(LyricLine(
+                    startMilliseconds: endMs,
+                    text: "",
+                    translation: nil
+                ))
+            }
+        }
+        return lines.sorted { $0.startMilliseconds < $1.startMilliseconds }
+    }
+
+    /// Computes how many `Character`s of `line.text` have been spoken at
+    /// `positionMilliseconds`. Uses real word timestamps when present
+    /// (`granularity == "word"`) and degrades to linear line-duration
+    /// estimation when `line.words` is nil (`granularity == "line"`).
+    static func spokenCharacterCount(
+        for line: LyricLine,
+        positionMilliseconds: Int,
+        nextLineStartMilliseconds: Int?
+    ) -> Int {
+        if let words = line.words, !words.isEmpty {
+            if positionMilliseconds < words[0].startMilliseconds {
+                return 0
+            }
+            var low = 0
+            var high = words.count - 1
+            var matched = 0
+            while low <= high {
+                let mid = low + ((high - low) >> 1)
+                if words[mid].startMilliseconds <= positionMilliseconds {
+                    matched = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            return min(words[matched].endCharacterCount, line.text.count)
+        }
+
+        let fallbackEnd = line.endMilliseconds
+            ?? nextLineStartMilliseconds
+            ?? (line.startMilliseconds + 4_000)
+        let span = Double(max(300, fallbackEnd - line.startMilliseconds))
+        let progress = min(1, max(0, Double(positionMilliseconds - line.startMilliseconds) / span))
+        let characters = Array(line.text)
+        var count = min(characters.count, Int(Double(characters.count) * progress) + 1)
+        while count < characters.count, characters[count] != " " { count += 1 }
+        return count
+    }
+
+    /// Matches `LRC.formatTime`'s floored millisecond stamp so exact-ms
+    /// translation lookups stay aligned between V1 LRC and V2 JSON payloads.
+    private static func floorMilliseconds(_ seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let minutes = Int((seconds / 60).rounded(.down))
+        let wholeSeconds = Int(seconds.truncatingRemainder(dividingBy: 60).rounded(.down))
+        let millis = Int((seconds * 1000).truncatingRemainder(dividingBy: 1000).rounded(.down))
+        return minutes * 60_000 + wholeSeconds * 1_000 + millis
+    }
+
+    /// Aligns Modal's compact word tokens (`{w, s, e, p?, lp?}`) sequentially
+    /// onto `segment.text` character offsets. Works for both spaced scripts
+    /// (English, etc.) and unspaced CJK text; returns nil if alignment fails.
+    static func mapWords(_ rawWords: [V2TranscriptWord], onto text: String) -> [LyricWord]? {
+        guard !rawWords.isEmpty, !text.isEmpty else { return nil }
+        var cursor = text.startIndex
+        var mapped: [LyricWord] = []
+        mapped.reserveCapacity(rawWords.count)
+
+        for word in rawWords {
+            let core = word.w
+            guard !core.isEmpty else { continue }
+            if let range = text.range(of: core, range: cursor..<text.endIndex) {
+                var endIndex = range.upperBound
+                if let trailingPunct = word.p, !trailingPunct.isEmpty,
+                   text[endIndex...].hasPrefix(trailingPunct) {
+                    endIndex = text.index(endIndex, offsetBy: trailingPunct.count)
+                }
+                cursor = endIndex
+                let charCount = text.distance(from: text.startIndex, to: cursor)
+                mapped.append(LyricWord(
+                    startMilliseconds: floorMilliseconds(word.s),
+                    endMilliseconds: floorMilliseconds(word.e),
+                    endCharacterCount: charCount
+                ))
+            } else {
+                // Defensive fallback: if the word list diverges from segment
+                // text, degrade cleanly to line-level estimation.
+                return nil
+            }
+        }
+        guard !mapped.isEmpty else { return nil }
+        if mapped[mapped.count - 1].endCharacterCount < text.count {
+            let last = mapped[mapped.count - 1]
+            mapped[mapped.count - 1] = LyricWord(
+                startMilliseconds: last.startMilliseconds,
+                endMilliseconds: last.endMilliseconds,
+                endCharacterCount: text.count
+            )
+        }
+        return mapped
     }
 
     /// `getIndexByProgress`: binary search for the last line whose start is
