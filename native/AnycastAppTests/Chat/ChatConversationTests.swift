@@ -187,6 +187,36 @@ struct ChatConversationTests {
         #expect(built.last == V2ChatMessage(role: .user, content: "latest"))
     }
 
+    @Test("V2 messages builder clamps per-turn and total length in UTF-16 code units for emoji")
+    func v2MessagesClampsUTF16Units() {
+        // Each 👨‍👩‍👧‍👦 family ZWJ emoji is 1 Character but 11 UTF-16 code units.
+        let emojiTurn = String(repeating: "👨‍👩‍👧‍👦", count: 500) // 500 chars, 5500 UTF-16 units
+        #expect(emojiTurn.count < ChatConversation.maxV2MessageChars)
+        #expect(emojiTurn.utf16.count > ChatConversation.maxV2MessageChars)
+
+        let builtSingle = ChatConversation.buildV2Messages(from: [
+            ChatMessage(id: UUID(), author: .human, createdAt: .now, text: emojiTurn)
+        ])
+        #expect(builtSingle.count == 1)
+        #expect(builtSingle[0].content.utf16.count <= ChatConversation.maxV2MessageChars)
+        #expect(builtSingle[0].content.utf16.count == 3_993) // 363 * 11, never splits grapheme
+
+        // 5 turns × 3,993 UTF-16 units = 19,965 > 16,000 → keeps newest 4 turns fitting budget.
+        let multi: [ChatMessage] = (0..<5).map { idx in
+            ChatMessage(
+                id: UUID(),
+                author: idx % 2 == 0 ? .human : .ai,
+                createdAt: .now,
+                text: emojiTurn
+            )
+        }
+        let builtMulti = ChatConversation.buildV2Messages(from: multi)
+        let totalUnits = builtMulti.reduce(0) { $0 + $1.content.utf16.count }
+        #expect(totalUnits <= ChatConversation.maxV2TotalChars)
+        #expect(builtMulti.count == 4)
+        #expect(builtMulti.last?.role == .user)
+    }
+
     // MARK: - K8: errors are never AI messages
 
     @Test("pre-stream failure removes placeholder, marks question failed, and surfaces error")

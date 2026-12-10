@@ -213,4 +213,24 @@ struct LyricDocumentTests {
         )
         #expect(mid > 0 && mid <= lines[0].text.count)
     }
+
+    @Test("V2 build keeps each segment ahead of its equal-timestamp end spacer")
+    func v2BuildPreservesSegmentBeforeEqualTimestampSpacer() {
+        let payload = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .line,
+            detectedLanguage: "en",
+            duration: 5.0,
+            segments: [
+                V2TranscriptSegment(id: 0, start: 1.0, end: 1.0, text: "Instant"),
+                V2TranscriptSegment(id: 1, start: 3.0, end: 3.0, text: "Later"),
+            ]
+        )
+        let lines = LyricDocument.build(from: payload, translationLRC: nil)
+        #expect(lines.count == 4)
+        #expect(lines[0].startMilliseconds == 1_000 && lines[0].text == "Instant")
+        #expect(lines[1].startMilliseconds == 1_000 && lines[1].text == "")
+        #expect(lines[2].startMilliseconds == 3_000 && lines[2].text == "Later")
+        #expect(lines[3].startMilliseconds == 3_000 && lines[3].text == "")
+    }
 }

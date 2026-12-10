@@ -76,10 +76,19 @@ enum LyricDocument {
     /// aligning translations by the same exact-ms LRC floor key.
     static func build(from payload: V2TranscriptPayload, translationLRC: String?) -> [LyricLine] {
         let translationMap = extractTranslationMap(translationLRC)
-        var lines: [LyricLine] = []
-        lines.reserveCapacity(payload.segments.count * 2)
+        // Sort segments stably by start time upfront so each content line stays
+        // ahead of its end spacer even when timestamps tie.
+        let orderedSegments = payload.segments.enumerated().sorted { lhs, rhs in
+            let lStart = floorMilliseconds(lhs.element.start)
+            let rStart = floorMilliseconds(rhs.element.start)
+            if lStart != rStart { return lStart < rStart }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
 
-        for (idx, segment) in payload.segments.enumerated() {
+        var lines: [LyricLine] = []
+        lines.reserveCapacity(orderedSegments.count * 2)
+
+        for (idx, segment) in orderedSegments.enumerated() {
             let startMs = floorMilliseconds(segment.start)
             let endMs = floorMilliseconds(segment.end)
             let text = segment.text
@@ -99,8 +108,8 @@ enum LyricDocument {
             // Keep a blank spacer after the segment only when there is a real
             // pause before the next segment (or after the final segment), so
             // long silences don't leave the previous line stuck highlighted.
-            let nextStartMs = idx + 1 < payload.segments.count
-                ? floorMilliseconds(payload.segments[idx + 1].start)
+            let nextStartMs = idx + 1 < orderedSegments.count
+                ? floorMilliseconds(orderedSegments[idx + 1].start)
                 : nil
             if nextStartMs == nil || (nextStartMs! - endMs) > 500 {
                 lines.append(LyricLine(
@@ -110,7 +119,7 @@ enum LyricDocument {
                 ))
             }
         }
-        return lines.sorted { $0.startMilliseconds < $1.startMilliseconds }
+        return lines
     }
 
     /// Computes how many `Character`s of `line.text` have been spoken at

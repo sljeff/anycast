@@ -66,12 +66,20 @@ public struct SubtitleRepository: Sendable {
 
     /// Persists a V2 transcript payload: writes the gzipped word-level file
     /// when `granularity == .word` and a `wordStore` is configured, then
-    /// upserts the compact line-level `subtitle` row with V2 metadata.
+    /// upserts the compact line-level `subtitle` row with V2 metadata. Cleans
+    /// up any superseded `.json.gz` file on overwrite or newly written file on
+    /// database failure so disk storage stays in sync with SQLite.
     @concurrent
     public func saveV2Payload(_ payload: V2TranscriptPayload, forEnclosureURL url: String) async throws {
         guard let language = payload.resolvedLanguage else { return }
         let lineJSON = SubtitleSegment.encode(payload.subtitleSegments)
         guard !lineJSON.isEmpty, lineJSON != "null" else { return }
+
+        let existingWordPath = try? await database.queue.read { db in
+            try String.fetchOne(
+                db, sql: "SELECT wordPayloadPath FROM subtitle WHERE enclosureUrl = ?", arguments: [url]
+            )
+        }
 
         var wordPath: String?
         if payload.granularity == .word, let wordStore {
@@ -89,7 +97,17 @@ public struct SubtitleRepository: Sendable {
             payloadVersion: payload.schemaVersion,
             wordPayloadPath: wordPath
         )
-        try await insert(row)
+        do {
+            try await insert(row)
+        } catch {
+            if let wordStore, let wordPath, !wordPath.isEmpty, wordPath != existingWordPath {
+                await wordStore.remove(relativePath: wordPath)
+            }
+            throw error
+        }
+        if let wordStore, let existingWordPath, !existingWordPath.isEmpty, existingWordPath != wordPath {
+            await wordStore.remove(relativePath: existingWordPath)
+        }
     }
 
     @concurrent

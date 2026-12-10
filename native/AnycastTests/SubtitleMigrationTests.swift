@@ -172,7 +172,31 @@ struct SubtitleMigrationTests {
         #expect(await repo.loadWordPayload(for: row!) == nil)
         #expect(row?.segments?.count == 1)
 
-        // Recreate file, then verify delete(byEnclosureURL:) removes both SQLite row and .json.gz.
+        // Recreate file, overwrite with a line-level payload, and verify the
+        // superseded `.json.gz` file is cleaned up instead of orphaned on disk.
+        try await repo.saveV2Payload(payload, forEnclosureURL: url)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let lineOnlyPayload = V2TranscriptPayload(
+            schemaVersion: 1,
+            engine: "replicate-whisperx",
+            granularity: .line,
+            transcriptMode: "verbatim",
+            language: "zh",
+            detectedLanguage: "zh",
+            duration: 120.5,
+            segments: [
+                V2TranscriptSegment(id: 0, start: 0.0, end: 3.2, text: "今天我们来聊播客。")
+            ]
+        )
+        try await repo.saveV2Payload(lineOnlyPayload, forEnclosureURL: url)
+        let downgradedRow = try await repo.get(byEnclosureURL: url)
+        #expect(downgradedRow?.granularity == "line")
+        #expect(downgradedRow?.wordPayloadPath == nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path),
+                "overwriting a word-level row with a line-level payload must remove the old .json.gz")
+
+        // Restore word-level payload, then verify delete(byEnclosureURL:) removes both SQLite row and .json.gz.
         try await repo.saveV2Payload(payload, forEnclosureURL: url)
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
         try await repo.delete(byEnclosureURL: url)

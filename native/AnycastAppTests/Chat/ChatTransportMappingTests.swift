@@ -99,6 +99,41 @@ struct ChatTransportMappingTests {
         #expect(outcome == .reply("cut off", finish: .length))
     }
 
+    @Test("SSE finish=total_deadline maps to totalTimeout and finish_reason=content_filter maps to contentFilter")
+    func deadlineAndContentFilterMapping() async {
+        let deadlineSSE = """
+        data: {"delta":"halfway"}
+
+        data: {"finish":"total_deadline","finish_reason":null}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(deadlineSSE.utf8))))
+        let deadlineOutcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(deadlineOutcome == .reply("halfway", finish: .totalTimeout))
+        #expect(ChatFinishReason.totalTimeout.truncatedNote == "Response timed out")
+
+        let filteredSSE = """
+        data: {"delta":"partial"}
+
+        data: {"finish":"other","finish_reason":"content_filter"}
+
+        data: [DONE]
+
+        """
+        CannedProtocol.set(.success((200, Data(filteredSSE.utf8))))
+        let filteredOutcome = await makeTransport().streamChat(
+            enclosureURL: "https://cdn.example/u.mp3",
+            messages: sampleMessages
+        ) { _ in }
+        #expect(filteredOutcome == .reply("partial", finish: .contentFilter))
+        #expect(ChatFinishReason.contentFilter.truncatedNote == "Response filtered")
+    }
+
     @Test("401 V2Error maps to loginRequired")
     func unauthorizedMapsToLogin() async {
         CannedProtocol.set(.success((401, Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8))))

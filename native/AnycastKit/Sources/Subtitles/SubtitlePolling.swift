@@ -171,10 +171,11 @@ public final class SubtitlePollController {
                 return
             }
             if err.status == 403 && err.code == "FORBIDDEN" {
-                // Not unlocked yet (e.g. recovered via markUnusable): re-submit.
-                if let created = try? await api.createTranscriptV2(enclosureURL: url) {
-                    _ = await applyV2Response(url: url, response: created, userTriggered: false)
-                }
+                // Never auto-POST from background polling (would silently charge
+                // quota after a server-side failure refund or un-unlocked state).
+                pendingWaitMs.removeValue(forKey: url)
+                try? await subtitles.delete(byEnclosureURL: url)
+                setStatus("failed", for: url)
                 return
             }
             return
@@ -189,9 +190,11 @@ public final class SubtitlePollController {
             }
             _ = await applyV2Response(url: url, response: fullResponse, userTriggered: false)
         case "missing":
-            if let created = try? await api.createTranscriptV2(enclosureURL: url) {
-                _ = await applyV2Response(url: url, response: created, userTriggered: false)
-            }
+            // Job disappeared or was never unlocked on the server; require
+            // explicit user retry rather than silently charging quota.
+            pendingWaitMs.removeValue(forKey: url)
+            try? await subtitles.delete(byEnclosureURL: url)
+            setStatus("failed", for: url)
         default:
             _ = await applyV2Response(url: url, response: statusResponse, userTriggered: false)
         }

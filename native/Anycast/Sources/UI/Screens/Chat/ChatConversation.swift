@@ -35,18 +35,23 @@ struct ChatMessage: Equatable, Sendable {
 nonisolated enum ChatFinishReason: Equatable, Sendable {
     case stop
     case length
+    case contentFilter
     case idleTimeout
     case totalTimeout
     case aborted
     case error
     case other(String)
 
-    init(serverKind: String) {
+    init(serverKind: String, finishReason: String? = nil) {
+        if serverKind == "content_filter" || finishReason == "content_filter" {
+            self = .contentFilter
+            return
+        }
         switch serverKind {
         case "stop": self = .stop
         case "length": self = .length
         case "idle_timeout": self = .idleTimeout
-        case "total_timeout": self = .totalTimeout
+        case "total_deadline", "total_timeout": self = .totalTimeout
         case "aborted": self = .aborted
         case "error": self = .error
         default: self = .other(serverKind)
@@ -59,6 +64,7 @@ nonisolated enum ChatFinishReason: Equatable, Sendable {
         switch self {
         case .stop: return nil
         case .length: return "Response reached length limit"
+        case .contentFilter: return "Response filtered"
         case .idleTimeout, .totalTimeout: return "Response timed out"
         case .aborted: return "Stopped"
         case .error, .other: return "Response interrupted"
@@ -144,8 +150,8 @@ final class APIClientChatTransport: ChatTransport {
                 case .delta(let chunk):
                     collector.append(chunk)
                     await MainActor.run { onDelta(chunk) }
-                case .finish(let kind, _):
-                    collector.setFinish(ChatFinishReason(serverKind: kind))
+                case .finish(let kind, let reason):
+                    collector.setFinish(ChatFinishReason(serverKind: kind, finishReason: reason))
                 }
             }
             let result = collector.snapshot()
@@ -206,18 +212,33 @@ final class ChatConversation {
         author == .human ? "You" : "AI"
     }
 
+    /// Clips `text` on `Character` boundaries so its UTF-16 code-unit count
+    /// never exceeds `maxUnits` (matching JS `String.prototype.length` on the
+    /// backend without splitting surrogate pairs or grapheme clusters).
+    static func clipUTF16(_ text: String, maxUnits: Int) -> String {
+        guard text.utf16.count > maxUnits else { return text }
+        var result = ""
+        result.reserveCapacity(min(text.utf8.count, maxUnits * 2))
+        var units = 0
+        for character in text {
+            let charUnits = character.utf16.count
+            if units + charUnits > maxUnits { break }
+            result.append(character)
+            units += charUnits
+        }
+        return result
+    }
+
     /// Builds standard chronological `{role, content}` turns for V2 chat:
     /// - excludes failed human messages and empty placeholders;
-    /// - caps each turn to 4,000 chars;
-    /// - keeps the newest turns fitting within 30 turns and 16,000 total chars
-    ///   (always retaining the final user question).
+    /// - caps each turn to 4,000 UTF-16 code units;
+    /// - keeps the newest turns fitting within 30 turns and 16,000 total UTF-16
+    ///   code units (always retaining the final user question).
     static func buildV2Messages(from messages: [ChatMessage]) -> [V2ChatMessage] {
         let eligible: [V2ChatMessage] = messages.compactMap { message in
             guard message.deliveryState == .sent else { return nil }
             guard message.streamState != .streaming else { return nil }
-            let clipped = message.text.count > maxV2MessageChars
-                ? String(message.text.prefix(maxV2MessageChars))
-                : message.text
+            let clipped = Self.clipUTF16(message.text, maxUnits: maxV2MessageChars)
             guard !clipped.isEmpty else { return nil }
             let role: V2ChatMessage.Role = message.author == .human ? .user : .assistant
             return V2ChatMessage(role: role, content: clipped)
@@ -225,14 +246,15 @@ final class ChatConversation {
         guard !eligible.isEmpty else { return [] }
 
         var selected: [V2ChatMessage] = []
-        var totalChars = 0
+        var totalUTF16Units = 0
         for turn in eligible.reversed() {
             guard selected.count < maxV2Messages else { break }
-            if !selected.isEmpty && (totalChars + turn.content.count) > maxV2TotalChars {
+            let turnUnits = turn.content.utf16.count
+            if !selected.isEmpty && (totalUTF16Units + turnUnits) > maxV2TotalChars {
                 break
             }
             selected.append(turn)
-            totalChars += turn.content.count
+            totalUTF16Units += turnUnits
         }
         selected.reverse()
         // Backend requires the payload to end with a user turn.

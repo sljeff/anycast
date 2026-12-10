@@ -194,6 +194,42 @@ struct PollingRhythmTests {
         #expect(L2ContractTests.ReplayProtocol.requests().isEmpty)
     }
 
+    @Test("subtitle poller V2: background 403 FORBIDDEN and status=missing mark failed without re-POSTing")
+    func subtitleBackgroundNeverAutoResubmits() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let controller = SubtitlePollController(
+            api: makeAPI(),
+            subtitles: database.subtitleRepository(),
+            timerFactory: ManualPollTimerFactory()
+        )
+        let forbiddenURL = "https://x.example/ep-forbidden.mp3"
+        let missingURL = "https://x.example/ep-missing.mp3"
+
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: #"{"status":"queued","episode_key":"k","job_id":"j1","poll_after_ms":5000}"#)
+        }
+        await controller.add(url: forbiddenURL)
+        await controller.add(url: missingURL)
+        #expect(controller.statuses[forbiddenURL] == "processing")
+        #expect(controller.statuses[missingURL] == "processing")
+
+        let forbiddenKey = APIClient.episodeKey(forEnclosureURL: forbiddenURL)
+        L2ContractTests.ReplayProtocol.reset { req in
+            if req.url?.path.contains(forbiddenKey) == true {
+                return .response(status: 403, body: #"{"error":{"code":"FORBIDDEN","message":"Not unlocked","retryable":false}}"#)
+            }
+            return .response(status: 200, body: #"{"status":"missing","episode_key":"k","poll_after_ms":null}"#)
+        }
+        await controller.refreshProcessing()
+
+        let requests = L2ContractTests.ReplayProtocol.requests()
+        #expect(requests.allSatisfy { $0.httpMethod == "GET" },
+                "background polling must never issue POST /api/v2/transcripts and consume quota")
+        #expect(controller.statuses[forbiddenURL] == "failed")
+        #expect(controller.statuses[missingURL] == "failed")
+    }
+
     @Test("subtitle add() V2: succeeded persists row + .json.gz; failed deletes both; quota 403 surfaces")
     func subtitleAddBranches() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
