@@ -8,11 +8,11 @@ umask 077
 readonly TEAM_ID="5TQ9AN87D8"
 readonly RUNNER_BUNDLE_ID="com.kindjeff.anycast"
 readonly SHARE_BUNDLE_ID="com.kindjeff.anycast.Share-Extension"
-readonly DISTRIBUTION_CERT_SERIAL="514320B4F20FC518B5E8AE2F5FF05CAE"
+readonly DISTRIBUTION_CERT_SERIAL="440AF1D17CAD9FC6DC67F2770D3FBA6B"
 readonly RUNNER_PROFILE_NAME="Anycast GitHub App Store"
-readonly RUNNER_PROFILE_UUID="8556542b-9ee1-4053-87f9-7a8a939124e5"
+readonly RUNNER_PROFILE_UUID="eb433807-1250-415c-9005-74a037c51af6"
 readonly SHARE_PROFILE_NAME="Anycast Share Extension GitHub App Store"
-readonly SHARE_PROFILE_UUID="64282043-b776-4bbb-9f70-7b4bbc5a3a39"
+readonly SHARE_PROFILE_UUID="96c653fc-285b-4f20-b879-0ddb7f53cca4"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "iOS signing preparation requires macOS" >&2

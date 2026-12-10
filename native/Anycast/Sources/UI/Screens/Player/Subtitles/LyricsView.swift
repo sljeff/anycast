@@ -440,21 +440,20 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         return .active(spokenCharacters: activeSpoken)
     }
 
-    /// Characters said so far in the active line: progress interpolated
-    /// across the line's start/end (the next line's start), snapped
-    /// forward to the end of a word — AriaSpokenLine.spokenCount.
+    /// Characters said so far in the active line: uses exact word timestamps
+    /// when available (`granularity == "word"`), degrading to interpolated
+    /// line-level progress when absent (`granularity == "line"`).
     private func spokenCount(positionMilliseconds: Int) -> Int {
         guard lines.indices.contains(activeIndex) else { return 0 }
         let line = lines[activeIndex]
-        let end = lines.indices.contains(activeIndex + 1)
+        let nextStart = lines.indices.contains(activeIndex + 1)
             ? lines[activeIndex + 1].startMilliseconds
-            : line.startMilliseconds + 4000
-        let span = Double(max(300, end - line.startMilliseconds))
-        let progress = min(1, max(0, Double(positionMilliseconds - line.startMilliseconds) / span))
-        let characters = Array(line.text)
-        var count = min(characters.count, Int(Double(characters.count) * progress) + 1)
-        while count < characters.count, characters[count] != " " { count += 1 }
-        return count
+            : nil
+        return LyricDocument.spokenCharacterCount(
+            for: line,
+            positionMilliseconds: positionMilliseconds,
+            nextLineStartMilliseconds: nextStart
+        )
     }
 
     private func refreshActiveCell() {
