@@ -61,7 +61,10 @@ final class PlaybackStack {
             }
         )
         let wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
-        let subtitleRepository = database.subtitleRepository(wordStore: wordStore)
+        let summaryStore = EpisodeSummaryStore(directory: paths.summaryDirectory)
+        let subtitleRepository = database.subtitleRepository(
+            wordStore: wordStore, summaryStore: summaryStore
+        )
 
         let subtitles = SubtitlePollController(
             api: api,

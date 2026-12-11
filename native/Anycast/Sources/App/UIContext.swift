@@ -56,6 +56,8 @@ final class UIContext {
 
     let paths: ApplicationPaths
     let wordStore: TranscriptWordStore
+    /// File-backed cache for V2 episode summaries (per episode + language).
+    let summaryStore: EpisodeSummaryStore
 
     // The M2 audio stack (PlaybackStack members, flattened for screens).
     let playback: PlaybackService
@@ -99,6 +101,7 @@ final class UIContext {
         self.api = api
         self.paths = paths
         self.wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
+        self.summaryStore = EpisodeSummaryStore(directory: paths.summaryDirectory)
         self.playback = playback
         self.cacheStore = cacheStore
         self.sleepTimer = sleepTimer

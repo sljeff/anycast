@@ -6,10 +6,17 @@ import GRDB
 public struct SubtitleRepository: Sendable {
     let database: AppDatabase
     let wordStore: TranscriptWordStore?
+    /// Cached summaries derived from this transcript; deleted alongside it.
+    let summaryStore: EpisodeSummaryStore?
 
-    init(database: AppDatabase, wordStore: TranscriptWordStore? = nil) {
+    init(
+        database: AppDatabase,
+        wordStore: TranscriptWordStore? = nil,
+        summaryStore: EpisodeSummaryStore? = nil
+    ) {
         self.database = database
         self.wordStore = wordStore
+        self.summaryStore = summaryStore
     }
 
     @concurrent
@@ -140,5 +147,8 @@ public struct SubtitleRepository: Sendable {
         if let wordStore, let wordPath, !wordPath.isEmpty {
             await wordStore.remove(relativePath: wordPath)
         }
+        // The summaries were generated from this transcript; without it they
+        // can never be refreshed consistently, so drop every language.
+        await summaryStore?.removeAll(forEnclosureURL: url)
     }
 }

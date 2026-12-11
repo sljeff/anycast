@@ -295,4 +295,235 @@ struct V2ContractTests {
             #expect(error.retryable)
         }
     }
+
+    // MARK: - /api/v2/summaries
+
+    private func summaryPayloadJSON() -> String {
+        """
+        {"schema_version":1,"episode_key":"k","language":"zh","source_language":"en",
+         "model":"deepinfra/test","prompt_version":1,
+         "generated_at":"2026-12-12T00:00:00.000Z",
+         "tldr":"The core thesis in one line.","overview":"A clear overview of the episode.",
+         "chapters":[
+           {"title":"Opening","summary":"Sets up the question.","start_s":0,"end_s":120},
+           {"title":"Answer","summary":"Works through the evidence.","start_s":120,"end_s":300}
+         ],
+         "takeaways":[
+           {"title":"First point","detail":"Concrete detail.","timestamp_s":42},
+           {"title":"No timestamp","detail":"Still useful.","timestamp_s":null}
+         ],
+         "quotes":[
+           {"text":"The translated quote.","original_text":"原文引用。","timestamp_s":61},
+           {"text":"A same-language quote.","original_text":null,"timestamp_s":null}
+         ]}
+        """
+    }
+
+    private func summaryBody(_ request: URLRequest) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(
+            with: L2ContractTests.ReplayProtocol.body(of: request)
+        )) as? [String: Any] ?? [:]
+    }
+
+    @Test("POST /api/v2/summaries: authenticated payload, 200 full DTO decoding, 202 processing")
+    func createSummaryV2() async throws {
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [Data("""
+                {"status":"succeeded","episode_key":"k","language":"zh","poll_after_ms":null,
+                 "data":\(self.summaryPayloadJSON())}
+                """.utf8)]
+            )
+        }
+
+        let response = try await makeClient().createSummaryV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.status == "succeeded")
+        let payload = try #require(response.data)
+        #expect(payload.tldr == "The core thesis in one line.")
+        #expect(payload.overview == "A clear overview of the episode.")
+        #expect(payload.chapters.count == 2)
+        #expect(payload.chapters[1].startSeconds == 120)
+        #expect(payload.chapters[1].endSeconds == 300)
+        #expect(payload.takeaways[0].timestampSeconds == 42)
+        #expect(payload.takeaways[1].timestampSeconds == nil)
+        #expect(payload.quotes[0].originalText == "原文引用。")
+        #expect(payload.quotes[0].timestampSeconds == 61)
+        #expect(payload.quotes[1].originalText == nil)
+        #expect(payload.quotes[1].timestampSeconds == nil)
+
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/summaries")
+        #expect(request.httpMethod == "POST")
+        #expect(request.timeoutInterval == 30)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
+        let body = summaryBody(request)
+        #expect(body["enclosure_url"] as? String == "https://cdn.example/a.m4a")
+        #expect(body["language"] as? String == "zh")
+
+        // 202: still generating, poll cadence supplied by the server.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 202,
+                headers: [:],
+                chunks: [Data(#"{"status":"processing","episode_key":"k","language":"zh","poll_after_ms":3000}"#.utf8)]
+            )
+        }
+        let processing = try await makeClient().createSummaryV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(processing.status == "processing")
+        #expect(processing.pollAfterMs == 3_000)
+        #expect(processing.data == nil)
+    }
+
+    @Test("POST /api/v2/summaries: non-2xx becomes failed with the decoded envelope")
+    func createSummaryV2Errors() async throws {
+        let cases: [(Int, String, Bool, Int?)] = [
+            (403, "FORBIDDEN", false, nil),
+            (429, "RATE_LIMITED", true, 60),
+            (429, "DAILY_BUDGET_EXHAUSTED", false, nil),
+            (502, "UPSTREAM_ERROR", true, nil),
+            (504, "UPSTREAM_TIMEOUT", true, nil),
+        ]
+        for (status, code, retryable, retryAfter) in cases {
+            let headers: [String: String] = retryAfter.map { ["Retry-After": "\($0)"] } ?? [:]
+            StreamProtocol.reset { _ in
+                .response(
+                    status: status,
+                    headers: headers,
+                    chunks: [Data("""
+                    {"error":{"code":"\(code)","message":"Failure","retryable":\(retryable)}}
+                    """.utf8)]
+                )
+            }
+            let response = try await makeClient().createSummaryV2(
+                enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+            )
+            #expect(response.status == "failed")
+            #expect(response.error?.status == status)
+            #expect(response.error?.code == code)
+            #expect(response.error?.retryable == retryable)
+            #expect(response.error?.retryAfterSeconds == retryAfter)
+        }
+    }
+
+    @Test("POST /api/v2/summaries: 401 retries once with the force-refreshed token")
+    func createSummaryV2SilentRefresh() async throws {
+        StreamProtocol.reset { request in
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-token" {
+                return .response(
+                    status: 200,
+                    headers: [:],
+                    chunks: [Data("""
+                    {"status":"succeeded","episode_key":"k","language":"zh","poll_after_ms":null,
+                     "data":\(self.summaryPayloadJSON())}
+                    """.utf8)]
+                )
+            }
+            return .response(
+                status: 401,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"UNAUTHORIZED","message":"Expired","retryable":false}}"#.utf8)]
+            )
+        }
+        let response = try await makeClient(
+            token: "stale-token", refreshedToken: "fresh-token"
+        ).createSummaryV2(enclosureURL: "https://cdn.example/a.m4a", language: "zh")
+        #expect(response.status == "succeeded")
+        #expect(StreamProtocol.requests().map {
+            $0.value(forHTTPHeaderField: "Authorization")
+        } == ["Bearer stale-token", "Bearer fresh-token"])
+    }
+
+    @Test("GET /api/v2/summaries/{key}/{lang}: ETag/304, processing, missing, failed and non-2xx")
+    func getSummaryV2() async throws {
+        let key = APIClient.episodeKey(forEnclosureURL: "https://cdn.example/a.m4a")
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["ETag": #"W/"sum-1""#],
+                chunks: [Data("""
+                {"status":"succeeded","episode_key":"k","language":"zh","poll_after_ms":null,
+                 "data":\(self.summaryPayloadJSON())}
+                """.utf8)]
+            )
+        }
+        var response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
+        #expect(response.status == "succeeded")
+        #expect(response.etag == #"W/"sum-1""#)
+        #expect(response.notModified == false)
+        #expect(response.data?.chapters.count == 2)
+        var request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.path == "/api/v2/summaries/\(key)/zh")
+        #expect(request.httpMethod == "GET")
+        #expect(request.timeoutInterval == 15)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
+
+        StreamProtocol.reset { _ in
+            .response(status: 304, headers: ["ETag": #"W/"sum-1""#], chunks: [])
+        }
+        response = try await makeClient().getSummaryV2(
+            episodeKey: key, language: "zh", ifNoneMatch: #"W/"sum-1""#
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.notModified)
+        #expect(response.etag == #"W/"sum-1""#)
+        #expect(response.data == nil)
+        request = try #require(StreamProtocol.requests().first)
+        #expect(request.value(forHTTPHeaderField: "If-None-Match") == #"W/"sum-1""#)
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data(#"{"status":"processing","episode_key":"k","language":"zh","poll_after_ms":2000}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
+        #expect(response.status == "processing")
+        #expect(response.pollAfterMs == 2_000)
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data(#"{"status":"missing","episode_key":"k","language":"zh","poll_after_ms":null}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
+        #expect(response.status == "missing")
+
+        for retryable in [true, false] {
+            StreamProtocol.reset { _ in
+                .response(
+                    status: 200,
+                    headers: [:],
+                    chunks: [Data("""
+                    {"status":"failed","episode_key":"k","language":"zh","poll_after_ms":null,
+                     "error":{"code":"UPSTREAM_TIMEOUT","message":"Timed out","retryable":\(retryable)}}
+                    """.utf8)]
+                )
+            }
+            response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
+            #expect(response.status == "failed")
+            #expect(response.jobError?.retryable == retryable)
+            #expect(response.error == nil)
+        }
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 403,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"FORBIDDEN","message":"Unlock first","retryable":false}}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
+        #expect(response.status == "failed")
+        #expect(response.error?.code == "FORBIDDEN")
+    }
 }

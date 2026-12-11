@@ -776,7 +776,9 @@ final class SubtitlesPageViewController: UIViewController {
         rowPhase = .fetching
         render()
         Task { @MainActor in
-            let repository = self.context.database.subtitleRepository(wordStore: self.context.wordStore)
+            let repository = self.context.database.subtitleRepository(
+                wordStore: self.context.wordStore, summaryStore: self.context.summaryStore
+            )
             let fetched: (TranscriptRowPhase, SubtitleRow?)
             do {
                 let row = try await repository.get(byEnclosureURL: url)
@@ -1500,6 +1502,13 @@ final class SubtitlesPageViewController: UIViewController {
             ) { [weak self] _ in
                 self?.openFindBar(focus: true)
             },
+            UIAction(
+                title: "Episode Summary",
+                image: AppIcons.summary,
+                attributes: isReady && momentSource() != nil ? [] : .disabled
+            ) { [weak self] _ in
+                self?.openSummary()
+            },
         ]
         // The toggle only exists once a translation has actually loaded.
         if case .ready(.bilingual)? = renderedState {
@@ -1531,6 +1540,65 @@ final class SubtitlesPageViewController: UIViewController {
         ToastPresenter.shared.show(text, in: window, duration: 2)
     }
 
+    // MARK: - Episode summary
+
+    /// Summarizes the transcript currently on screen (including a pinned
+    /// browse target) and opens the reusable summary sheet.
+    private func openSummary() {
+        guard isReady, let source = momentSource() else { return }
+        let episode = EpisodeSummaryEpisode(
+            enclosureURL: source.enclosureURL,
+            rssFeedURL: source.rssFeedURL,
+            title: source.episodeTitle,
+            showTitle: source.showTitle,
+            artworkURL: source.artworkURL,
+            detectedLanguage: subtitleRow?.language
+        )
+        let sheet = EpisodeSummarySheetViewController(
+            context: context,
+            episode: episode,
+            momentStore: momentStore,
+            onJumpToMilliseconds: { [weak self] milliseconds in
+                self?.handleSheetJump(toMilliseconds: milliseconds)
+            }
+        )
+        AppSheets.presentExpand(
+            sheet, from: topMostPresented(), detents: [.medium(), .large()]
+        )
+    }
+
+    /// A jump from a player sheet (chat citation or summary chapter). While
+    /// browsing another episode, adopt it first and keep the cross-episode
+    /// Undo; otherwise jump in place.
+    private func handleSheetJump(toMilliseconds milliseconds: Int) {
+        if isBrowsingOtherEpisode {
+            let origin = captureCrossEpisodeOrigin()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard await self.adoptPinnedEpisode(startMilliseconds: milliseconds) else {
+                    return
+                }
+                if self.isReady, !self.lyricsView.lines.isEmpty {
+                    let target = LyricDocument.targetLineIndex(
+                        lines: self.lyricsView.lines, targetMilliseconds: milliseconds
+                    ) ?? LyricDocument.activeLineIndex(
+                        lines: self.lyricsView.lines, positionMilliseconds: milliseconds
+                    )
+                    self.lyricsView.jump(toLine: target, scrollsToAnchor: true)
+                }
+                if let origin {
+                    self.jumpUndo.recordCrossEpisode(
+                        previous: origin.previous,
+                        adopt: origin.adopt,
+                        to: milliseconds
+                    )
+                }
+            }
+        } else {
+            jump(toMilliseconds: milliseconds)
+        }
+    }
+
     // MARK: - Actions
 
     /// Opens the chat sheet. `quote` (a selected transcript line) shows as a
@@ -1545,33 +1613,7 @@ final class SubtitlesPageViewController: UIViewController {
             quote: quote,
             currentLineProvider: { [weak self] in self?.lyricsView.activeLineText },
             onJump: { [weak self] milliseconds in
-                guard let self else { return }
-                if self.isBrowsingOtherEpisode {
-                    let origin = self.captureCrossEpisodeOrigin()
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        guard await self.adoptPinnedEpisode(startMilliseconds: milliseconds) else {
-                            return
-                        }
-                        if self.isReady, !self.lyricsView.lines.isEmpty {
-                            let target = LyricDocument.targetLineIndex(
-                                lines: self.lyricsView.lines, targetMilliseconds: milliseconds
-                            ) ?? LyricDocument.activeLineIndex(
-                                lines: self.lyricsView.lines, positionMilliseconds: milliseconds
-                            )
-                            self.lyricsView.jump(toLine: target, scrollsToAnchor: true)
-                        }
-                        if let origin {
-                            self.jumpUndo.recordCrossEpisode(
-                                previous: origin.previous,
-                                adopt: origin.adopt,
-                                to: milliseconds
-                            )
-                        }
-                    }
-                } else {
-                    self.jump(toMilliseconds: milliseconds)
-                }
+                self?.handleSheetJump(toMilliseconds: milliseconds)
             }
         )
         AppSheets.presentExpand(chat, from: topMostPresented())

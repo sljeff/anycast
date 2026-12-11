@@ -373,6 +373,167 @@ private struct V2TranscriptResponseDTO: Decodable {
     }
 }
 
+// MARK: - V2 Summaries (/api/v2/summaries)
+
+public struct V2SummaryChapter: Codable, Equatable, Sendable {
+    public let title: String
+    public let summary: String
+    public let startSeconds: Int
+    public let endSeconds: Int
+
+    enum CodingKeys: String, CodingKey {
+        case title, summary
+        case startSeconds = "start_s"
+        case endSeconds = "end_s"
+    }
+
+    public init(title: String, summary: String, startSeconds: Int, endSeconds: Int) {
+        self.title = title
+        self.summary = summary
+        self.startSeconds = startSeconds
+        self.endSeconds = endSeconds
+    }
+}
+
+public struct V2SummaryTakeaway: Codable, Equatable, Sendable {
+    public let title: String
+    public let detail: String
+    public let timestampSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case title, detail
+        case timestampSeconds = "timestamp_s"
+    }
+
+    public init(title: String, detail: String, timestampSeconds: Int? = nil) {
+        self.title = title
+        self.detail = detail
+        self.timestampSeconds = timestampSeconds
+    }
+}
+
+public struct V2SummaryQuote: Codable, Equatable, Sendable {
+    public let text: String
+    /// The quote in the transcript's source language when the summary was
+    /// generated cross-language; nil for same-language summaries.
+    public let originalText: String?
+    public let timestampSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case originalText = "original_text"
+        case timestampSeconds = "timestamp_s"
+    }
+
+    public init(text: String, originalText: String? = nil, timestampSeconds: Int? = nil) {
+        self.text = text
+        self.originalText = originalText
+        self.timestampSeconds = timestampSeconds
+    }
+}
+
+public struct V2SummaryPayload: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let episodeKey: String
+    public let language: String
+    public let sourceLanguage: String
+    public let model: String
+    public let promptVersion: Int
+    public let generatedAt: String
+    public let tldr: String
+    public let overview: String
+    public let chapters: [V2SummaryChapter]
+    public let takeaways: [V2SummaryTakeaway]
+    public let quotes: [V2SummaryQuote]
+
+    enum CodingKeys: String, CodingKey {
+        case language, model, tldr, overview, chapters, takeaways, quotes
+        case schemaVersion = "schema_version"
+        case episodeKey = "episode_key"
+        case sourceLanguage = "source_language"
+        case promptVersion = "prompt_version"
+        case generatedAt = "generated_at"
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        episodeKey: String,
+        language: String,
+        sourceLanguage: String,
+        model: String,
+        promptVersion: Int,
+        generatedAt: String,
+        tldr: String,
+        overview: String,
+        chapters: [V2SummaryChapter],
+        takeaways: [V2SummaryTakeaway],
+        quotes: [V2SummaryQuote]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.episodeKey = episodeKey
+        self.language = language
+        self.sourceLanguage = sourceLanguage
+        self.model = model
+        self.promptVersion = promptVersion
+        self.generatedAt = generatedAt
+        self.tldr = tldr
+        self.overview = overview
+        self.chapters = chapters
+        self.takeaways = takeaways
+        self.quotes = quotes
+    }
+}
+
+public struct V2SummaryResponse: Equatable, Sendable {
+    /// `succeeded`, `processing`, `missing`, or `failed`.
+    public let status: String
+    public let episodeKey: String?
+    public let language: String?
+    public let pollAfterMs: Int?
+    public let data: V2SummaryPayload?
+    public let jobError: V2TranscriptJobError?
+    public let etag: String?
+    public let notModified: Bool
+    public let error: V2Error?
+
+    public init(
+        status: String,
+        episodeKey: String? = nil,
+        language: String? = nil,
+        pollAfterMs: Int? = nil,
+        data: V2SummaryPayload? = nil,
+        jobError: V2TranscriptJobError? = nil,
+        etag: String? = nil,
+        notModified: Bool = false,
+        error: V2Error? = nil
+    ) {
+        self.status = status
+        self.episodeKey = episodeKey
+        self.language = language
+        self.pollAfterMs = pollAfterMs
+        self.data = data
+        self.jobError = jobError
+        self.etag = etag
+        self.notModified = notModified
+        self.error = error
+    }
+}
+
+private struct V2SummaryResponseDTO: Decodable {
+    let status: String
+    let episodeKey: String?
+    let language: String?
+    let pollAfterMs: Int?
+    let data: V2SummaryPayload?
+    let error: V2TranscriptJobError?
+
+    enum CodingKeys: String, CodingKey {
+        case status, language, data, error
+        case episodeKey = "episode_key"
+        case pollAfterMs = "poll_after_ms"
+    }
+}
+
 // MARK: - V2 Streaming Chat (/api/v2/subtitles/chat)
 
 public struct V2ChatMessage: Codable, Equatable, Sendable {
@@ -705,6 +866,94 @@ extension APIClient {
             jobId: dto.jobId,
             pollAfterMs: dto.pollAfterMs,
             meta: dto.meta,
+            data: dto.data,
+            jobError: dto.error,
+            etag: response.header("ETag"),
+            notModified: false,
+            error: nil
+        )
+    }
+
+    // MARK: - /api/v2/summaries
+
+    /// POST /api/v2/summaries — returns a cached summary immediately, the
+    /// fast-sync result (backend waits up to 22 s), or a `processing` handle
+    /// with `poll_after_ms`. Non-2xx becomes `status: "failed"` carrying the
+    /// decoded envelope so callers can show clean copy without dialogs.
+    public func createSummaryV2(
+        enclosureURL: String,
+        language: String
+    ) async throws -> V2SummaryResponse {
+        let body = try jsonBody([
+            "enclosure_url": enclosureURL,
+            "language": language,
+        ])
+        let url = v2Host.appendingPathComponent("api/v2/summaries")
+        let response = try await authorizedV2Send(
+            url: url, method: .POST, body: body, timeout: 30
+        )
+        guard response.is2xx else {
+            return V2SummaryResponse(
+                status: "failed",
+                episodeKey: Self.episodeKey(forEnclosureURL: enclosureURL),
+                language: language,
+                error: Self.decodeV2Error(from: response)
+            )
+        }
+        return try Self.decodeSummaryResponse(response)
+    }
+
+    /// GET /api/v2/summaries/{key}/{language} — polls a running generation or
+    /// fetches the finished payload. `304` on a matching ETag means the cached
+    /// summary is unchanged.
+    public func getSummaryV2(
+        episodeKey: String,
+        language: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> V2SummaryResponse {
+        let url = v2Host.appendingPathComponent("api/v2/summaries/\(episodeKey)/\(language)")
+        var headers: [String: String] = [:]
+        if let ifNoneMatch {
+            headers["If-None-Match"] = ifNoneMatch
+        }
+        let response = try await authorizedV2Send(
+            url: url,
+            method: .GET,
+            extraHeaders: headers,
+            timeout: 15,
+            maxAttempts: 2
+        )
+        if response.status == 304 {
+            return V2SummaryResponse(
+                status: "succeeded",
+                episodeKey: episodeKey,
+                language: language,
+                etag: response.header("ETag") ?? ifNoneMatch,
+                notModified: true
+            )
+        }
+        guard response.is2xx else {
+            return V2SummaryResponse(
+                status: "failed",
+                episodeKey: episodeKey,
+                language: language,
+                error: Self.decodeV2Error(from: response)
+            )
+        }
+        return try Self.decodeSummaryResponse(response)
+    }
+
+    private static func decodeSummaryResponse(
+        _ response: HTTPClient.Response
+    ) throws -> V2SummaryResponse {
+        guard let dto = try? JSONDecoder().decode(V2SummaryResponseDTO.self, from: response.body) else {
+            throw APIError.invalidJSON
+        }
+        return V2SummaryResponse(
+            status: dto.status,
+            episodeKey: dto.episodeKey,
+            language: dto.language,
+            pollAfterMs: dto.pollAfterMs,
             data: dto.data,
             jobError: dto.error,
             etag: response.header("ETag"),
