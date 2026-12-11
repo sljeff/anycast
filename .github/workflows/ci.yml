@@ -63,12 +63,37 @@ jobs:
       # type the new runtime actually supports.
       SIM_OS: '27.0'
       SIM_DEVICE_TYPE: 'iPhone 18 Pro'
+      # Pinned XcodeGen release, shared by the cache key below and by the
+      # build step that downloads and verifies it on a cache miss.
+      XCODEGEN_VERSION: '2.49.0'
+      XCODEGEN_SHA256: '06e03a845e559e433f7f74e44c95f40e098ce0a0b9eb55a46fccabd83ed0db18'
 
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The unzipped pinned XcodeGen bundle is restored when the pin is
+      # unchanged; the build step downloads and verifies it again on a miss
+      # and the job's post step then saves it under this key.
+      - name: Restore pinned XcodeGen
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcodegen
+          key: xcodegen-${{ env.XCODEGEN_VERSION }}-${{ env.XCODEGEN_SHA256 }}
+
+      # Without this every run clones all 29 SwiftPM dependencies from
+      # scratch (~12 min). The key is the tracked Package.resolved, so a
+      # dependency bump resolves again and re-saves; the prefix fallback
+      # keeps the unchanged repositories when only a package is added.
+      - name: Restore SwiftPM package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/build/SourcePackages
+          key: spm-${{ runner.os }}-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('native/Anycast.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-xcode-${{ env.XCODE_VERSION }}-
 
       # Runs before the build so the device's first boot overlaps
       # compilation. Everything downstream (build SDK, simulator runtime,
@@ -138,29 +163,49 @@ jobs:
         run: |
           set -euo pipefail
           # Download the pinned XcodeGen release artifact bundle directly instead
-          # of Homebrew so mixed runner caches never drift versions.
-          xcodegen_version="2.49.0"
-          xcodegen_sha256="06e03a845e559e433f7f74e44c95f40e098ce0a0b9eb55a46fccabd83ed0db18"
+          # of Homebrew so mixed runner caches never drift versions. The restore
+          # step above already provides the unzipped bundle when the pin is
+          # unchanged, so only a miss downloads and verifies it again.
           xcodegen_dir="${RUNNER_TEMP%/}/xcodegen"
-          xcodegen_zip="${RUNNER_TEMP%/}/xcodegen-${xcodegen_version}.zip"
-          curl -fsSL \
-            "https://github.com/yonaskolb/XcodeGen/releases/download/${xcodegen_version}/xcodegen.artifactbundle.zip" \
-            -o "${xcodegen_zip}"
-          echo "${xcodegen_sha256}  ${xcodegen_zip}" | shasum -a 256 -c -
-          rm -rf "${xcodegen_dir}"
-          unzip -q "${xcodegen_zip}" -d "${xcodegen_dir}"
-          export PATH="${xcodegen_dir}/xcodegen.artifactbundle/xcodegen-${xcodegen_version}-macosx/bin:${PATH}"
-          test "$(xcodegen --version)" = "Version: ${xcodegen_version}"
+          xcodegen_bin="${xcodegen_dir}/xcodegen.artifactbundle/xcodegen-${XCODEGEN_VERSION}-macosx/bin"
+          if [ ! -x "${xcodegen_bin}/xcodegen" ] || \
+             [ "$("${xcodegen_bin}/xcodegen" --version)" != "Version: ${XCODEGEN_VERSION}" ]; then
+            xcodegen_zip="${RUNNER_TEMP%/}/xcodegen-${XCODEGEN_VERSION}.zip"
+            curl -fsSL \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.artifactbundle.zip" \
+              -o "${xcodegen_zip}"
+            echo "${XCODEGEN_SHA256}  ${xcodegen_zip}" | shasum -a 256 -c -
+            rm -rf "${xcodegen_dir}"
+            unzip -q "${xcodegen_zip}" -d "${xcodegen_dir}"
+          fi
+          export PATH="${xcodegen_bin}:${PATH}"
+          test "$(xcodegen --version)" = "Version: ${XCODEGEN_VERSION}"
           (
             cd native
             xcodegen generate
           )
+          # ARCHS: a generic simulator destination otherwise builds every
+          # valid architecture, so each Swift file was compiled twice
+          # (arm64 + x86_64) on an arm64 runner that can only ever run the
+          # arm64 slice. Pass it on the command line only: pinning it in
+          # native/project.yml would also change local builds and archives.
+          #
+          # -clonedSourcePackagesDirPath keeps the package checkouts in the
+          # cached directory restored above instead of inside derived data.
+          #
+          # -skip-testing keeps AnycastSnapshotTests out of the build: CI
+          # never runs it (the screen baselines are captured locally), and
+          # build-for-testing otherwise compiles the bundle and its
+          # SnapshotTesting dependency for nothing.
           xcodebuild \
             -project native/Anycast.xcodeproj \
             -scheme Anycast \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath native/build/dd \
+            -clonedSourcePackagesDirPath native/build/SourcePackages \
+            ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO \
+            -skip-testing:AnycastSnapshotTests \
             build-for-testing
 
       # Unit-test selection: every suite whose fixtures are TRACKED in git
