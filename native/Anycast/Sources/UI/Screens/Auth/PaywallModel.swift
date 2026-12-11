@@ -177,7 +177,7 @@ nonisolated struct PaywallModel: Equatable, Sendable {
     /// Ask to Buy and other purchases the store has accepted but not settled.
     static let pendingAlertTitle = "Waiting for approval"
     static let pendingAlertBody = "Plus turns on as soon as the App Store confirms the purchase."
-    static var welcomeToast: String { "Plus is on · \(PlusOffer.transcriptsLine)" }
+    static var welcomeToast: String { "Plus is on" }
     static let retryTitle = "Retry"
     static let featuresLabel = "What you get"
     static let timelineLabel = "How your free week works"

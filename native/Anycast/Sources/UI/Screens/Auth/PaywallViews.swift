@@ -321,8 +321,9 @@ private final class PaywallFadeView: UIView {
 
 // MARK: - Quota figures
 
-/// Variant C's two value figures: "50 / more every month" and
-/// "≈4¢ / each, on Yearly", the value in the approved display face.
+/// Variant C's two value figures: "100 / more every month" and
+/// the per-transcript price ("≈2¢ / each, on Yearly"), in the approved
+/// display face.
 final class PaywallFiguresView: UIStackView {
 
     init(figures: [PaywallModel.Figure]) {
