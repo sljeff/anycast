@@ -133,6 +133,10 @@ public struct SubtitleRepository: Sendable {
         if let wordStore, let existingWordPath, !existingWordPath.isEmpty, existingWordPath != wordPath {
             await wordStore.remove(relativePath: existingWordPath)
         }
+        // Summaries were generated from the previous transcript; a new
+        // payload (re-transcription or V1→V2 upgrade) invalidates every
+        // language so the sheet can never serve a permanently stale cache.
+        await summaryStore?.removeAll(forEnclosureURL: url)
     }
 
     @concurrent

@@ -889,8 +889,11 @@ extension APIClient {
             "language": language,
         ])
         let url = v2Host.appendingPathComponent("api/v2/summaries")
+        // One attempt: the backend's fast path can run up to ~22 s, and a
+        // transport retry would double-POST against the 30/h summary limit.
+        // (The 401 silent-refresh path still uses a single refreshed send.)
         let response = try await authorizedV2Send(
-            url: url, method: .POST, body: body, timeout: 30
+            url: url, method: .POST, body: body, timeout: 35, maxAttempts: 1
         )
         guard response.is2xx else {
             return V2SummaryResponse(

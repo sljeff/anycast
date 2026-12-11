@@ -46,6 +46,9 @@ final class EpisodeSummarySheetViewController: UIViewController {
     private var momentObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
     private var quoteRows: [(quote: V2SummaryQuote, row: SummaryQuoteRow)] = []
+    /// Last state painted. Repeated poll ticks keep `.loading(isPolling: true)`
+    /// identical, and must not tear down and recreate the spinner.
+    private var renderedState: EpisodeSummaryViewModel.State?
 
     init(
         context: UIContext,
@@ -113,6 +116,10 @@ final class EpisodeSummarySheetViewController: UIViewController {
             if let momentObserver {
                 NotificationCenter.default.removeObserver(momentObserver)
             }
+            // A parent-driven teardown (the player sheet dismissing under us)
+            // must stop the summary poll immediately, not run to its cap.
+            loadTask?.cancel()
+            viewModel.cancel()
         }
     }
 
@@ -214,13 +221,16 @@ final class EpisodeSummarySheetViewController: UIViewController {
     // MARK: - Rendering
 
     private func render() {
+        let state = viewModel.state
+        guard renderedState != state else { return }
+        renderedState = state
         quoteRows.removeAll()
         contentStack.arrangedSubviews.forEach {
             contentStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
 
-        switch viewModel.state {
+        switch state {
         case .idle:
             contentStack.addArrangedSubview(makeLoadingView())
         case .loading(let isPolling):
@@ -285,10 +295,11 @@ final class EpisodeSummarySheetViewController: UIViewController {
             for (index, quote) in payload.quotes.enumerated() {
                 if index > 0 { rows.append(makeDivider()) }
                 let row = SummaryQuoteRow(quote: quote)
-                row.isKept = momentStore.contains(
-                    episode: episode.enclosureURL,
-                    start: (quote.timestampSeconds ?? 0) * 1_000
-                )
+                if let seconds = quote.timestampSeconds {
+                    row.isKept = momentStore.contains(
+                        episode: episode.enclosureURL, start: seconds * 1_000
+                    )
+                }
                 row.onJump = { [weak self] seconds in self?.jump(toSeconds: seconds) }
                 row.onKeep = { [weak self] in self?.toggleMoment(quote) }
                 quoteRows.append((quote, row))

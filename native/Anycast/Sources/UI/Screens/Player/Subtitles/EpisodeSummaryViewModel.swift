@@ -80,6 +80,13 @@ final class EpisodeSummaryViewModel {
     }
 
     private(set) var state: State = .idle
+
+    /// Only write observable state when it actually changed: repeated
+    /// `.loading(isPolling: true)` poll ticks must not repaint the sheet.
+    private func setState(_ newState: State) {
+        if state != newState { state = newState }
+    }
+
     /// The resolved language of the current run, for the cache filename.
     private(set) var language = ""
 
@@ -175,7 +182,7 @@ final class EpisodeSummaryViewModel {
         loadTask?.cancel()
         loadTask = nil
         runID += 1
-        if case .loading = state { state = .idle }
+        if case .loading = state { setState(.idle) }
     }
 
     private func start(skipCache: Bool) async {
@@ -204,12 +211,12 @@ final class EpisodeSummaryViewModel {
         if !skipCache,
            let cached = await store.load(forEnclosureURL: enclosureURL, language: language),
            isCurrent(id) {
-            state = .loaded(cached)
+            setState(.loaded(cached))
             return
         }
 
         guard isCurrent(id) else { return }
-        state = .loading(isPolling: false)
+        setState(.loading(isPolling: false))
         let episodeKey = APIClient.episodeKey(forEnclosureURL: enclosureURL)
 
         do {
@@ -220,16 +227,16 @@ final class EpisodeSummaryViewModel {
             while true {
                 guard isCurrent(id) else { return }
                 if let error = response.error {
-                    state = Self.failureState(for: error)
+                    setState(Self.failureState(for: error))
                     return
                 }
 
                 switch response.status {
                 case "succeeded":
                     guard let payload = response.data else {
-                        state = .failed(
+                        setState(.failed(
                             message: Copy.genericFailure, requiresLogin: false, retryable: true
-                        )
+                        ))
                         return
                     }
                     // A cache write failure must not hide a summary that is
@@ -238,18 +245,18 @@ final class EpisodeSummaryViewModel {
                         payload, forEnclosureURL: enclosureURL, language: language
                     )
                     guard isCurrent(id) else { return }
-                    state = .loaded(payload)
+                    setState(.loaded(payload))
                     return
 
                 case "processing":
                     polls += 1
                     if polls > maxPollAttempts {
-                        state = .failed(
+                        setState(.failed(
                             message: Copy.timeout, requiresLogin: false, retryable: true
-                        )
+                        ))
                         return
                     }
-                    state = .loading(isPolling: true)
+                    setState(.loading(isPolling: true))
                     let wait = min(max(response.pollAfterMs ?? 2_500, 2_000), 5_000)
                     try? await sleeper(wait)
                     guard isCurrent(id) else { return }
@@ -258,19 +265,19 @@ final class EpisodeSummaryViewModel {
                     )
 
                 case "missing":
-                    state = .failed(
+                    setState(.failed(
                         message: Copy.missing, requiresLogin: false, retryable: true
-                    )
+                    ))
                     return
 
                 case "failed":
-                    state = Self.failureState(forJobError: response.jobError)
+                    setState(Self.failureState(forJobError: response.jobError))
                     return
 
                 default:
-                    state = .failed(
+                    setState(.failed(
                         message: Copy.genericFailure, requiresLogin: false, retryable: true
-                    )
+                    ))
                     return
                 }
             }
@@ -278,7 +285,7 @@ final class EpisodeSummaryViewModel {
             return
         } catch {
             guard isCurrent(id) else { return }
-            state = .failed(message: Copy.network, requiresLogin: false, retryable: true)
+            setState(.failed(message: Copy.network, requiresLogin: false, retryable: true))
         }
     }
 

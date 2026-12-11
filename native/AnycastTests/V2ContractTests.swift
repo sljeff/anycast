@@ -358,7 +358,7 @@ struct V2ContractTests {
         let request = try #require(StreamProtocol.requests().first)
         #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/summaries")
         #expect(request.httpMethod == "POST")
-        #expect(request.timeoutInterval == 30)
+        #expect(request.timeoutInterval == 35, "22 s fast path + backend overhead")
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
         let body = summaryBody(request)
         #expect(body["enclosure_url"] as? String == "https://cdn.example/a.m4a")
@@ -378,6 +378,24 @@ struct V2ContractTests {
         #expect(processing.status == "processing")
         #expect(processing.pollAfterMs == 3_000)
         #expect(processing.data == nil)
+    }
+
+    @Test("POST /api/v2/summaries does not retry transport timeouts (1 attempt, 35 s)")
+    func createSummaryV2SingleAttempt() async throws {
+        StreamProtocol.reset { _ in
+            .failure(.timedOut)
+        }
+        do {
+            _ = try await makeClient().createSummaryV2(
+                enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+            )
+            Issue.record("expected a transport failure")
+        } catch {
+            // Expected: the caller maps it to clean retryable copy.
+        }
+        let requests = StreamProtocol.requests()
+        #expect(requests.count == 1, "a summary POST must not double-spend the 30/h limit")
+        #expect(requests.first?.timeoutInterval == 35)
     }
 
     @Test("POST /api/v2/summaries: non-2xx becomes failed with the decoded envelope")

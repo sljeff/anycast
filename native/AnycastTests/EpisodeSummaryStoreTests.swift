@@ -171,4 +171,44 @@ struct EpisodeSummaryStoreTests {
         #expect(await store.load(forEnclosureURL: other, language: "en") != nil,
                 "another episode's summaries must survive")
     }
+
+    @Test("Re-transcribing an episode invalidates its cached summaries")
+    func saveV2PayloadInvalidatesSummaries() async throws {
+        let databaseDirectory = try makeDirectory()
+        let summaryDirectory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: summaryDirectory) }
+
+        let database = try await AppDatabase.openAt(
+            databaseDirectory.appendingPathComponent("anycast.db")
+        )
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+
+        let store = EpisodeSummaryStore(directory: summaryDirectory)
+        let repository = database.subtitleRepository(summaryStore: store)
+        let url = "https://example.test/ep.mp3"
+        let other = "https://example.test/other.mp3"
+
+        try await store.save(payload(language: "en"), forEnclosureURL: url, language: "en")
+        try await store.save(payload(language: "zh"), forEnclosureURL: url, language: "zh")
+        try await store.save(payload(language: "en"), forEnclosureURL: other, language: "en")
+
+        let transcript = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .line,
+            detectedLanguage: "en",
+            duration: 4,
+            segments: [
+                V2TranscriptSegment(id: 0, start: 0, end: 4, text: "Fresh transcript")
+            ]
+        )
+        try await repository.saveV2Payload(transcript, forEnclosureURL: url)
+
+        #expect(await store.load(forEnclosureURL: url, language: "en") == nil,
+                "an overwritten transcript invalidates its summaries")
+        #expect(await store.load(forEnclosureURL: url, language: "zh") == nil)
+        #expect(await store.load(forEnclosureURL: other, language: "en") != nil,
+                "another episode's summaries must survive")
+        let stored = try await repository.get(byEnclosureURL: url)
+        #expect(stored?.segments?.first?.text == "Fresh transcript")
+    }
 }
