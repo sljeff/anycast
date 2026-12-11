@@ -127,4 +127,47 @@ struct TranscriptStateTests {
         #expect(!TranscriptStateReducer.shouldMarkUnusable(subtitleStatus: "processing"))
         #expect(!TranscriptStateReducer.shouldMarkUnusable(subtitleStatus: "failed"))
     }
+
+    @Test("a translation finishing while the page is open triggers exactly one row re-read")
+    func reloadTranslationRowTransition() {
+        #expect(TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "processing",
+            rowPhase: .loaded,
+            hasRow: false
+        ))
+        // Already succeeded / already have the row / still fetching: no refetch.
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "succeeded",
+            rowPhase: .loaded,
+            hasRow: false
+        ))
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "processing",
+            rowPhase: .loaded,
+            hasRow: true
+        ))
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "processing",
+            rowPhase: .fetching,
+            hasRow: false
+        ))
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "processing",
+            previousStatus: nil,
+            rowPhase: .loaded,
+            hasRow: false
+        ))
+        // Same-language short-circuits never produce a row; only the single
+        // transition can refetch, so this does not loop.
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "succeeded",
+            rowPhase: .loaded,
+            hasRow: false
+        ))
+    }
 }

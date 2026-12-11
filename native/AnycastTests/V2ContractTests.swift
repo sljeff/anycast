@@ -295,4 +295,276 @@ struct V2ContractTests {
             #expect(error.retryable)
         }
     }
+
+    // MARK: - /api/v2/translations
+
+    private func translationSucceededJSON(sameLanguage: Bool = false) -> String {
+        """
+        {"status":"succeeded","episode_key":"k","language":"zh","same_language":\(sameLanguage),
+         "poll_after_ms":null,
+         "data":{"schema_version":1,"episode_key":"k","source_engine":"cohere-transcribe-2.0",
+           "source_language":"en","target_language":"zh","model":"deepinfra/test","prompt_version":1,
+           "segment_count":1,"segments":[{"id":4,"start":0.0,"end":4.0,"text":"你好"}]}}
+        """
+    }
+
+    private func translationBody(_ request: URLRequest) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(
+            with: L2ContractTests.ReplayProtocol.body(of: request)
+        )) as? [String: Any] ?? [:]
+    }
+
+    @Test("POST /api/v2/translations: authenticated payload, 200 succeeded with segment ids")
+    func createTranslationV2Succeeded() async throws {
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [Data(translationSucceededJSON().utf8)]
+            )
+        }
+        let response = try await makeClient().createTranslationV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.sameLanguage == false)
+        #expect(response.data?.segments.first?.id == 4)
+        #expect(response.data?.segments.first?.text == "你好")
+        #expect(response.data?.targetLanguage == "zh")
+
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/translations")
+        #expect(request.httpMethod == "POST")
+        #expect(request.timeoutInterval == 30)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
+        let body = translationBody(request)
+        #expect(body["enclosure_url"] as? String == "https://cdn.example/a.m4a")
+        #expect(body["language"] as? String == "zh")
+    }
+
+    @Test("POST /api/v2/translations: same_language passthrough and 202 queued/processing progress")
+    func createTranslationV2SameLanguageAndQueued() async throws {
+        let sameLanguage = translationSucceededJSON(sameLanguage: true)
+        StreamProtocol.reset { _ in
+            .response(status: 200, headers: [:], chunks: [Data(sameLanguage.utf8)])
+        }
+        var response = try await makeClient().createTranslationV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.sameLanguage)
+        #expect(response.data != nil, "the passthrough payload still decodes")
+
+        for status in ["queued", "processing"] {
+            StreamProtocol.reset { _ in
+                .response(
+                    status: 202,
+                    headers: ["Content-Type": "application/json"],
+                    chunks: [Data("""
+                    {"status":"\(status)","episode_key":"k","language":"zh",
+                     "progress":{"completed_chunks":2,"total_chunks":7},"poll_after_ms":3000}
+                    """.utf8)]
+                )
+            }
+            response = try await makeClient().createTranslationV2(
+                enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+            )
+            #expect(response.status == status)
+            #expect(response.progress == V2TranslationProgress(completedChunks: 2, totalChunks: 7))
+            #expect(response.pollAfterMs == 3_000)
+        }
+    }
+
+    @Test("POST /api/v2/translations: 403 FORBIDDEN, 429 RATE_LIMITED and DAILY_BUDGET_EXHAUSTED map to failed")
+    func createTranslationV2Errors() async throws {
+        StreamProtocol.reset { _ in
+            .response(status: 403, headers: [:], chunks: [Data(#"{"error":{"code":"FORBIDDEN","message":"Unlock first","retryable":false}}"#.utf8)])
+        }
+        var response = try await makeClient().createTranslationV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.status == "failed")
+        #expect(response.error?.status == 403)
+        #expect(response.error?.code == "FORBIDDEN")
+        #expect(response.error?.retryable == false)
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 429,
+                headers: ["Retry-After": "60"],
+                chunks: [Data(#"{"error":{"code":"RATE_LIMITED","message":"Too many","retryable":true}}"#.utf8)]
+            )
+        }
+        response = try await makeClient().createTranslationV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.error?.code == "RATE_LIMITED")
+        #expect(response.error?.retryAfterSeconds == 60)
+        #expect(response.error?.retryable == true)
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 429,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"DAILY_BUDGET_EXHAUSTED","message":"Capacity reached","retryable":false}}"#.utf8)]
+            )
+        }
+        response = try await makeClient().createTranslationV2(
+            enclosureURL: "https://cdn.example/a.m4a", language: "zh"
+        )
+        #expect(response.error?.code == "DAILY_BUDGET_EXHAUSTED")
+        #expect(response.error?.retryable == false)
+    }
+
+    @Test("POST /api/v2/translations: 401 retries once with the force-refreshed token")
+    func createTranslationV2SilentRefresh() async throws {
+        StreamProtocol.reset { request in
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-token" {
+                return .response(status: 200, headers: [:], chunks: [Data(self.translationSucceededJSON().utf8)])
+            }
+            return .response(
+                status: 401,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"UNAUTHORIZED","message":"Expired","retryable":false}}"#.utf8)]
+            )
+        }
+        let response = try await makeClient(
+            token: "stale-token", refreshedToken: "fresh-token"
+        ).createTranslationV2(enclosureURL: "https://cdn.example/a.m4a", language: "zh")
+        #expect(response.status == "succeeded")
+        #expect(StreamProtocol.requests().map {
+            $0.value(forHTTPHeaderField: "Authorization")
+        } == ["Bearer stale-token", "Bearer fresh-token"])
+    }
+
+    @Test("GET /api/v2/translations/{key}/{lang}: fields query, ETag/304, progress, missing and failed")
+    func getTranslationV2() async throws {
+        let key = APIClient.episodeKey(forEnclosureURL: "https://cdn.example/a.m4a")
+
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["ETag": #"W/"tr-1""#],
+                chunks: [Data(translationSucceededJSON().utf8)]
+            )
+        }
+        var response = try await makeClient().getTranslationV2(
+            episodeKey: key, language: "zh", fields: .full
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.etag == #"W/"tr-1""#)
+        #expect(response.notModified == false)
+        var request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.path == "/api/v2/translations/\(key)/zh")
+        #expect(request.url?.query == "fields=full")
+        #expect(request.httpMethod == "GET")
+        #expect(request.timeoutInterval == 30)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
+
+        // 304: cached payload is unchanged.
+        StreamProtocol.reset { _ in
+            .response(status: 304, headers: ["ETag": #"W/"tr-1""#], chunks: [])
+        }
+        response = try await makeClient().getTranslationV2(
+            episodeKey: key, language: "zh", fields: .full, ifNoneMatch: #"W/"tr-1""#
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.notModified)
+        #expect(response.etag == #"W/"tr-1""#)
+        #expect(response.data == nil)
+        request = try #require(StreamProtocol.requests().first)
+        #expect(request.value(forHTTPHeaderField: "If-None-Match") == #"W/"tr-1""#)
+
+        // status-only polling is a 10 s request.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data(#"{"status":"processing","episode_key":"k","language":"zh","progress":{"completed_chunks":1,"total_chunks":4},"poll_after_ms":2000}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getTranslationV2(
+            episodeKey: key, language: "zh", fields: .status
+        )
+        #expect(response.status == "processing")
+        #expect(response.progress?.completedChunks == 1)
+        request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.query == "fields=status")
+        #expect(request.timeoutInterval == 10)
+
+        // A status-only succeeded answer carries meta and same_language.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data("""
+                {"status":"succeeded","episode_key":"k","language":"zh","same_language":true,
+                 "poll_after_ms":null,
+                 "meta":{"source_engine":"cohere-transcribe-2.0","target_language":"zh",
+                   "model":"passthrough","prompt_version":1,"segment_count":2}}
+                """.utf8)]
+            )
+        }
+        response = try await makeClient().getTranslationV2(
+            episodeKey: key, language: "zh", fields: .status
+        )
+        #expect(response.status == "succeeded")
+        #expect(response.sameLanguage)
+        #expect(response.meta?.sourceEngine == "cohere-transcribe-2.0")
+        #expect(response.meta?.targetLanguage == "zh")
+        #expect(response.meta?.model == "passthrough")
+        #expect(response.meta?.promptVersion == 1)
+        #expect(response.meta?.segmentCount == 2)
+
+        // In-progress GET answers HTTP 200 (not 202) with progress.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data(#"{"status":"queued","episode_key":"k","language":"zh","progress":{"completed_chunks":0,"total_chunks":9},"poll_after_ms":4000}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getTranslationV2(episodeKey: key, language: "zh")
+        #expect(response.status == "queued")
+        #expect(response.progress?.totalChunks == 9)
+        #expect(response.pollAfterMs == 4_000)
+
+        // missing job.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data(#"{"status":"missing","episode_key":"k","language":"zh","poll_after_ms":null}"#.utf8)]
+            )
+        }
+        response = try await makeClient().getTranslationV2(episodeKey: key, language: "zh")
+        #expect(response.status == "missing")
+        #expect(response.progress == nil)
+
+        // failed job with in-body retryability.
+        for retryable in [true, false] {
+            StreamProtocol.reset { _ in
+                .response(
+                    status: 200,
+                    headers: [:],
+                    chunks: [Data("""
+                    {"status":"failed","episode_key":"k","language":"zh","poll_after_ms":null,
+                     "error":{"code":"TRANSLATION_FAILED","message":"Bad input","retryable":\(retryable)}}
+                    """.utf8)]
+                )
+            }
+            response = try await makeClient().getTranslationV2(episodeKey: key, language: "zh")
+            #expect(response.status == "failed")
+            #expect(response.jobError?.retryable == retryable)
+            #expect(response.error == nil)
+        }
+
+        // 404 non-2xx becomes a failed response carrying the envelope.
+        StreamProtocol.reset { _ in
+            .response(status: 404, headers: [:], chunks: [Data(#"{"error":{"code":"TRANSCRIPT_NOT_FOUND","message":"Subtitle not found","retryable":false}}"#.utf8)])
+        }
+        response = try await makeClient().getTranslationV2(episodeKey: key, language: "zh")
+        #expect(response.status == "failed")
+        #expect(response.error?.code == "TRANSCRIPT_NOT_FOUND")
+    }
 }

@@ -3,10 +3,10 @@ import Observation
 import Testing
 @testable import AnycastKit
 
-/// The polling cadence red line (02 §6 line 5, 05 §4.1): transcription 15 s
-/// ±1 s, translation 10 s ±1 s — NEVER faster — plus the K27 background
-/// silence / K9 translation retry cap ported by `SubtitlePollController` /
-/// `TranslationPollController`.
+/// The polling cadence contract for the V2 async pollers: transcription ticks
+/// at 5 s and translation at 2 s (the server hands out 2–4 s `poll_after_ms`
+/// for active chunked jobs), plus the K27 background silence / K9 translation
+/// retry cap ported by `SubtitlePollController` / `TranslationPollController`.
 @MainActor
 @Suite(.serialized)
 struct PollingRhythmTests {
@@ -513,7 +513,7 @@ struct PollingRhythmTests {
                 "no row was persisted for the never-accepted request")
     }
 
-    // MARK: - Translation poller
+    // MARK: - Translation poller (V2 async chunked jobs)
 
     /// Seed a succeeded subtitle row (language) as the translation input.
     private func seedSubtitle(database: AppDatabase, url: String, language: String) async throws {
@@ -525,7 +525,51 @@ struct PollingRhythmTests {
         ))
     }
 
-    @Test("translation poller: exactly 10s cadence; requires a target language and a succeeded subtitle")
+    private func translationDataJSON(id: Int = 0, text: String = "你好") -> String {
+        """
+        {"schema_version":1,"episode_key":"k","source_engine":"cohere-transcribe-2.0",
+         "source_language":"en","target_language":"zh","model":"deepinfra/test","prompt_version":1,
+         "segment_count":1,"segments":[{"id":\(id),"start":0.0,"end":4.0,"text":"\(text)"}]}
+        """
+    }
+
+    private func translationSucceededJSON(sameLanguage: Bool = false) -> String {
+        """
+        {"status":"succeeded","episode_key":"k","language":"zh","same_language":\(sameLanguage),
+         "poll_after_ms":null,"data":\(translationDataJSON())}
+        """
+    }
+
+    private func translationQueuedJSON(
+        status: String = "queued",
+        completed: Int = 0,
+        total: Int = 3,
+        pollAfter: Int = 2_000
+    ) -> String {
+        """
+        {"status":"\(status)","episode_key":"k","language":"zh",
+         "progress":{"completed_chunks":\(completed),"total_chunks":\(total)},
+         "poll_after_ms":\(pollAfter)}
+        """
+    }
+
+    private func makeTranslationController(
+        database: AppDatabase,
+        url: String,
+        language: @escaping @MainActor () -> String,
+        timerFactory: ManualPollTimerFactory
+    ) -> TranslationPollController {
+        TranslationPollController(
+            api: makeAPI(),
+            translations: database.translationRepository(),
+            subtitles: database.subtitleRepository(),
+            targetLanguage: language,
+            subtitleStatuses: { [url: "succeeded"] },
+            timerFactory: timerFactory
+        )
+    }
+
+    @Test("translation poller V2: 2s tick, no target language is silent, first round POSTs the V2 job")
     func translationCadence() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
@@ -533,118 +577,418 @@ struct PollingRhythmTests {
         let url = "https://x.example/ep1.mp3"
         try await seedSubtitle(database: database, url: url, language: "en")
 
-        let subtitleStatuses: @MainActor () -> [String: String] = { [url: "succeeded"] }
-        var language = "zh"
-        let controller = TranslationPollController(
-            api: makeAPI(),
-            translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
-            targetLanguage: { language },
-            subtitleStatuses: subtitleStatuses,
-            timerFactory: factory
+        var language = ""
+        let controller = makeTranslationController(
+            database: database, url: url, language: { language }, timerFactory: factory
         )
-
+        let queued = translationQueuedJSON()
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"translation":[{"start":0.0,"end":4.0,"text":"你好"}]}"#)
+            .response(status: 202, body: queued)
         }
 
-        // No target language → a round emits nothing (language "" = off).
-        language = ""
         controller.start()
         #expect(factory.intervals == [TranslationPollController.pollIntervalMilliseconds])
-        #expect(TranslationPollController.pollIntervalMilliseconds == 10_000)
+        #expect(TranslationPollController.pollIntervalMilliseconds == 2_000,
+                "the V2 server asks for 2–4 s polls on active jobs")
+
+        // No target language → a round emits nothing (language "" = off).
         await factory.timers.first!.tick()
         #expect(L2ContractTests.ReplayProtocol.requests().isEmpty)
 
-        // Language set → one request per round.
-        L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"translation":null}"#)
-        }
+        // Language set → one POST /api/v2/translations.
         language = "zh"
         await factory.timers.first!.tick()
-        let afterFirst = L2ContractTests.ReplayProtocol.requests().count
-        #expect(afterFirst == 1)
-        await factory.timers.first!.tick()
-        #expect(L2ContractTests.ReplayProtocol.requests().count == afterFirst + 1)
+        let requests = L2ContractTests.ReplayProtocol.requests()
+        #expect(requests.count == 1)
+        let request = requests[0]
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/translations")
+        #expect(request.timeoutInterval == 30)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
+        let body = (try? JSONSerialization.jsonObject(
+            with: L2ContractTests.ReplayProtocol.body(of: request)
+        )) as? [String: Any]
+        #expect(body?["enclosure_url"] as? String == url)
+        #expect(body?["language"] as? String == "zh")
+        #expect(controller.statuses[url] == "processing")
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 0, totalChunks: 3))
     }
 
-    @Test("translation: detected == target skips the request; cached row short-circuits")
-    func translationSkips() async throws {
+    @Test("translation V2: poll_after_ms gates the next GET and progress updates in place")
+    func translationPollAfterMs() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let factory = ManualPollTimerFactory()
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: factory
+        )
+
+        let queued = translationQueuedJSON(status: "queued", completed: 1, total: 4, pollAfter: 3_000)
+        let processing = translationQueuedJSON(status: "processing", completed: 2, total: 4, pollAfter: 3_000)
+        L2ContractTests.ReplayProtocol.reset { request in
+            request.httpMethod == "POST"
+                ? .response(status: 202, body: queued)
+                : .response(status: 200, body: processing)
+        }
+
+        controller.start()
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "phase 1 is the POST")
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 1, totalChunks: 4))
+
+        // 3 s wait with a 2 s tick: one tick leaves 1 s, the next polls.
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "server cadence must be respected")
+        await factory.timers.first!.tick()
+        let requests = L2ContractTests.ReplayProtocol.requests()
+        #expect(requests.count == 2)
+        #expect(requests[1].httpMethod == "GET")
+        #expect(requests[1].url?.path.hasPrefix("/api/v2/translations/") == true)
+        #expect(requests[1].url?.query == "fields=full")
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 2, totalChunks: 4))
+    }
+
+    @Test("translation V2: a local row short-circuits with no request")
+    func translationCachedRow() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
         let url = "https://x.example/ep1.mp3"
-
-        // Same language → no request, ever.
-        try await seedSubtitle(database: database, url: url, language: "zh")
-        let controller = TranslationPollController(
-            api: makeAPI(),
-            translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
-            targetLanguage: { "zh" },
-            subtitleStatuses: { [url: "succeeded"] },
-            timerFactory: ManualPollTimerFactory()
-        )
-        L2ContractTests.ReplayProtocol.reset { _ in .response(status: 200, body: "{}") }
-        await controller.refresh()
-        #expect(L2ContractTests.ReplayProtocol.requests().isEmpty,
-                "same-language subtitles are skipped without a request")
-
-        // Cached translation → succeeded without a request.
+        try await seedSubtitle(database: database, url: url, language: "en")
         try await database.translationRepository().insert(TranslationRow(
             enclosureUrl: url, status: "succeeded",
-            translation: SubtitleSegment.encode([SubtitleSegment(start: 0, end: 4, text: "你好")]),
-            language: "de"
+            translation: V2TranslationSegment.encode([
+                V2TranslationSegment(id: 0, start: 0, end: 4, text: "你好")
+            ]),
+            language: "zh"
         ))
-        let deController = TranslationPollController(
-            api: makeAPI(),
-            translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
-            targetLanguage: { "de" },
-            subtitleStatuses: { [url: "succeeded"] },
-            timerFactory: ManualPollTimerFactory()
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
         )
-        // detected=en, target=de; the cached row (language=de) short-circuits.
-        try await seedSubtitle(database: database, url: url, language: "en")
-        await deController.refresh()
+        L2ContractTests.ReplayProtocol.reset { _ in .response(status: 200, body: "{}") }
+
+        await controller.refresh()
         #expect(L2ContractTests.ReplayProtocol.requests().isEmpty)
-        #expect(deController.statuses[url] == "succeeded")
+        #expect(controller.statuses[url] == "succeeded")
+        #expect(controller.progress[url] == nil)
     }
 
-    @Test("translation K9: five consecutive failures stop the loop for that URL")
-    func translationRetryCap() async throws {
+    @Test("translation V2: a response for a language that changed mid-flight is ignored")
+    func translationStaleLanguageResponseIgnored() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
         let url = "https://x.example/ep1.mp3"
         try await seedSubtitle(database: database, url: url, language: "en")
 
+        let language = L2ContractTests.Locked("zh")
         let controller = TranslationPollController(
             api: makeAPI(),
             translations: database.translationRepository(),
             subtitles: database.subtitleRepository(),
-            targetLanguage: { "zh" },
+            targetLanguage: { language.with { $0 } },
             subtitleStatuses: { [url: "succeeded"] },
             timerFactory: ManualPollTimerFactory()
+        )
+
+        // The user switches target language while the POST is on the wire.
+        let succeeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { _ in
+            language.with { $0 = "de" }
+            return .response(status: 200, body: succeeded)
+        }
+        await controller.refresh()
+
+        // The zh response must not write a row or advertise a translation.
+        #expect(try await database.translationRepository().get(
+            byEnclosureURL: url, language: "zh"
+        ) == nil, "a stale-language response must not persist its translation")
+        #expect(controller.statuses[url] != "succeeded")
+        #expect(controller.progress[url] == nil)
+
+        // A language switch also resets the poller; the URL is then eligible
+        // for the NEW language.
+        controller.resetForLanguageChange()
+        #expect(controller.statuses.isEmpty)
+        #expect(controller.progress.isEmpty)
+
+        let sentLanguage = L2ContractTests.Locked<String?>(nil)
+        let deSucceeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { request in
+            let body = (try? JSONSerialization.jsonObject(
+                with: L2ContractTests.ReplayProtocol.body(of: request)
+            )) as? [String: Any]
+            sentLanguage.with { $0 = body?["language"] as? String }
+            return .response(status: 200, body: deSucceeded)
+        }
+        await controller.refresh()
+        #expect(sentLanguage.with { $0 } == "de")
+        #expect(controller.statuses[url] == "succeeded")
+    }
+
+    @Test("translation V2: same_language skips the row write and stops re-requesting this session")
+    func translationSameLanguage() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        let sameLanguage = translationSucceededJSON(sameLanguage: true)
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: sameLanguage)
+        }
+
+        await controller.refresh()
+        #expect(controller.statuses[url] == nil,
+                "same_language maps to .mono (nil), never a succeeded translation")
+        #expect(controller.progress[url] == nil)
+        #expect(try await database.translationRepository().get(
+            byEnclosureURL: url, language: "zh"
+        ) == nil, "a passthrough answer must not be persisted as a translation")
+
+        await controller.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1,
+                "the same-language answer must be requested once per language session")
+
+        // A language reset makes the URL eligible again.
+        controller.resetForLanguageChange()
+        await controller.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 2)
+    }
+
+    @Test("translation V2: POST 202 → GET processing → GET succeeded writes v2Segments and clears progress")
+    func translationTwoPhase() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+
+        let gets = L2ContractTests.Locked(0)
+        let queued = translationQueuedJSON(status: "queued", completed: 0, total: 3)
+        let processing = translationQueuedJSON(status: "processing", completed: 2, total: 3)
+        let succeeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { request in
+            if request.httpMethod == "POST" {
+                return .response(status: 202, body: queued)
+            }
+            let count = gets.with { $0 += 1; return $0 }
+            return .response(status: 200, body: count == 1 ? processing : succeeded)
+        }
+
+        await controller.refresh()
+        #expect(controller.statuses[url] == "processing")
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 0, totalChunks: 3))
+
+        await controller.refresh()
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 2, totalChunks: 3))
+        #expect(controller.statuses[url] == "processing")
+
+        await controller.refresh()
+        #expect(controller.statuses[url] == "succeeded")
+        #expect(controller.progress[url] == nil)
+        let stored = try await database.translationRepository().get(
+            byEnclosureURL: url, language: "zh"
+        )
+        let segments = try #require(stored?.v2Segments)
+        #expect(segments.first?.id == 0)
+        #expect(segments.first?.text == "你好")
+        #expect(L2ContractTests.ReplayProtocol.requests().map(\.httpMethod) == ["POST", "GET", "GET"])
+    }
+
+    @Test("translation V2: 401 pauses silently and setActive(true) resumes")
+    func translationPausesOn401() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let factory = ManualPollTimerFactory()
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: factory
         )
 
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"translation":null}"#)
+            .response(status: 401, body: #"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#)
         }
-        for _ in 0..<5 {
-            await controller.refresh()
+        await controller.refresh()
+        #expect(controller.statuses[url] == nil, "401 must not leave a translating pill")
+        #expect(controller.progress[url] == nil)
+
+        // Paused: another round emits nothing.
+        await controller.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1)
+
+        let succeeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: succeeded)
         }
-        #expect(controller.statuses[url] == "failed", "K9: cap reached → failure state")
-        let requestCount = L2ContractTests.ReplayProtocol.requests().count
-        #expect(requestCount == TranslationPollController.failureCap)
+        await controller.setActive(true)
+        #expect(controller.statuses[url] == "succeeded")
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1)
+    }
 
-        // Further rounds emit nothing — the forever-retry of the old build
-        // is gone.
-        await controller.refresh()
-        await controller.refresh()
-        #expect(L2ContractTests.ReplayProtocol.requests().count == requestCount)
+    @Test("translation V2: 403 ends the language session silently without retry loops")
+    func translationTerminal403() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 403, body: #"{"error":{"code":"FORBIDDEN","message":"Unlock first","retryable":false}}"#)
+        }
 
-        // A language switch resets the map (Dart setTargetLanguage).
+        await controller.refresh()
+        #expect(controller.statuses[url] == nil)
+        #expect(controller.progress[url] == nil)
+        await controller.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1,
+                "a terminal answer must not be retried in this language session")
+    }
+
+    @Test("translation V2: retryable 429 honors Retry-After silently; the daily budget is terminal")
+    func translationRateLimited() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let factory = ManualPollTimerFactory()
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: factory
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(
+                status: 429,
+                body: #"{"error":{"code":"RATE_LIMITED","message":"Too many","retryable":true}}"#
+            )
+        }
+
+        controller.start()
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1)
+        #expect(controller.statuses[url] == "processing")
+
+        // Retry-After = 60 s: the next 2 s tick must not request again.
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1,
+                "Retry-After must gate the retry")
+
+        // DAILY_BUDGET_EXHAUSTED (retryable false) ends silently.
+        let daily = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(
+                status: 429,
+                body: #"{"error":{"code":"DAILY_BUDGET_EXHAUSTED","message":"Capacity reached","retryable":false}}"#
+            )
+        }
+        await daily.refresh()
+        #expect(daily.statuses[url] == nil)
+        await daily.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1)
+    }
+
+    @Test("translation V2: a non-retryable failed job stops immediately; a retryable one hits the K9 cap")
+    func translationFailedJobs() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+
+        let terminal = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: #"{"status":"failed","episode_key":"k","language":"zh","poll_after_ms":null,"error":{"code":"TRANSLATION_FAILED","message":"Bad input","retryable":false}}"#)
+        }
+        await terminal.refresh()
+        #expect(terminal.statuses[url] == "failed")
+        await terminal.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "non-retryable job failure must not loop")
+
+        let retryable = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        let attempts = L2ContractTests.Locked(0)
+        let queued = translationQueuedJSON()
+        L2ContractTests.ReplayProtocol.reset { request in
+            attempts.with { $0 += 1 }
+            if request.httpMethod == "POST" {
+                return .response(status: 202, body: queued)
+            }
+            return .response(status: 200, body: #"{"status":"failed","episode_key":"k","language":"zh","poll_after_ms":null,"error":{"code":"TRANSLATION_FAILED","message":"Transient","retryable":true}}"#)
+        }
+        // A retryable failure clears the active marker, so the loop alternates
+        // POST (202) and failing GET; each GET adds one strike. The first
+        // strike needs two rounds.
+        for _ in 0..<(2 * TranslationPollController.failureCap + 1) {
+            await retryable.refresh()
+        }
+        #expect(retryable.statuses[url] == "failed")
+        let count = L2ContractTests.ReplayProtocol.requests().count
+        await retryable.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == count,
+                "the K9 cap must leave the loop")
+    }
+
+    @Test("translation V2: resetForLanguageChange clears statuses, progress, waits and terminal marks")
+    func translationResetClearsEverything() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        let processing = translationQueuedJSON(status: "processing", completed: 1, total: 5)
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 202, body: processing)
+        }
+        await controller.refresh()
+        #expect(controller.progress[url] != nil)
+
         controller.resetForLanguageChange()
         #expect(controller.statuses.isEmpty)
+        #expect(controller.progress.isEmpty)
+
+        // A new language session may retry the same URL.
+        let succeeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: succeeded)
+        }
+        await controller.refresh()
+        #expect(controller.statuses[url] == "succeeded")
+    }
+
+    @Test("translation progress only notifies observers when the chunk count changes")
+    func translationProgressIsQuiet() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep1.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
+        )
+        let progress = translationQueuedJSON(status: "processing", completed: 1, total: 3)
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 202, body: progress)
+        }
+        await controller.refresh()
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 1, totalChunks: 3))
+
+        final class Flag: @unchecked Sendable { var fired = false }
+        let flag = Flag()
+        withObservationTracking { _ = controller.progress } onChange: { flag.fired = true }
+        await controller.refresh()
+        #expect(controller.progress[url] == V2TranslationProgress(completedChunks: 1, totalChunks: 3))
+        #expect(!flag.fired, "an unchanged progress value must not tick every observer")
     }
 
     @Test("a retrying translation stays processing without re-notifying observers each round")
@@ -654,16 +998,11 @@ struct PollingRhythmTests {
         let url = "https://x.example/ep1.mp3"
         try await seedSubtitle(database: database, url: url, language: "en")
 
-        let controller = TranslationPollController(
-            api: makeAPI(),
-            translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
-            targetLanguage: { "zh" },
-            subtitleStatuses: { [url: "succeeded"] },
-            timerFactory: ManualPollTimerFactory()
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
         )
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"translation":null}"#)
+            .response(status: 500, body: "server error")
         }
         await controller.refresh()
         #expect(controller.statuses[url] == "processing")
@@ -676,28 +1015,26 @@ struct PollingRhythmTests {
         #expect(!flag.fired, "an unchanged status must not re-render the cards and transcript page")
     }
 
-    @Test("translation success persists the row with the encoded payload")
+    @Test("translation success persists both V2 segments (with ids) and decodable legacy segments")
     func translationPersists() async throws {
         let (database, databaseDirectory) = try await makeDatabase()
         defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
         let url = "https://x.example/ep1.mp3"
         try await seedSubtitle(database: database, url: url, language: "en")
 
-        let controller = TranslationPollController(
-            api: makeAPI(),
-            translations: database.translationRepository(),
-            subtitles: database.subtitleRepository(),
-            targetLanguage: { "zh" },
-            subtitleStatuses: { [url: "succeeded"] },
-            timerFactory: ManualPollTimerFactory()
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: ManualPollTimerFactory()
         )
+        let succeeded = translationSucceededJSON()
         L2ContractTests.ReplayProtocol.reset { _ in
-            .response(status: 200, body: #"{"translation":[{"start":0.0,"end":4.0,"text":"你好"}]}"#)
+            .response(status: 200, body: succeeded)
         }
         await controller.refresh()
         #expect(controller.statuses[url] == "succeeded")
-        let stored = try await database.translationRepository().get(byEnclosureURL: url, language: "zh")
-        #expect(stored != nil)
-        #expect((stored?.segments ?? []).first?.text == "你好")
+        let stored = try #require(try await database.translationRepository().get(
+            byEnclosureURL: url, language: "zh"
+        ))
+        #expect(stored.segments?.first?.text == "你好")
+        #expect(stored.v2Segments?.first?.id == 0)
     }
 }

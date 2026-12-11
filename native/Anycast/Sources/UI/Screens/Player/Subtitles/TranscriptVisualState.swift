@@ -128,6 +128,22 @@ enum TranscriptStateReducer {
         return row == .empty || row == .failed
     }
 
+    /// The translation row can be fetched while the poller is still running
+    /// (it answers nil), so the page holds a `.loaded` phase with no row. When
+    /// the status later flips to `succeeded`, re-read exactly once — otherwise
+    /// a translation that finished while the page was open never appears.
+    static func shouldReloadTranslationRow(
+        translationStatus: String?,
+        previousStatus: String?,
+        rowPhase: TranslationRowPhase,
+        hasRow: Bool
+    ) -> Bool {
+        translationStatus == "succeeded"
+            && previousStatus != "succeeded"
+            && rowPhase == .loaded
+            && !hasRow
+    }
+
     /// Flutter rewrites the poll map to processing only from the succeeded
     /// FutureBuilder (player.dart:782-786). A fetch while status is still
     /// nil is the Generate prompt; marking that unusable would replace the

@@ -373,6 +373,225 @@ private struct V2TranscriptResponseDTO: Decodable {
     }
 }
 
+// MARK: - V2 Translation (/api/v2/translations)
+
+/// One translated line. `id` matches `V2TranscriptSegment.id` when the source
+/// transcript is V2; it is nil on rows written from a legacy V1 transcript.
+public struct V2TranslationSegment: Codable, Equatable, Sendable {
+    public let id: Int?
+    public let start: Double
+    public let end: Double
+    public let text: String
+
+    public init(id: Int? = nil, start: Double, end: Double, text: String) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+
+    /// JSON encoding for the `translation` TEXT column. Key order follows the
+    /// backend payload (`id`, `start`, `end`, `text`); doubles keep Dart's
+    /// trailing `.0` and non-ASCII stays raw UTF-8, matching
+    /// `SubtitleSegment.encode` so a rolled-back build can still read the row.
+    public static func encode(_ segments: [V2TranslationSegment]) -> String {
+        let parts = segments.map { segment -> String in
+            var fields: [String] = []
+            if let id = segment.id {
+                fields.append("\"id\":\(id)")
+            }
+            fields.append("\"start\":\(jsonDouble(segment.start))")
+            fields.append("\"end\":\(jsonDouble(segment.end))")
+            fields.append("\"text\":\(jsonString(segment.text))")
+            return "{\(fields.joined(separator: ","))}"
+        }
+        return "[\(parts.joined(separator: ","))]"
+    }
+
+    private static func jsonDouble(_ value: Double) -> String {
+        guard value.isFinite else { return "0.0" }
+        if value == value.rounded(), abs(value) < 1e15 {
+            return String(format: "%.1f", value)
+        }
+        return String(value)
+    }
+
+    private static func jsonString(_ value: String) -> String {
+        var out = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out + "\""
+    }
+}
+
+public struct V2TranslationProgress: Codable, Equatable, Sendable {
+    public let completedChunks: Int
+    public let totalChunks: Int
+
+    enum CodingKeys: String, CodingKey {
+        case completedChunks = "completed_chunks"
+        case totalChunks = "total_chunks"
+    }
+
+    public init(completedChunks: Int, totalChunks: Int) {
+        self.completedChunks = completedChunks
+        self.totalChunks = totalChunks
+    }
+}
+
+public struct V2TranslationMeta: Codable, Equatable, Sendable {
+    public let sourceEngine: String
+    public let targetLanguage: String
+    public let model: String
+    public let promptVersion: Int
+    public let segmentCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case sourceEngine = "source_engine"
+        case targetLanguage = "target_language"
+        case promptVersion = "prompt_version"
+        case segmentCount = "segment_count"
+    }
+
+    public init(
+        sourceEngine: String,
+        targetLanguage: String,
+        model: String,
+        promptVersion: Int,
+        segmentCount: Int
+    ) {
+        self.sourceEngine = sourceEngine
+        self.targetLanguage = targetLanguage
+        self.model = model
+        self.promptVersion = promptVersion
+        self.segmentCount = segmentCount
+    }
+}
+
+public struct V2TranslationPayload: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let episodeKey: String
+    public let sourceEngine: String
+    public let sourceLanguage: String
+    public let targetLanguage: String
+    public let model: String
+    public let promptVersion: Int
+    public let segmentCount: Int
+    public let segments: [V2TranslationSegment]
+
+    enum CodingKeys: String, CodingKey {
+        case model, segments
+        case schemaVersion = "schema_version"
+        case episodeKey = "episode_key"
+        case sourceEngine = "source_engine"
+        case sourceLanguage = "source_language"
+        case targetLanguage = "target_language"
+        case promptVersion = "prompt_version"
+        case segmentCount = "segment_count"
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        episodeKey: String,
+        sourceEngine: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        model: String,
+        promptVersion: Int,
+        segmentCount: Int,
+        segments: [V2TranslationSegment]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.episodeKey = episodeKey
+        self.sourceEngine = sourceEngine
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
+        self.model = model
+        self.promptVersion = promptVersion
+        self.segmentCount = segmentCount
+        self.segments = segments
+    }
+}
+
+public struct V2TranslationResponse: Equatable, Sendable {
+    public let status: String
+    public let episodeKey: String?
+    public let language: String?
+    /// True when the server detected the source already is the target
+    /// language; `data` then carries a passthrough payload that must NOT be
+    /// persisted again.
+    public let sameLanguage: Bool
+    public let pollAfterMs: Int?
+    public let progress: V2TranslationProgress?
+    public let meta: V2TranslationMeta?
+    public let data: V2TranslationPayload?
+    public let jobError: V2TranscriptJobError?
+    public let etag: String?
+    public let notModified: Bool
+    public let error: V2Error?
+
+    public init(
+        status: String,
+        episodeKey: String? = nil,
+        language: String? = nil,
+        sameLanguage: Bool = false,
+        pollAfterMs: Int? = nil,
+        progress: V2TranslationProgress? = nil,
+        meta: V2TranslationMeta? = nil,
+        data: V2TranslationPayload? = nil,
+        jobError: V2TranscriptJobError? = nil,
+        etag: String? = nil,
+        notModified: Bool = false,
+        error: V2Error? = nil
+    ) {
+        self.status = status
+        self.episodeKey = episodeKey
+        self.language = language
+        self.sameLanguage = sameLanguage
+        self.pollAfterMs = pollAfterMs
+        self.progress = progress
+        self.meta = meta
+        self.data = data
+        self.jobError = jobError
+        self.etag = etag
+        self.notModified = notModified
+        self.error = error
+    }
+}
+
+private struct V2TranslationResponseDTO: Decodable {
+    let status: String
+    let episodeKey: String?
+    let language: String?
+    let sameLanguage: Bool?
+    let pollAfterMs: Int?
+    let progress: V2TranslationProgress?
+    let meta: V2TranslationMeta?
+    let data: V2TranslationPayload?
+    let error: V2TranscriptJobError?
+
+    enum CodingKeys: String, CodingKey {
+        case status, language, progress, meta, data, error
+        case episodeKey = "episode_key"
+        case sameLanguage = "same_language"
+        case pollAfterMs = "poll_after_ms"
+    }
+}
+
 // MARK: - V2 Streaming Chat (/api/v2/subtitles/chat)
 
 public struct V2ChatMessage: Codable, Equatable, Sendable {
@@ -704,6 +923,109 @@ extension APIClient {
             episodeKey: dto.episodeKey,
             jobId: dto.jobId,
             pollAfterMs: dto.pollAfterMs,
+            meta: dto.meta,
+            data: dto.data,
+            jobError: dto.error,
+            etag: response.header("ETag"),
+            notModified: false,
+            error: nil
+        )
+    }
+
+    // MARK: - /api/v2/translations
+
+    /// POST /api/v2/translations — checks the cached/same-language answer or
+    /// starts a chunked async job. `200` returns `succeeded` with `data`;
+    /// `202` returns `queued`/`processing` with `progress` and `poll_after_ms`.
+    /// Non-2xx becomes `status: "failed"` carrying the decoded envelope so the
+    /// poller can branch on `error.retryable` without presenting dialogs.
+    public func createTranslationV2(
+        enclosureURL: String,
+        language: String
+    ) async throws -> V2TranslationResponse {
+        let body = try jsonBody([
+            "enclosure_url": enclosureURL,
+            "language": language,
+        ])
+        let url = v2Host.appendingPathComponent("api/v2/translations")
+        let response = try await authorizedV2Send(
+            url: url, method: .POST, body: body, timeout: 30
+        )
+        guard response.is2xx else {
+            return V2TranslationResponse(
+                status: "failed",
+                episodeKey: Self.episodeKey(forEnclosureURL: enclosureURL),
+                language: language,
+                error: Self.decodeV2Error(from: response)
+            )
+        }
+        return try Self.decodeTranslationResponse(response)
+    }
+
+    /// GET /api/v2/translations/{key}/{language}?fields=status|full — polls a
+    /// job (in-progress jobs answer HTTP 200, not 202) and drives the server's
+    /// continuation lease, so this same call both reports progress and keeps a
+    /// long episode moving. `304` on `fields=full` carries the cached ETag.
+    public func getTranslationV2(
+        episodeKey: String,
+        language: String,
+        fields: V2TranscriptFields = .full,
+        ifNoneMatch: String? = nil
+    ) async throws -> V2TranslationResponse {
+        guard var components = URLComponents(
+            url: v2Host.appendingPathComponent("api/v2/translations/\(episodeKey)/\(language)"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            throw APIError.invalidRequestURL
+        }
+        components.queryItems = [URLQueryItem(name: "fields", value: fields.rawValue)]
+        guard let url = components.url else { throw APIError.invalidRequestURL }
+
+        var headers: [String: String] = [:]
+        if let ifNoneMatch {
+            headers["If-None-Match"] = ifNoneMatch
+        }
+
+        let response = try await authorizedV2Send(
+            url: url,
+            method: .GET,
+            extraHeaders: headers,
+            timeout: fields == .full ? 30 : 10,
+            maxAttempts: 2
+        )
+        if response.status == 304 {
+            return V2TranslationResponse(
+                status: "succeeded",
+                episodeKey: episodeKey,
+                language: language,
+                etag: response.header("ETag") ?? ifNoneMatch,
+                notModified: true
+            )
+        }
+        guard response.is2xx else {
+            return V2TranslationResponse(
+                status: "failed",
+                episodeKey: episodeKey,
+                language: language,
+                error: Self.decodeV2Error(from: response)
+            )
+        }
+        return try Self.decodeTranslationResponse(response)
+    }
+
+    private static func decodeTranslationResponse(
+        _ response: HTTPClient.Response
+    ) throws -> V2TranslationResponse {
+        guard let dto = try? JSONDecoder().decode(V2TranslationResponseDTO.self, from: response.body) else {
+            throw APIError.invalidJSON
+        }
+        return V2TranslationResponse(
+            status: dto.status,
+            episodeKey: dto.episodeKey,
+            language: dto.language,
+            sameLanguage: dto.sameLanguage ?? false,
+            pollAfterMs: dto.pollAfterMs,
+            progress: dto.progress,
             meta: dto.meta,
             data: dto.data,
             jobError: dto.error,
