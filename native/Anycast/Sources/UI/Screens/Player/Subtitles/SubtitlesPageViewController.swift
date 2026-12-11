@@ -866,18 +866,30 @@ final class SubtitlesPageViewController: UIViewController {
         translationRowPhase = .fetching
         render()
         Task { @MainActor in
+            // The row is keyed by target language; a switch while the read is
+            // in flight must not publish the old language's row.
             let language = self.context.settingsBox.current.targetLanguage
             do {
                 let row = try await self.context.database.translationRepository()
                     .get(byEnclosureURL: url, language: language)
-                guard self.loadedURL == url else { return }
+                guard TranscriptStateReducer.shouldApplyTranslationRow(
+                    loadedURL: self.loadedURL,
+                    url: url,
+                    loadedLanguage: language,
+                    currentLanguage: self.context.settingsBox.current.targetLanguage
+                ) else { return }
                 #if DEBUG
                 if self.demoMode { return }
                 #endif
                 self.translationRow = row
                 self.translationRowPhase = .loaded
             } catch {
-                guard self.loadedURL == url else { return }
+                guard TranscriptStateReducer.shouldApplyTranslationRow(
+                    loadedURL: self.loadedURL,
+                    url: url,
+                    loadedLanguage: language,
+                    currentLanguage: self.context.settingsBox.current.targetLanguage
+                ) else { return }
                 #if DEBUG
                 if self.demoMode { return }
                 #endif

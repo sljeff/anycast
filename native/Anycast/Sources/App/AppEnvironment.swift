@@ -53,6 +53,11 @@ final class AppEnvironment {
         self.audioSession = session
 
         self.startup = StartupSequence(sentry: sentry, auth: auth, purchases: purchases, paths: paths)
+        startup.onAuthRestored = { [weak self] in
+            guard let stack = self?.playback else { return }
+            stack.translations.resumeAfterAuthChange()
+            Task { await stack.translations.refresh() }
+        }
         startup.onReady = { [weak self] database, settings, pointer in
             guard let self else { return }
             Task {

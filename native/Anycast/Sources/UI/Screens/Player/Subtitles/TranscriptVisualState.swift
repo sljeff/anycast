@@ -140,8 +140,19 @@ enum TranscriptStateReducer {
     ) -> Bool {
         translationStatus == "succeeded"
             && previousStatus != "succeeded"
-            && rowPhase == .loaded
-            && !hasRow
+            && (rowPhase == .failed || (rowPhase == .loaded && !hasRow))
+    }
+
+    /// A translation row read may only be published when it still belongs to
+    /// the URL and target language it started with. A language switch while
+    /// the read was in flight leaves the old row unusable.
+    static func shouldApplyTranslationRow(
+        loadedURL: String?,
+        url: String,
+        loadedLanguage: String,
+        currentLanguage: String
+    ) -> Bool {
+        loadedURL == url && loadedLanguage == currentLanguage
     }
 
     /// Flutter rewrites the poll map to processing only from the succeeded

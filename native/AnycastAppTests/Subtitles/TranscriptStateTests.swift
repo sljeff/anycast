@@ -149,6 +149,32 @@ struct TranscriptStateTests {
             rowPhase: .loaded,
             hasRow: true
         ))
+        // A failed row read is retried on the same transition, mirroring the
+        // stored-subtitle rule.
+        #expect(TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "processing",
+            rowPhase: .failed,
+            hasRow: false
+        ))
+        #expect(TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "processing",
+            rowPhase: .failed,
+            hasRow: true
+        ))
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "succeeded",
+            previousStatus: "succeeded",
+            rowPhase: .failed,
+            hasRow: false
+        ))
+        #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: "processing",
+            previousStatus: nil,
+            rowPhase: .failed,
+            hasRow: false
+        ))
         #expect(!TranscriptStateReducer.shouldReloadTranslationRow(
             translationStatus: "succeeded",
             previousStatus: "processing",
@@ -168,6 +194,36 @@ struct TranscriptStateTests {
             previousStatus: "succeeded",
             rowPhase: .loaded,
             hasRow: false
+        ))
+    }
+
+    @Test("A translation row is only published for its own URL and target language")
+    func applyTranslationRowGuard() {
+        #expect(TranscriptStateReducer.shouldApplyTranslationRow(
+            loadedURL: "https://example.test/ep.mp3",
+            url: "https://example.test/ep.mp3",
+            loadedLanguage: "zh",
+            currentLanguage: "zh"
+        ))
+        // The user switched target language while the read was in flight.
+        #expect(!TranscriptStateReducer.shouldApplyTranslationRow(
+            loadedURL: "https://example.test/ep.mp3",
+            url: "https://example.test/ep.mp3",
+            loadedLanguage: "zh",
+            currentLanguage: "de"
+        ))
+        // The page moved to another episode.
+        #expect(!TranscriptStateReducer.shouldApplyTranslationRow(
+            loadedURL: "https://example.test/other.mp3",
+            url: "https://example.test/ep.mp3",
+            loadedLanguage: "zh",
+            currentLanguage: "zh"
+        ))
+        #expect(!TranscriptStateReducer.shouldApplyTranslationRow(
+            loadedURL: nil,
+            url: "https://example.test/ep.mp3",
+            loadedLanguage: "zh",
+            currentLanguage: "zh"
         ))
     }
 }

@@ -37,6 +37,12 @@ final class StartupSequence {
     /// any kind exist only after this point (the DAG's hard rule).
     var onReady: (@MainActor (_ database: AppDatabase, _ settings: AppSettings, _ pointer: PlayerPointer?) -> Void)?
 
+    /// Fired when a signed-in uid becomes available after startup (a late
+    /// restore or a post-startup sign-in). The composition root resumes
+    /// auth-paused background work here; the stack may not exist yet on an
+    /// early restore, in which case the normal foreground path covers it.
+    var onAuthRestored: (@MainActor () -> Void)?
+
     private let sentry: SentryService
     private let auth: AuthController
     private let purchases: RevenueCatController
@@ -67,8 +73,11 @@ final class StartupSequence {
         // re-bind RevenueCat, not leave the session silently anonymous. The
         // eager bind in step 6 covers the already-restored case; `bind` is
         // idempotent for a repeated uid.
-        auth.setUIDObserver { [weak self] _ in
+        auth.setUIDObserver { [weak self] uid in
             guard let self else { return }
+            if uid != nil {
+                self.onAuthRestored?()
+            }
             Task { await self.bindRevenueCatWithRetry() }
         }
 

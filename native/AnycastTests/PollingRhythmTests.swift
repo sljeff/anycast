@@ -852,6 +852,105 @@ struct PollingRhythmTests {
                 "a terminal answer must not be retried in this language session")
     }
 
+    @Test("translation V2: resumeAfterAuthChange clears the 401 pause and 403 terminal marks")
+    func translationResumeAfterAuthChange() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let pausedURL = "https://x.example/ep-auth.mp3"
+        let terminalURL = "https://x.example/ep-terminal.mp3"
+        try await seedSubtitle(database: database, url: pausedURL, language: "en")
+        try await seedSubtitle(database: database, url: terminalURL, language: "en")
+
+        // 401 pauses every round until auth changes.
+        let paused = makeTranslationController(
+            database: database, url: pausedURL, language: { "zh" },
+            timerFactory: ManualPollTimerFactory()
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 401, body: #"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#)
+        }
+        await paused.refresh()
+        #expect(paused.statuses[pausedURL] == nil)
+        await paused.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "a paused round emits nothing")
+
+        paused.resumeAfterAuthChange()
+        let succeeded = translationSucceededJSON()
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: succeeded)
+        }
+        await paused.refresh()
+        #expect(paused.statuses[pausedURL] == "succeeded")
+
+        // 403 ends the URL's session silently; an auth change makes it eligible.
+        let terminal = makeTranslationController(
+            database: database, url: terminalURL, language: { "zh" },
+            timerFactory: ManualPollTimerFactory()
+        )
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 403, body: #"{"error":{"code":"FORBIDDEN","message":"Unlock first","retryable":false}}"#)
+        }
+        await terminal.refresh()
+        #expect(terminal.statuses[terminalURL] == nil)
+        await terminal.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "a terminal URL is not retried")
+
+        terminal.resumeAfterAuthChange()
+        L2ContractTests.ReplayProtocol.reset { _ in
+            .response(status: 200, body: succeeded)
+        }
+        await terminal.refresh()
+        #expect(terminal.statuses[terminalURL] == "succeeded")
+    }
+
+    @Test("translation V2: a retryable failed job backs off 10 s before re-POSTing and still hits the K9 cap")
+    func translationRetryableFailureBackoff() async throws {
+        let (database, databaseDirectory) = try await makeDatabase()
+        defer { SandboxCleanup.remove(databaseDirectory, closing: [database.queue]) }
+        let url = "https://x.example/ep-backoff.mp3"
+        try await seedSubtitle(database: database, url: url, language: "en")
+        let factory = ManualPollTimerFactory()
+        let controller = makeTranslationController(
+            database: database, url: url, language: { "zh" }, timerFactory: factory
+        )
+        let queued = translationQueuedJSON(status: "queued", completed: 0, total: 3, pollAfter: 2_000)
+        let failed = #"{"status":"failed","episode_key":"k","language":"zh","poll_after_ms":null,"error":{"code":"TRANSLATION_FAILED","message":"Transient","retryable":true}}"#
+        L2ContractTests.ReplayProtocol.reset { request in
+            request.httpMethod == "POST"
+                ? .response(status: 202, body: queued)
+                : .response(status: 200, body: failed)
+        }
+
+        controller.start()
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 1, "phase 1 POST")
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 2, "poll_after_ms elapsed → GET")
+
+        // The retryable job failure sets a 10 s backoff: four 2 s ticks
+        // leave 2 s on the clock and emit nothing.
+        for _ in 0..<4 {
+            await factory.timers.first!.tick()
+        }
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 2,
+                "no re-POST during the 10 s backoff")
+
+        // The fifth tick clears the backoff and re-POSTs.
+        await factory.timers.first!.tick()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == 3)
+        #expect(L2ContractTests.ReplayProtocol.requests().last?.httpMethod == "POST")
+
+        // The K9 cap still ends the loop; direct refreshes ignore waits.
+        for _ in 0..<12 {
+            await controller.refresh()
+        }
+        #expect(controller.statuses[url] == "failed")
+        let requestCount = L2ContractTests.ReplayProtocol.requests().count
+        await controller.refresh()
+        #expect(L2ContractTests.ReplayProtocol.requests().count == requestCount,
+                "a capped URL leaves the loop")
+    }
+
     @Test("translation V2: retryable 429 honors Retry-After silently; the daily budget is terminal")
     func translationRateLimited() async throws {
         let (database, databaseDirectory) = try await makeDatabase()

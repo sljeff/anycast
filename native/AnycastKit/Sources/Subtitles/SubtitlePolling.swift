@@ -571,10 +571,18 @@ public final class TranslationPollController {
             registerFailure(url)
 
         case "failed":
+            // A failed job row is not re-run by the backend's GET; the next
+            // attempt must be a fresh POST. Keep the active marker cleared,
+            // count the K9 strike, and back off 10 s (unless the strike
+            // already ended the loop) so transient failures do not re-POST
+            // every 2 s tick.
             clearActive(url)
             setProgress(nil, for: url)
             if let jobError = response.jobError, jobError.retryable {
                 registerFailure(url)
+                if statuses[url] != "failed" {
+                    pendingWaitMs[url] = 10_000
+                }
             } else {
                 failureCounts[url] = nil
                 setStatus("failed", for: url)
@@ -656,6 +664,15 @@ public final class TranslationPollController {
             setProgress(nil, for: url)
             setStatus("failed", for: url)
         }
+    }
+
+    /// A successful sign-in un-pauses the loop: clear the silent 401 pause,
+    /// the terminal marks from signed-out 403s, and any server backoff so the
+    /// next round can retry immediately.
+    public func resumeAfterAuthChange() {
+        pausedForAuth = false
+        terminal.removeAll()
+        pendingWaitMs.removeAll()
     }
 
     /// Language switch clears every per-URL map (the Dart
