@@ -192,6 +192,11 @@ struct L2ContractTests {
                 return .response(status: 200, body: #"{"data": []}"#)
             case "/api/top-channels":
                 return .response(status: 200, body: #"{"data": null}"#)
+            case "/api/v2/shares":
+                return .response(
+                    status: 200,
+                    body: #"{"key":"k1","url":"https://anycast-share.com/k1","target_url":"https://anycast.website/channel?rssfeedurl=a"}"#
+                )
             default:
                 return .response(status: 200, body: #"{"translation": null}"#)
             }
@@ -203,11 +208,11 @@ struct L2ContractTests {
         _ = try await client.listCategories()
         _ = try await client.listChannels(categoryID: "arts", country: "US")
         _ = try await client.getTranslation(enclosureURL: "u", language: "zh")
-        _ = await client.getShortURL(for: URL(string: "https://anycast.website/player?rssfeedurl=a")!)
+        _ = await client.createChannelShareV2(rssFeedURL: "https://example.com/feed.xml")
 
         let requests = ReplayProtocol.requests()
         #expect(requests.count >= 6,
-                "search ×2, categories, top-channels, translation, shortlink")
+                "search ×2, categories, top-channels, translation, V2 share")
         for (index, request) in requests.enumerated() {
             #expect(subscribersAuth(request) == nil,
                     "\(request.url?.path ?? "request \(index)") must be unauthenticated")
@@ -234,7 +239,7 @@ struct L2ContractTests {
 
     // MARK: - Red line: timeouts per endpoint family
 
-    @Test("Timeouts: 10s auth family, 3s shortlink, 30s translation, none for categories/top-channels")
+    @Test("Timeouts: 10s auth family, 3s V2 share links, 30s translation, none for categories/top-channels")
     func timeouts() async throws {
         let client = makeClient()
         var byTimeout: [Int: Int] = [:]
@@ -253,7 +258,7 @@ struct L2ContractTests {
         _ = try await client.chat(enclosureURL: "u", input: "i", history: [])
         tally()
 
-        _ = await client.getShortURL(for: URL(string: "https://anycast.website/player?rssfeedurl=a")!)
+        _ = await client.createChannelShareV2(rssFeedURL: "https://example.com/feed.xml")
         tally()
 
         ReplayProtocol.reset { _ in .response(status: 200, body: #"{"data": []}"#) }
@@ -272,7 +277,7 @@ struct L2ContractTests {
         tally()
 
         #expect(byTimeout[10] == 5, "auth family 10s (user ×2, delete, subtitles, chat)")
-        #expect(byTimeout[3] == 1, "shortlink 3s")
+        #expect(byTimeout[3] == 1, "V2 share link 3s")
         #expect(byTimeout[30] == 1, "translation 30s (K9)")
         #expect(byTimeout[60] == 2, "categories/top-channels carry no override")
     }
@@ -315,28 +320,38 @@ struct L2ContractTests {
         #expect(ReplayProtocol.requests().count == 2, "exactly 2 total attempts")
     }
 
-    // MARK: - Shortlink contract (G12 red line 7)
+    // MARK: - V2 share links (no auth)
 
-    @Test("Shortlink: body bytes, 3 attempts, degradation to nil")
-    func shortlink() async throws {
-        // Real recording (replayed by name — the L2 replay invariant covers
-        // every api fixture): 200 + the recorded key.
-        let url = "https://anycast.website/player?rssfeedurl=https%3A%2F%2Fexample.com%2Ffeed.xml&enclosureurl=https%3A%2F%2Fexample.com%2Fep1.mp3"
-        let recordedOK = try fixtureResponse("shortlink_post", "ok")
-        ReplayProtocol.reset { _ in recordedOK }
-        let short = await makeClient().getShortURL(for: URL(string: url)!)
-        #expect(short?.absoluteString == "https://s.kindjeff.com/c8441b6c1eaabe3e183f5ff28c5e2ae7")
+    @Test("POST /api/v2/shares: body, 3 s timeout, 3 attempts, degradation to nil")
+    func sharesV2() async throws {
+        let rss = "https://example.com/feed.xml"
+        let enclosure = "https://example.com/ep1.mp3"
+        ReplayProtocol.reset { _ in
+            .response(
+                status: 200,
+                body: #"{"key":"abc123","url":"https://anycast-share.com/abc123","target_url":"https://anycast.website/player?rssfeedurl=x"}"#
+            )
+        }
+        let share = await makeClient().createEpisodeShareV2(rssFeedURL: rss, enclosureURL: enclosure)
+        #expect(share?.absoluteString == "https://anycast-share.com/abc123")
 
         let sent = ReplayProtocol.requests()[0]
+        #expect(sent.httpMethod == "POST")
+        #expect(sent.url?.absoluteString == "https://api.anycast.website/api/v2/shares")
+        #expect(sent.timeoutInterval == 3, "3 s request timeout")
+        #expect(subscribersAuth(sent) == nil, "share links are unauthenticated")
+        #expect(sent.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let sentBody = String(decoding: ReplayProtocol.body(of: sent), as: UTF8.self)
-        #expect(sentBody == Shortlink.requestBody(for: url))
-        #expect(sentBody.contains(#""password":"cjp2PGN3zuf5cfh""#))
+        let object = (try JSONSerialization.jsonObject(with: Data(sentBody.utf8))) as? [String: Any]
+        #expect(object?["type"] as? String == "episode")
+        #expect(object?["rss_feed_url"] as? String == rss)
+        #expect(object?["enclosure_url"] as? String == enclosure)
 
-        // status != 200 → nil, single attempt per response.
-        let outcome1 = try fixtureResponse("shortlink_post", "status_not_200")
-        ReplayProtocol.reset { _ in outcome1 }
-        let degraded = await makeClient().getShortURL(for: URL(string: url)!)
+        // Non-2xx: a single attempt, nil (the caller degrades to the long URL).
+        ReplayProtocol.reset { _ in .response(status: 500, body: "server error") }
+        let degraded = await makeClient().createChannelShareV2(rssFeedURL: rss)
         #expect(degraded == nil)
+        #expect(ReplayProtocol.requests().count == 1, "HTTP statuses are never retried")
 
         // Transport failures: 3 total attempts then nil (never throws).
         let attempts = Locked(0)
@@ -344,7 +359,7 @@ struct L2ContractTests {
             attempts.with { $0 += 1 }
             return .failure(code: .timedOut)
         }
-        let degradedNetwork = await makeClient().getShortURL(for: URL(string: url)!)
+        let degradedNetwork = await makeClient().createChannelShareV2(rssFeedURL: rss)
         #expect(degradedNetwork == nil)
         #expect(attempts.with { $0 } == 3)
     }

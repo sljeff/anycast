@@ -19,11 +19,11 @@ import AnycastKit
 /// A transcript status row sits in the same thumb reach, just above the
 /// actions: whether this episode can be transcribed, what it costs, and the
 /// one next step. Preserved v1 behaviors: actions auto-dismiss this sheet
-/// after firing (03 §10.1 wrapper quirk), share → shortlink →
+/// after firing (03 §10.1 wrapper quirk), share → POST /api/v2/shares →
 /// UIActivityViewController. Transcript taps that open the player dismiss
 /// the sheet themselves; Generate stays here.
 ///
-/// Presenters inject behavior: `openChannel`, `shortenURL`, the action
+/// Presenters inject behavior: `openChannel`, `shareLink`, the action
 /// closures inside `EpisodeCardAction`, and whether the episode is already
 /// in the playlist.
 @MainActor
@@ -102,9 +102,9 @@ final class DetailViewController: UIViewController {
     }
 
     var openChannel: ((ChannelReference) -> Void)?
-    /// Shortens the share URL through /api/shortlink; nil or a nil result
-    /// degrades to the original URL (G12 contract).
-    var shortenURL: ((URL) async -> URL?)?
+    /// Resolves the canonical short share link through `POST /api/v2/shares`;
+    /// nil or a nil result degrades to the original URL.
+    var shareLink: ((_ rssFeedURL: String, _ enclosureURL: String) async -> URL?)?
 
     private let episode: Episode
     /// The episode already sits in the playlist: the menu shows a disabled
@@ -222,7 +222,7 @@ final class DetailViewController: UIViewController {
         actions: [EpisodeCardAction],
         htmlRenderer: HTMLContentRenderer,
         openChannel: ((ChannelReference) -> Void)? = nil,
-        shortenURL: ((URL) async -> URL?)? = nil,
+        shareLink: ((_ rssFeedURL: String, _ enclosureURL: String) async -> URL?)? = nil,
         isInPlaylist: Bool = false,
         transcript: DetailTranscriptCoordinator? = nil,
         transcriptPreview: DetailTranscriptContent? = nil,
@@ -233,7 +233,7 @@ final class DetailViewController: UIViewController {
             actions: actions,
             htmlRenderer: htmlRenderer,
             openChannel: openChannel,
-            shortenURL: shortenURL,
+            shareLink: shareLink,
             isInPlaylist: isInPlaylist,
             transcript: transcript,
             transcriptPreview: transcriptPreview,
@@ -269,7 +269,7 @@ final class DetailViewController: UIViewController {
         actions: [EpisodeCardAction],
         htmlRenderer: HTMLContentRenderer,
         openChannel: ((ChannelReference) -> Void)? = nil,
-        shortenURL: ((URL) async -> URL?)? = nil,
+        shareLink: ((_ rssFeedURL: String, _ enclosureURL: String) async -> URL?)? = nil,
         isInPlaylist: Bool = false,
         transcript: DetailTranscriptCoordinator? = nil,
         transcriptPreview: DetailTranscriptContent? = nil,
@@ -279,7 +279,7 @@ final class DetailViewController: UIViewController {
         self.actions = actions
         self.htmlRenderer = htmlRenderer
         self.openChannel = openChannel
-        self.shortenURL = shortenURL
+        self.shareLink = shareLink
         self.isInPlaylist = isInPlaylist
         self.transcript = transcript
         self.transcriptPreview = transcriptPreview
@@ -1305,15 +1305,16 @@ final class DetailViewController: UIViewController {
     }
 
     private func shareTapped() {
-        guard let url = playerURL else { return }
+        guard let longURL = playerURL else { return }
         Task { [weak self] in
             guard let self else { return }
-            let short = await self.shortenURL?(url) ?? url
+            let short = await self.shareLink?(self.episode.rssFeedURL, self.episode.enclosureURL)
+            let url = short ?? longURL
             let activity = UIActivityViewController(
-                activityItems: ["\(self.episode.title)\n\n\(short.absoluteString)"],
+                activityItems: ["\(self.episode.title)\n\n\(url.absoluteString)"],
                 applicationActivities: nil
             )
-            // The shortlink await can complete while this sheet is already
+            // The share-link await can complete while this sheet is already
             // dismissing — present from a presenter that is still attached to
             // the window (the share-handoff precedent) instead of from self.
             let presenter = self.view.window?.rootViewController?.topMostPresented() ?? self
@@ -1323,11 +1324,12 @@ final class DetailViewController: UIViewController {
 
     /// The same shortened player link as Share, straight to the pasteboard.
     private func copyLinkTapped() {
-        guard let url = playerURL else { return }
+        guard let longURL = playerURL else { return }
         Task { [weak self] in
             guard let self else { return }
-            let short = await self.shortenURL?(url) ?? url
-            UIPasteboard.general.string = short.absoluteString
+            let short = await self.shareLink?(self.episode.rssFeedURL, self.episode.enclosureURL)
+            let url = short ?? longURL
+            UIPasteboard.general.string = url.absoluteString
             if let window = self.view.window {
                 ToastPresenter.shared.show("Link copied", in: window)
             }
