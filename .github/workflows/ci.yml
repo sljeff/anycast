@@ -169,9 +169,13 @@ jobs:
       # everything else equal, a device that was booting or already booted
       # while build-for-testing ran made the build step 6.5–8 minutes
       # slower, almost all of it in the compile phase, while the boot itself
-      # takes about 80 seconds. The test step below waits for the boot to
-      # finish, so first-boot work still stays outside the test runner's
-      # stall watchdog.
+      # takes about 80 seconds.
+      #
+      # The boot is waited for here, before the first test step, so
+      # first-boot work stays outside the test runner's stall watchdog.
+      # (Run 48746624658 started the boot inside the test step instead, and
+      # that step's first xcodebuild then sat for 5 minutes before it
+      # started.)
       - name: Provision smoke simulator
         shell: bash
         run: |
@@ -182,6 +186,7 @@ jobs:
           })
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
           xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
 
       # Unit-test selection: every suite whose fixtures are TRACKED in git
       # (the frozen db/opml payloads) plus the self-contained suites. The
