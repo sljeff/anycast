@@ -53,7 +53,7 @@ jobs:
       # default Xcode is ignored on purpose: it rolled 27.0 -> 27.1 on
       # 2026-10-23 and broke the smoke step. Upgrades are reviewed PRs
       # that bump XCODE_VERSION and SIM_OS together; a pin the image no
-      # longer carries fails loudly in the provision step below.
+      # longer carries fails loudly in the toolchain step below.
       XCODE_VERSION: '27.0'
       # XCODE_VERSION must equal SIM_OS. A 27.1-built runner on the 27.0
       # runtime is the pairing that crashed the smoke step, and the iOS
@@ -70,11 +70,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # Runs before the build so the device's first boot overlaps
-      # compilation. Everything downstream (build SDK, simulator runtime,
-      # device) derives from the pins above, never from image defaults or
-      # device-list ordering.
-      - name: Select pinned Xcode and provision smoke simulator
+      # Everything downstream (build SDK, simulator runtime, device)
+      # derives from the pins above, never from image defaults or
+      # device-list ordering. The pins are validated here so a missing
+      # runtime or device type fails before the build; the device itself is
+      # created and booted later, right before the first test step.
+      - name: Select pinned Xcode and validate the simulator pins
         shell: bash
         run: |
           set -euo pipefail
@@ -112,19 +113,19 @@ jobs:
             echo "::error::iOS ${SIM_OS} runtime or device type '${SIM_DEVICE_TYPE}' is missing; adjust SIM_OS / SIM_DEVICE_TYPE." >&2
             exit 1
           fi
-          # Create our own device instead of adopting whatever the image
-          # pre-created: immune to device-list ordering and to runtimes
-          # with thin device lineups. Fails loudly if the pair cannot
-          # coexist.
-          UDID=$(xcrun simctl create ci-smoke "$DEVTYPE_ID" "$RUNTIME_ID" || {
-            echo "::error::simctl create failed — is ${SIM_DEVICE_TYPE} supported by iOS ${SIM_OS}?" >&2
+          # The pair must also be compatible. Creating the device used to
+          # happen here, before the build, so an unsupported pair failed in
+          # seconds; now that the device is created after the build, an
+          # unsupported pair has to be caught here instead.
+          SUPPORTED_DEVTYPES=$(xcrun simctl list runtimes --json \
+            | jq -r --arg v "$SIM_OS" \
+              '[.runtimes[] | select(.platform == "iOS" and .version == $v and .isAvailable)][0].supportedDeviceTypes // [] | .[].identifier')
+          if ! printf '%s\n' "$SUPPORTED_DEVTYPES" | grep -qx "$DEVTYPE_ID"; then
+            echo "::error::iOS ${SIM_OS} does not support device type '${SIM_DEVICE_TYPE}'; pick a device type the runtime lists." >&2
             exit 1
-          })
-          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
-          # Boot now; the test steps wait for the boot to complete so
-          # first-boot work stays outside the test runner's stall
-          # watchdog.
-          xcrun simctl boot "$UDID"
+          fi
+          echo "SIM_RUNTIME_ID=$RUNTIME_ID" >> "$GITHUB_ENV"
+          echo "SIM_DEVTYPE_ID=$DEVTYPE_ID" >> "$GITHUB_ENV"
 
       # The Xcode 27 image is preview-only and only reachable via the
       # `xcode-27` label (there is no macos-27 label; GA macOS images top
@@ -155,13 +156,50 @@ jobs:
             cd native
             xcodegen generate
           )
+          # ARCHS: a generic simulator destination otherwise builds every
+          # valid architecture, so each Swift file was compiled twice
+          # (arm64 + x86_64) on an arm64 runner that can only ever run the
+          # arm64 slice. Measured on one runner with everything else equal:
+          # 9m08s for both architectures against 5m05s for arm64 alone.
+          # Passed on the command line only — pinning it in
+          # native/project.yml would also change local builds and archives.
           xcodebuild \
             -project native/Anycast.xcodeproj \
             -scheme Anycast \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath native/build/dd \
+            ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO \
             build-for-testing
+
+      # Create our own device instead of adopting whatever the image
+      # pre-created: immune to device-list ordering and to runtimes with
+      # thin device lineups. The runtime / device-type pair is validated
+      # before the build; creating it here still fails loudly if the pair
+      # cannot coexist.
+      #
+      # This runs after the build on purpose. Measured on one runner with
+      # everything else equal, a device that was booting or already booted
+      # while build-for-testing ran made the build step 6.5–8 minutes
+      # slower, almost all of it in the compile phase, while the boot itself
+      # takes about 80 seconds.
+      #
+      # The boot is waited for here, before the first test step, so
+      # first-boot work stays outside the test runner's stall watchdog.
+      # Booting inside the test step instead left that step's first
+      # xcodebuild waiting 5 minutes before it started; waiting here brought
+      # that down to 16 seconds.
+      - name: Provision smoke simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl create ci-smoke "$SIM_DEVTYPE_ID" "$SIM_RUNTIME_ID" || {
+            echo "::error::simctl create failed — is ${SIM_DEVICE_TYPE} supported by iOS ${SIM_OS}?" >&2
+            exit 1
+          })
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
 
       # Unit-test selection: every suite whose fixtures are TRACKED in git
       # (the frozen db/opml payloads) plus the self-contained suites. The
@@ -176,7 +214,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          xcrun simctl bootstatus "$SIM_UDID" -b
           # Deterministic runner selection out of the shared derived data:
           # build-for-testing writes exactly one product xctestrun; exclude
           # patched copies (qa-gated / reference / *-patched) local crawl
@@ -224,10 +261,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The provision step created and started this device; wait for
-          # the boot to finish so first-boot work stays outside the test
-          # runner's stall watchdog.
-          xcrun simctl bootstatus "$SIM_UDID" -b
+          # The provision step created this device and waited for its boot
+          # to finish, so there is nothing to wait for here.
           echo "using simulator $SIM_UDID"
           XCTESTRUN=""
           for candidate in native/build/dd/Build/Products/*.xctestrun; do
