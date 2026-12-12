@@ -4,6 +4,7 @@ import Testing
 
 /// Contract tests for V2 API endpoints (`https://api.anycast.website`):
 /// - `/api/v2/me` (GET / DELETE) + 100/mo Plus / 10/lifetime Free quota
+/// - `/api/v2/shares` (POST, unauthenticated; 3 s, 3 attempts, nil degradation)
 /// - `/api/v2/transcripts` (POST) and `/api/v2/transcripts/{key}` (GET status/full + ETag/304)
 /// - `/api/v2/subtitles/chat` (POST SSE streaming, UTF-8 chunking, finish frames, cancellation)
 /// - 1x silent token refresh on 401 across all V2 calls.
@@ -78,6 +79,132 @@ struct V2ContractTests {
             tokenProvider: { token },
             forceRefreshTokenProvider: refreshProvider
         )
+    }
+
+    // MARK: - /api/v2/shares (no auth)
+
+    private func sentBody(_ request: URLRequest) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(
+            with: L2ContractTests.ReplayProtocol.body(of: request)
+        )) as? [String: Any] ?? [:]
+    }
+
+    private func shareResponse(_ body: String, status: Int = 200) -> StreamProtocol.Action {
+        .response(
+            status: status,
+            headers: ["Content-Type": "application/json"],
+            chunks: [Data(body.utf8)]
+        )
+    }
+
+    @Test("POST /api/v2/shares channel share: path, method, headers, body, server url")
+    func createChannelShareV2() async throws {
+        StreamProtocol.reset { _ in
+            shareResponse(
+                #"{"key":"k7f3","url":"https://anycast-share.com/k7f3","target_url":"https://anycast.website/channel?rssfeedurl=https%3A%2F%2Fexample.com%2Ffeed.xml"}"#
+            )
+        }
+
+        // Pair "channel" with a signed-out client: the request must carry no
+        // Authorization header at all.
+        let share = await makeClient(token: nil)
+            .createChannelShareV2(rssFeedURL: "https://example.com/feed.xml")
+        #expect(share?.absoluteString == "https://anycast-share.com/k7f3")
+
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/shares")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(request.timeoutInterval == 3, "share link timeout is 3 s")
+
+        let payload = sentBody(request)
+        #expect(Set(payload.keys) == ["type", "rss_feed_url"])
+        #expect(payload["type"] as? String == "channel")
+        #expect(payload["rss_feed_url"] as? String == "https://example.com/feed.xml")
+    }
+
+    @Test("POST /api/v2/shares episode share: body carries both URLs; url is returned verbatim")
+    func createEpisodeShareV2() async throws {
+        // `url` deliberately disagrees with `key`/`target_url`: the client must
+        // return the server value and never assemble the short link itself.
+        StreamProtocol.reset { _ in
+            shareResponse(
+                #"{"key":"ignored","url":"https://share.example/opaque-token","target_url":"https://anycast.website/player?rssfeedurl=a&enclosureurl=b"}"#
+            )
+        }
+
+        let share = await makeClient(token: nil).createEpisodeShareV2(
+            rssFeedURL: "https://example.com/feed.xml",
+            enclosureURL: "https://cdn.example.com/ep1.mp3"
+        )
+        #expect(share?.absoluteString == "https://share.example/opaque-token")
+
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        let payload = sentBody(request)
+        #expect(Set(payload.keys) == ["type", "rss_feed_url", "enclosure_url"])
+        #expect(payload["type"] as? String == "episode")
+        #expect(payload["rss_feed_url"] as? String == "https://example.com/feed.xml")
+        #expect(payload["enclosure_url"] as? String == "https://cdn.example.com/ep1.mp3")
+    }
+
+    @Test("Share failures degrade to nil: non-2xx, malformed JSON, missing/empty/invalid url")
+    func shareFailuresDegradeToNil() async throws {
+        let client = makeClient(token: nil)
+        let failures: [(String, StreamProtocol.Action)] = [
+            ("500", shareResponse("boom", status: 500)),
+            ("400", shareResponse(#"{"error":{"code":"INVALID_ARGUMENT","message":"bad url"}}"#, status: 400)),
+            ("429", shareResponse("", status: 429)),
+            ("malformed JSON", shareResponse("not json")),
+            ("missing url", shareResponse(#"{"key":"k","target_url":"https://anycast.website/channel?rssfeedurl=a"}"#)),
+            ("empty url", shareResponse(#"{"key":"k","url":"   ","target_url":"x"}"#)),
+            ("relative url", shareResponse(#"{"key":"k","url":"/k","target_url":"x"}"#)),
+            ("non-http url", shareResponse(#"{"key":"k","url":"ftp://anycast-share.com/k","target_url":"x"}"#)),
+        ]
+
+        for (label, failure) in failures {
+            StreamProtocol.reset { _ in failure }
+            let channel = await client.createChannelShareV2(rssFeedURL: "https://example.com/feed.xml")
+            let episode = await client.createEpisodeShareV2(
+                rssFeedURL: "https://example.com/feed.xml",
+                enclosureURL: "https://cdn.example.com/a.mp3"
+            )
+            #expect(channel == nil, "\(label): channel share must degrade to nil")
+            #expect(episode == nil, "\(label): episode share must degrade to nil")
+            // HTTP statuses and body problems are never retried.
+            #expect(StreamProtocol.requests().count == 2, "\(label): one attempt per share")
+        }
+    }
+
+    @Test("Share transports retry twice (3 attempts, 3 s each) and still degrade to nil")
+    func shareNetworkRetries() async throws {
+        let attempts = L2ContractTests.Locked(0)
+        StreamProtocol.reset { _ in
+            let number = attempts.with { $0 += 1; return $0 }
+            if number < 3 {
+                return .failure(.timedOut)
+            }
+            return shareResponse(#"{"key":"k","url":"https://anycast-share.com/after-retry","target_url":"x"}"#)
+        }
+
+        let recovered = await makeClient(token: nil)
+            .createEpisodeShareV2(rssFeedURL: "https://example.com/f.xml", enclosureURL: "https://cdn.example.com/a.mp3")
+        #expect(recovered?.absoluteString == "https://anycast-share.com/after-retry")
+        #expect(attempts.with { $0 } == 3, "1 initial + 2 retries")
+        #expect(StreamProtocol.requests().allSatisfy { $0.timeoutInterval == 3 })
+
+        // Exhausted: nil after 3 attempts, never throws.
+        let exhausted = L2ContractTests.Locked(0)
+        StreamProtocol.reset { _ in
+            exhausted.with { $0 += 1 }
+            return .failure(.timedOut)
+        }
+        let degraded = await makeClient(token: nil)
+            .createChannelShareV2(rssFeedURL: "https://example.com/feed.xml")
+        #expect(degraded == nil)
+        #expect(exhausted.with { $0 } == 3)
+        #expect(StreamProtocol.requests().count == 3)
     }
 
     // MARK: - /api/v2/me

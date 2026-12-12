@@ -5,10 +5,10 @@ import Foundation
 ///
 /// - **Retry**: only transport-level failures (URLError: network down,
 ///   timedOut, cannotConnect, …) retry — never HTTP 429/5xx. `reqWithAuth`
-///   family: 2 total attempts; shortlink: 3 total. Backoff mirrors the Dart
-///   `retry` package: 200 ms base with ±25% jitter.
+///   family: 2 total attempts; V2 share links: 3 total. Backoff mirrors the
+///   Dart `retry` package: 200 ms base with ±25% jitter.
 /// - **Timeouts**: request-scoped — 10 s (auth family + fetchWithRetry),
-///   3 s (shortlink); categories/top-channels carry no explicit timeout.
+///   3 s (V2 share links); categories/top-channels carry no explicit timeout.
 /// - **User-Agent**: own API requests send the native URLSession UA (backend
 ///   has no inbound UA filtering, verified — 02 §7); RSS fetches pin a
 ///   generic browser UA (K20).

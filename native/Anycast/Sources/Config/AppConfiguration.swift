@@ -9,9 +9,6 @@ enum AppConfiguration {
     /// Dedicated API origin for V2 endpoints (`https://api.anycast.website`).
     static let v2APIHost = URL(string: "https://api.anycast.website")!
 
-    /// Short-link domain, `https://s.kindjeff.com/<key>` (lib/api/share.dart).
-    static let shortlinkHost = URL(string: "https://s.kindjeff.com")!
-
     /// sentry-cocoa DSN — identical to the Flutter line (lib/main.dart:56-57);
     /// a DSN is not a secret.
     static let sentryDSN = "https://9168d8befab4c7bb5eeecd15beb2daa2@o359483.ingest.us.sentry.io/4507654787170304"

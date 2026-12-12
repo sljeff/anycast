@@ -57,6 +57,22 @@ private struct V2ErrorEnvelopeDTO: Decodable {
     let error: Inner
 }
 
+// MARK: - V2 Share (/api/v2/shares)
+
+/// `POST /api/v2/shares` response: `{"key": …, "url": …, "target_url": …}`.
+/// The client returns the server's `url` as-is and never assembles the short
+/// link host itself; `key`/`target_url` are decoded only for completeness.
+private struct V2ShareResponseDTO: Decodable {
+    let key: String?
+    let url: String?
+    let targetURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case key, url
+        case targetURL = "target_url"
+    }
+}
+
 // MARK: - V2 Account & Quota (/api/v2/me)
 
 public struct V2Quota: Codable, Equatable, Sendable {
@@ -584,6 +600,60 @@ extension APIClient {
             return try await client.stream(makeRequest(token: refreshed))
         }
         return first
+    }
+
+    // MARK: - /api/v2/shares (no auth)
+
+    /// POST /api/v2/shares — resolves the canonical short link for a channel.
+    /// Unauthenticated; 3 s timeout, 3 total attempts (1 + 2 retries). ANY
+    /// failure (transport, non-2xx, malformed body, unusable `url`) → nil so
+    /// callers degrade to `ShareURL.channel(...)`.
+    public func createChannelShareV2(rssFeedURL: String) async -> URL? {
+        await createShareV2([
+            "type": "channel",
+            "rss_feed_url": rssFeedURL,
+        ])
+    }
+
+    /// POST /api/v2/shares — resolves the canonical short link for an episode.
+    /// Same transport contract as `createChannelShareV2(rssFeedURL:)`; nil
+    /// degrades to `ShareURL.player(...)`.
+    public func createEpisodeShareV2(rssFeedURL: String, enclosureURL: String) async -> URL? {
+        await createShareV2([
+            "type": "episode",
+            "rss_feed_url": rssFeedURL,
+            "enclosure_url": enclosureURL,
+        ])
+    }
+
+    private func createShareV2(_ payload: [String: Any]) async -> URL? {
+        guard let body = try? jsonBody(payload) else { return nil }
+        let request = HTTPClient.Request(
+            url: v2Host.appendingPathComponent("api/v2/shares"),
+            method: .POST,
+            headers: ["Content-Type": "application/json"],
+            body: body,
+            timeout: 3
+        )
+        guard let response = try? await client.send(request, maxAttempts: 3),
+              response.is2xx,
+              let dto = try? JSONDecoder().decode(V2ShareResponseDTO.self, from: response.body),
+              let url = Self.validShareURL(dto.url)
+        else { return nil }
+        return url
+    }
+
+    /// The server-supplied short link, accepted only as an absolute http(s)
+    /// URL with a host; anything else is a failed share.
+    private static func validShareURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        return url
     }
 
     // MARK: - /api/v2/me

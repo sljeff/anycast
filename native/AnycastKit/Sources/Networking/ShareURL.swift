@@ -3,9 +3,9 @@ import Foundation
 /// Web-player share URLs (red line 11, docs/migration/02 §6): the query
 /// keys are lowercased EXACTLY as the web app expects — `rssfeedurl`,
 /// `enclosureurl` — and the values use the Dart `Uri(queryParameters:)`
-/// encoding (space → `+`, `+` → `%2B`). These URLs also feed the shortlink
-/// endpoint (their md5 keys are over this exact string), so a single
-/// changed character breaks both the share target and the short link.
+/// encoding (space → `+`, `+` → `%2B`). These long URLs are the fallback
+/// whenever a `POST /api/v2/shares` request fails, so a single changed
+/// character breaks both the share target and the short link.
 public enum ShareURL {
 
     /// `https://anycast.website/player?rssfeedurl=…&enclosureurl=…`

@@ -1255,8 +1255,10 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
                     seed: seed
                 )
             },
-            shortenURL: { [weak self] url in
-                await self?.context.api.getShortURL(for: url) ?? url
+            shareLink: { [weak self] rssFeedURL, enclosureURL in
+                await self?.context.api.createEpisodeShareV2(
+                    rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+                )
             },
             isInPlaylist: context.playback.queue.contains(where: { $0.enclosureUrl == enclosureURL }),
             transcript: DetailTranscriptCoordinator(
