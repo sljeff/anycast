@@ -6,10 +6,17 @@ import GRDB
 public struct SubtitleRepository: Sendable {
     let database: AppDatabase
     let wordStore: TranscriptWordStore?
+    /// Cached summaries derived from this transcript; deleted alongside it.
+    let summaryStore: EpisodeSummaryStore?
 
-    init(database: AppDatabase, wordStore: TranscriptWordStore? = nil) {
+    init(
+        database: AppDatabase,
+        wordStore: TranscriptWordStore? = nil,
+        summaryStore: EpisodeSummaryStore? = nil
+    ) {
         self.database = database
         self.wordStore = wordStore
+        self.summaryStore = summaryStore
     }
 
     @concurrent
@@ -126,6 +133,10 @@ public struct SubtitleRepository: Sendable {
         if let wordStore, let existingWordPath, !existingWordPath.isEmpty, existingWordPath != wordPath {
             await wordStore.remove(relativePath: existingWordPath)
         }
+        // Summaries were generated from the previous transcript; a new
+        // payload (re-transcription or V1→V2 upgrade) invalidates every
+        // language so the sheet can never serve a permanently stale cache.
+        await summaryStore?.removeAll(forEnclosureURL: url)
     }
 
     @concurrent
@@ -140,5 +151,8 @@ public struct SubtitleRepository: Sendable {
         if let wordStore, let wordPath, !wordPath.isEmpty {
             await wordStore.remove(relativePath: wordPath)
         }
+        // The summaries were generated from this transcript; without it they
+        // can never be refreshed consistently, so drop every language.
+        await summaryStore?.removeAll(forEnclosureURL: url)
     }
 }

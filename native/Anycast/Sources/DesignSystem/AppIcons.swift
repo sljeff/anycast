@@ -155,6 +155,8 @@ nonisolated enum AppIcons {
     static let bilingual = symbol("translate")
     /// Transcript line menu: keep the sentence as a moment.
     static let keepMoment = symbol("text.quote")
+    /// Episode summary (the structured read of a transcript).
+    static let summary = symbol("doc.text.magnifyingglass")
 
     /// Every SF Symbol name referenced above — the registration test asserts
     /// each resolves on the running OS (a typo would otherwise render blanks).
@@ -171,7 +173,7 @@ nonisolated enum AppIcons {
         "doc.on.doc", "safari.fill", "safari", "arrow.up.doc", "apple.logo",
         "envelope", "plus.circle", "exclamationmark.bubble.fill", "photo",
         "arrow.turn.down.right", "plus", "text.page", "text.bubble", "translate",
-        "text.quote", "arrow.up.right",
+        "text.quote", "arrow.up.right", "doc.text.magnifyingglass",
     ]
 
     private static func symbol(_ name: String) -> UIImage {

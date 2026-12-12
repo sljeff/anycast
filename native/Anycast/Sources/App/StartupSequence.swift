@@ -160,6 +160,8 @@ struct ApplicationPaths {
     var coverCacheDirectory: URL { caches.appendingPathComponent("libCachedImageData", isDirectory: true) }
     /// Gzipped V2 word-level transcript payloads (`<sha256>.json.gz`).
     var transcriptWordDirectory: URL { applicationSupport.appendingPathComponent("Transcripts", isDirectory: true) }
+    /// Gzipped V2 episode summaries (`<sha256>_<language>.json.gz`).
+    var summaryDirectory: URL { applicationSupport.appendingPathComponent("Summaries", isDirectory: true) }
 
     static func standard() -> ApplicationPaths {
         let fileManager = FileManager.default

@@ -206,8 +206,11 @@ public final class AppDatabase: Sendable {
     public func historyRepository() -> HistoryRepository { HistoryRepository(database: self) }
     public func playlistRepository() -> PlaylistRepository { PlaylistRepository(database: self) }
     public func subscriptionRepository() -> SubscriptionRepository { SubscriptionRepository(database: self) }
-    public func subtitleRepository(wordStore: TranscriptWordStore? = nil) -> SubtitleRepository {
-        SubtitleRepository(database: self, wordStore: wordStore)
+    public func subtitleRepository(
+        wordStore: TranscriptWordStore? = nil,
+        summaryStore: EpisodeSummaryStore? = nil
+    ) -> SubtitleRepository {
+        SubtitleRepository(database: self, wordStore: wordStore, summaryStore: summaryStore)
     }
     public func translationRepository() -> TranslationRepository { TranslationRepository(database: self) }
 }
