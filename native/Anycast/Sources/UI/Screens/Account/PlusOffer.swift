@@ -28,11 +28,14 @@ nonisolated enum PlusOffer {
     static let name = "Anycast Plus"
     static let headline = "Understand any podcast, in any language"
 
-    /// "100 AI transcripts a month", the headline benefit.
+    /// The itemized transcript line for the detailed "What's in Plus"
+    /// breakdown — not the headline pitch, so entry points do not repeat the
+    /// monthly number everywhere.
     static var transcriptsLine: String { "\(plusTotal) AI transcripts a month" }
 
-    /// One line for tight places: the plates and the paywall's feature line.
-    static var shortLine: String { "\(transcriptsLine) · bilingual subtitles" }
+    /// One capability-led line for tight places: the plates and the paywall's
+    /// feature line.
+    static var shortLine: String { "AI transcripts · bilingual subtitles" }
 
     /// What a signed-out visitor gets for signing in.
     static var freePitch: String { "\(freeTotal) free AI transcripts" }
@@ -55,6 +58,6 @@ nonisolated enum PlusOffer {
         if signedIn, let remaining, remaining <= 0 {
             return "You've used all \(freeTotal) free transcripts"
         }
-        return transcriptsLine
+        return shortLine
     }
 }

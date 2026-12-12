@@ -133,7 +133,7 @@ nonisolated enum AccountPageModel {
 
     /// The gold row under the identity row, shown to free users only.
     static let upgradePlateTitle = PlusOffer.name
-    static let upgradePlateSubtitle = PlusOffer.transcriptsLine
+    static let upgradePlateSubtitle = PlusOffer.shortLine
     static let upgradePlateAction = "Upgrade"
 
     /// The plate's line for this account: the offer, or the plain fact that

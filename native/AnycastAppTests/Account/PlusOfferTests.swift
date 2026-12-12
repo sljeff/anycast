@@ -11,7 +11,7 @@ struct PlusOfferTests {
         #expect(PlusOffer.plusTotal == AccountPageModel.plusTotal)
         #expect(PlusOffer.languageCount == 11)
         #expect(PlusOffer.transcriptsLine == "100 AI transcripts a month")
-        #expect(PlusOffer.shortLine == "100 AI transcripts a month · bilingual subtitles")
+        #expect(PlusOffer.shortLine == "AI transcripts · bilingual subtitles")
         #expect(PlusOffer.freePitch == "10 free AI transcripts")
     }
 
@@ -31,10 +31,27 @@ struct PlusOfferTests {
 
     @Test("Plate line: the offer, or the plain fact that the free pool is gone")
     func plateSubtitle() {
-        #expect(PlusOffer.plateSubtitle(remaining: nil, signedIn: false) == "100 AI transcripts a month")
-        #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: false) == "100 AI transcripts a month")
-        #expect(PlusOffer.plateSubtitle(remaining: 3, signedIn: true) == "100 AI transcripts a month")
+        #expect(PlusOffer.plateSubtitle(remaining: nil, signedIn: false) == "AI transcripts · bilingual subtitles")
+        #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: false) == "AI transcripts · bilingual subtitles")
+        #expect(PlusOffer.plateSubtitle(remaining: 3, signedIn: true) == "AI transcripts · bilingual subtitles")
         #expect(PlusOffer.plateSubtitle(remaining: 0, signedIn: true) == "You've used all 10 free transcripts")
+    }
+
+    @Test("Entry copy leads with capabilities; only the detailed breakdown repeats the monthly number")
+    func entryCopyOmitsQuotaNumber() {
+        let quota = "\(PlusOffer.plusTotal)"
+        #expect(!PlusOffer.shortLine.contains(quota))
+        #expect(!PlusOffer.plateSubtitle(remaining: nil, signedIn: false).contains(quota))
+        #expect(!PlusOffer.plateSubtitle(remaining: 5, signedIn: true).contains(quota))
+        #expect(!AccountPageModel.upgradePlateSubtitle.contains(quota))
+        #expect(!AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 5).contains(quota))
+        #expect(!PaywallModel.featureLine.contains(quota))
+        #expect(!PaywallModel.welcomeToast.contains(quota))
+
+        // The detailed "What's in Plus" breakdown still itemizes the pool.
+        #expect(PlusOffer.benefits().contains {
+            $0.title == "\(PlusOffer.plusTotal) AI transcripts a month"
+        })
     }
 
     @Test("Paywall copy that depends on store outcomes")
@@ -42,7 +59,7 @@ struct PlusOfferTests {
         #expect(PaywallModel.loadingMessage == "Loading prices")
         #expect(PaywallModel.unavailableMessage == "Prices aren't available right now")
         #expect(PaywallModel.retryTitle == "Retry")
-        #expect(PaywallModel.welcomeToast == "Plus is on · 100 AI transcripts a month")
+        #expect(PaywallModel.welcomeToast == "Plus is on")
         var model = PaywallModel(variant: .standard)
         #expect(model.availability == .loading)
         #expect(model.planRows.isEmpty)
