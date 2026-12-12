@@ -481,8 +481,10 @@ final class ChannelEpisodeListBinder {
                     seed: seed
                 )
             },
-            shortenURL: { [weak self] url in
-                await self?.context.api.getShortURL(for: url) ?? url
+            shareLink: { [weak self] rssFeedURL, enclosureURL in
+                await self?.context.api.createEpisodeShareV2(
+                    rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+                )
             },
             transcript: DetailTranscriptCoordinator(
                 context: context,
