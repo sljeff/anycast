@@ -48,8 +48,10 @@ enum HistoryEpisodeActions {
                 },
             ],
             htmlRenderer: HTMLContentRenderer(),
-            shortenURL: { url in
-                await context.api.getShortURL(for: url) ?? url
+            shareLink: { rssFeedURL, enclosureURL in
+                await context.api.createEpisodeShareV2(
+                    rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+                )
             },
             transcript: DetailTranscriptCoordinator(
                 context: context,

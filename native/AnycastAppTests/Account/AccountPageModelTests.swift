@@ -103,10 +103,10 @@ struct AccountPageModelTests {
     @Test("Upgrade plate copy")
     func upgradePlateCopy() {
         #expect(AccountPageModel.upgradePlateTitle == "Anycast Plus")
-        #expect(AccountPageModel.upgradePlateSubtitle == "100 AI transcripts a month")
+        #expect(AccountPageModel.upgradePlateSubtitle == "AI transcripts · bilingual subtitles")
         #expect(AccountPageModel.upgradePlateAction == "Upgrade")
-        #expect(AccountPageModel.upgradePlateSubtitle(tier: .signedOut, remaining: nil) == "100 AI transcripts a month")
-        #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 4) == "100 AI transcripts a month")
+        #expect(AccountPageModel.upgradePlateSubtitle(tier: .signedOut, remaining: nil) == "AI transcripts · bilingual subtitles")
+        #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 4) == "AI transcripts · bilingual subtitles")
         #expect(AccountPageModel.upgradePlateSubtitle(tier: .free, remaining: 0)
                 == "You've used all 10 free transcripts")
     }
@@ -162,7 +162,7 @@ struct AccountPageModelTests {
     @Test("Free plate upgrades; an unloaded Plus user never sees it")
     func plateFreeAndUnloaded() {
         let free = plate(isSubscribed: false, nil)
-        #expect(free.meta == "100 AI transcripts a month")
+        #expect(free.meta == "AI transcripts · bilingual subtitles")
         #expect(free.actionTitle == "Upgrade")
         #expect(free.action == .upgrade)
         let spent = AccountPageModel.plate(isSubscribed: false, plus: nil, remaining: 0)

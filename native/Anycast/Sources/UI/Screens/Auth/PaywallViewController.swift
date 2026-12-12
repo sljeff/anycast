@@ -12,7 +12,7 @@ import SafariServices
 ///   "What's in Plus" link that opens `PaywallDetailsViewController`.
 /// - C (`.quota`): shown at the quota limit. The episode the user just tried
 ///   is the hero, with their language preselected and no cycling, followed
-///   by the "50" and "≈4¢" figures.
+///   by the "100" and per-transcript price figures.
 ///
 /// Prices, the Save badge and trial eligibility come from RevenueCat via
 /// `PaywallStore`; while they load, or when they fail, the plans area shows a

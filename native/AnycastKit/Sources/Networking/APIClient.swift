@@ -7,10 +7,10 @@ import Foundation
 ///   body exists (GET/DELETE carry neither header beyond auth).
 /// - No client-side 401 refresh — the signed-out state short-circuits with
 ///   a synthetic 401 without emitting a request.
-/// - Timeouts: auth family 10 s, shortlink 3 s; categories/top-channels have
-///   no explicit timeout; translation gets the K9-decided 30 s.
-/// - Retry: transport failures only; 2 total attempts (3 for shortlink);
-///   never 429/5xx.
+/// - Timeouts: auth family 10 s; categories/top-channels have no explicit
+///   timeout; translation gets the K9-decided 30 s; V2 share links 3 s.
+/// - Retry: transport failures only; 2 total attempts (3 for V2 share
+///   links); never 429/5xx.
 /// - Error signaling: the old ErrorHandler dialogs become values the UI
 ///   layer presents (401 and 403 code=2 → login sheet; 403 other → the
 ///   server's error text; everything else → raw body dialog).
@@ -415,25 +415,6 @@ public struct APIClient: Sendable {
         }
         let object = try Self.decodeJSON(response.body)
         return .reply(object["result"] as? String ?? "")
-    }
-
-    // MARK: - Short links (no auth, hardcoded contract)
-
-    /// POST /api/shortlink — 3 s timeout, 3 total attempts, body pinned by
-    /// G12; ANY failure → nil → the caller degrades to the original URL.
-    public func getShortURL(for original: URL) async -> URL? {
-        let request = HTTPClient.Request(
-            url: host.appendingPathComponent("api/shortlink"),
-            method: .POST,
-            headers: ["Content-Type": "application/json"],
-            body: Data(Shortlink.requestBody(for: original.absoluteString).utf8),
-            timeout: 3
-        )
-        guard let response = try? await client.send(request, maxAttempts: 3),
-              response.status == 200,
-              let short = Shortlink.shortURL(fromResponseBody: response.bodyString)
-        else { return nil }
-        return URL(string: short)
     }
 
     // MARK: - Helpers
