@@ -105,6 +105,10 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     private var pendingScroll: (line: Int, animated: Bool)?
     private var findState = TranscriptFindState()
 
+    /// How each line presents its translation. Rendering only — the lines
+    /// keep both strings and the V2 word timings regardless of the mode.
+    private(set) var display = TranscriptDisplayPreferences()
+
     var isFollowing: Bool { follow.mode == .following }
 
     /// The text of the active line (empty for spacer lines).
@@ -184,6 +188,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             cell.configure(
                 line: line,
                 state: self.state(forLine: indexPath.item),
+                display: self.display,
                 isActive: indexPath.item == self.activeIndex,
                 isKept: self.isKept(line),
                 highlight: self.findState.highlight(forLine: indexPath.item, line: line),
@@ -280,6 +285,30 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         guard state != findState else { return }
         findState = state
         reconfigureVisibleCells()
+    }
+
+    /// Applies a display preference: re-measures every line (bilingual cells
+    /// are taller), keeps the active line anchored while following, and keeps
+    /// a detached list roughly where the reader left it.
+    func setDisplay(_ newDisplay: TranscriptDisplayPreferences) {
+        guard newDisplay != display else { return }
+        let previousMaxOffset = maxOffset
+        let previousOffset = collectionView.contentOffset.y
+        let scrollRatio = previousMaxOffset > 0 ? previousOffset / previousMaxOffset : 0
+
+        display = newDisplay
+        layout.invalidateLayout()
+        collectionView.reloadData()
+        collectionView.layoutIfNeeded()
+        if isFollowing {
+            scrollToActiveLine(animated: false)
+        } else {
+            let clamped = min(max(scrollRatio * maxOffset, 0), maxOffset)
+            collectionView.setContentOffset(CGPoint(x: 0, y: clamped), animated: false)
+        }
+        if selectedIndex != nil, !selectionFrame.isMoving {
+            placeSelectionFrame()
+        }
     }
 
     /// `ever(positionData)` → `setProgress` (player.dart:1019-1021). The
@@ -610,6 +639,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         let line = lines[activeIndex]
         cell.configure(
             line: line, state: state(forLine: activeIndex),
+            display: display,
             isActive: true,
             isKept: isKept(line),
             highlight: findState.highlight(forLine: activeIndex, line: line),
@@ -702,6 +732,7 @@ final class LyricLineCell: UICollectionViewCell {
     func configure(
         line: LyricLine,
         state: LyricsTextStyling.LineState,
+        display: TranscriptDisplayPreferences = TranscriptDisplayPreferences(),
         isActive: Bool,
         isKept: Bool = false,
         highlight: TranscriptLineHighlight? = nil,
@@ -709,9 +740,22 @@ final class LyricLineCell: UICollectionViewCell {
     ) {
         keptBar.isHidden = !isKept
         label.attributedText = LyricsTextStyling.attributedText(
-            for: line, state: state, highlight: highlight, traits: traits
+            for: line, state: state, display: display, highlight: highlight, traits: traits
         )
-        accessibilityLabel = [line.text, line.translation ?? ""]
+        let spokenPieces: [String] = {
+            switch display.mode {
+            case .original:
+                return [line.text]
+            case .translation:
+                return [line.hasTranslationText ? (line.translation ?? line.text) : line.text]
+            case .bilingual:
+                guard line.hasTranslationText, let translation = line.translation else {
+                    return [line.text]
+                }
+                return display.translationFirst ? [translation, line.text] : [line.text, translation]
+            }
+        }()
+        accessibilityLabel = spokenPieces
             .filter { !$0.isEmpty }
             .joined(separator: ", ")
         accessibilityTraits = isActive ? [.staticText, .selected] : .staticText
@@ -722,10 +766,14 @@ final class LyricLineCell: UICollectionViewCell {
 
 // MARK: - Text styling
 
-/// Aria "Words" typography: every line is 22 pt bold (Dynamic Type via
+/// Aria "Words" typography: every primary line is 22 pt bold (Dynamic Type via
 /// `.title2`) in every state, so heights never change when the highlight
-/// moves. State is colour only: spoken lines 0.42, upcoming 0.30, the
-/// active line full colour for the spoken part and 0.5 for the rest.
+/// moves. State is colour only: spoken lines 0.42, upcoming 0.30, the active
+/// line full colour for the spoken part and 0.5 for the rest.
+///
+/// Display preferences choose which strings occupy the primary (22 pt) and
+/// secondary (meta) slots; the transcript line always keeps both strings and
+/// its word timings, so switching modes never mutates data.
 enum LyricsTextStyling {
 
     enum LineState: Equatable {
@@ -750,6 +798,7 @@ enum LyricsTextStyling {
     static func attributedText(
         for line: LyricLine,
         state: LineState,
+        display: TranscriptDisplayPreferences = TranscriptDisplayPreferences(),
         highlight: TranscriptLineHighlight? = nil,
         traits: UITraitCollection?
     ) -> NSAttributedString {
@@ -757,45 +806,129 @@ enum LyricsTextStyling {
         paragraph.lineSpacing = LyricsView.lineSpacing
         paragraph.paragraphSpacing = Self.translationParagraphSpacing
 
-        let font = lineStyle.font(traits: traits)
+        let mainFont = lineStyle.font(traits: traits)
+        let secondaryFont = TypographyV2.meta.font(traits: traits)
+        let hasTranslation = line.hasTranslationText && line.translation != nil
+        let translation = hasTranslation ? (line.translation ?? "") : ""
+
+        // Which string occupies the primary slot, and what (if anything)
+        // follows it in the meta slot.
+        let primaryIsTranslation: Bool
+        switch display.mode {
+        case .original:
+            primaryIsTranslation = false
+        case .translation:
+            primaryIsTranslation = hasTranslation
+        case .bilingual:
+            primaryIsTranslation = hasTranslation && display.translationFirst
+        }
+        let showsSecondary = display.mode == .bilingual && hasTranslation
+        let secondaryIsTranslation = showsSecondary && !primaryIsTranslation
+        let rendersOriginal = !primaryIsTranslation || showsSecondary
+        let rendersTranslation = hasTranslation && display.mode != .original
+
+        let attributed = NSMutableAttributedString()
+        let isFocusedMatch = highlight?.isCurrentMatch == true
+
         func main(_ text: String, _ alpha: CGFloat) -> NSAttributedString {
             NSAttributedString(string: text, attributes: [
-                .font: font,
+                .font: mainFont,
                 .foregroundColor: Theme.playerText.withAlphaComponent(alpha),
                 .paragraphStyle: paragraph,
             ])
         }
 
-        let isFocusedMatch = highlight?.isCurrentMatch == true
-        let attributed = NSMutableAttributedString()
-        let translationColor: UIColor
-        switch state {
-        case .spoken:
-            let alpha = isFocusedMatch ? currentMatchLineAlpha : spokenAlpha
-            let tlAlpha = isFocusedMatch ? currentMatchTranslationAlpha : spokenAlpha
-            attributed.append(main(line.text, alpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(tlAlpha)
-        case .upcoming:
-            let alpha = isFocusedMatch ? currentMatchLineAlpha : upcomingAlpha
-            let tlAlpha = isFocusedMatch ? currentMatchTranslationAlpha : upcomingAlpha
-            attributed.append(main(line.text, alpha))
-            translationColor = Theme.playerSecondary.withAlphaComponent(tlAlpha)
-        case .active(let spoken):
-            let characters = Array(line.text)
-            let cut = min(max(spoken, 0), characters.count)
-            attributed.append(main(String(characters[..<cut]), 1))
-            attributed.append(main(String(characters[cut...]), activeRestAlpha))
-            translationColor = Theme.playerSecondary
-        }
-        if let translation = line.translation, !translation.isEmpty {
-            let translationAttributes: [NSAttributedString.Key: Any] = [
-                .font: TypographyV2.meta.font(traits: traits),
-                .foregroundColor: translationColor,
+        func meta(_ text: String, _ color: UIColor) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [
+                .font: secondaryFont,
+                .foregroundColor: color,
                 .paragraphStyle: paragraph,
-            ]
-            attributed.append(NSAttributedString(string: "\n", attributes: translationAttributes))
-            attributed.append(NSAttributedString(string: translation, attributes: translationAttributes))
+            ])
         }
+
+        /// Spoken/unspoken split of the ORIGINAL line text, used by the
+        /// primary slot (`.original`, `.bilingual` original-first) and by the
+        /// meta slot of `.bilingual` translation-first.
+        func appendSpokenSplit(_ text: String, spoken: Int?, color: UIColor) {
+            guard let spoken else {
+                attributed.append(NSAttributedString(string: text, attributes: [
+                    .font: mainFont, .foregroundColor: color, .paragraphStyle: paragraph,
+                ]))
+                return
+            }
+            let characters = Array(text)
+            let cut = min(max(spoken, 0), characters.count)
+            let spokenText = String(characters[..<cut])
+            let rest = String(characters[cut...])
+            attributed.append(NSAttributedString(string: spokenText, attributes: [
+                .font: mainFont, .foregroundColor: color, .paragraphStyle: paragraph,
+            ]))
+            attributed.append(NSAttributedString(string: rest, attributes: [
+                .font: mainFont,
+                .foregroundColor: color.withAlphaComponent(Self.activeRestAlpha),
+                .paragraphStyle: paragraph,
+            ]))
+        }
+
+        func stateAlpha(forActive active: CGFloat) -> CGFloat {
+            switch state {
+            case .spoken:
+                return isFocusedMatch ? currentMatchLineAlpha : spokenAlpha
+            case .upcoming:
+                return isFocusedMatch ? currentMatchLineAlpha : upcomingAlpha
+            case .active:
+                return active
+            }
+        }
+
+        func translationSecondaryAlpha() -> CGFloat {
+            switch state {
+            case .spoken:
+                return isFocusedMatch ? currentMatchTranslationAlpha : spokenAlpha
+            case .upcoming:
+                return isFocusedMatch ? currentMatchTranslationAlpha : upcomingAlpha
+            case .active:
+                return 1
+            }
+        }
+
+        let activeSpoken: Int? = {
+            if case .active(let spoken) = state { return spoken }
+            return nil
+        }()
+
+        // Primary slot.
+        if primaryIsTranslation {
+            // The translation is a whole line: the active state lights it at
+            // full alpha and original-language word indices are never applied.
+            attributed.append(main(translation, stateAlpha(forActive: 1)))
+        } else if let activeSpoken {
+            appendSpokenSplit(line.text, spoken: activeSpoken, color: Theme.playerText)
+        } else {
+            attributed.append(main(line.text, stateAlpha(forActive: 1)))
+        }
+
+        // Secondary slot (bilingual only).
+        if showsSecondary {
+            let secondaryText = secondaryIsTranslation ? translation : line.text
+            let secondaryAlpha = translationSecondaryAlpha()
+            let secondaryColor = Theme.playerSecondary.withAlphaComponent(secondaryAlpha)
+            attributed.append(NSAttributedString(string: "\n", attributes: [
+                .font: secondaryFont, .foregroundColor: secondaryColor, .paragraphStyle: paragraph,
+            ]))
+            if !secondaryIsTranslation, let activeSpoken {
+                let characters = Array(line.text)
+                let cut = min(max(activeSpoken, 0), characters.count)
+                attributed.append(meta(String(characters[..<cut]), secondaryColor))
+                attributed.append(meta(
+                    String(characters[cut...]),
+                    secondaryColor.withAlphaComponent(Self.activeRestAlpha)
+                ))
+            } else {
+                attributed.append(meta(secondaryText, secondaryColor))
+            }
+        }
+
         if let highlight {
             let backgroundAlpha = highlight.isCurrentMatch
                 ? currentMatchHighlightAlpha
@@ -803,27 +936,41 @@ enum LyricsTextStyling {
             let backgroundColor = Theme.primary.withAlphaComponent(backgroundAlpha)
             let isActiveLine: Bool
             if case .active = state { isActiveLine = true } else { isActiveLine = false }
-            // Preserve the V2 word-level spoken/unspoken foreground alpha split on
-            // the active line instead of flattening matched words to full alpha.
-            let textHighlightAttributes: [NSAttributedString.Key: Any] = isActiveLine
-                ? [.backgroundColor: backgroundColor]
-                : [.foregroundColor: Theme.playerText, .backgroundColor: backgroundColor]
-            let translationHighlightAttributes: [NSAttributedString.Key: Any] = [
-                .foregroundColor: Theme.playerText,
-                .backgroundColor: backgroundColor,
-            ]
+
             let textUTF16Length = (line.text as NSString).length
-            for nsRange in highlight.textRanges
-            where nsRange.location != NSNotFound && nsRange.length > 0 && NSMaxRange(nsRange) <= textUTF16Length {
-                if NSMaxRange(nsRange) <= attributed.length {
-                    attributed.addAttributes(textHighlightAttributes, range: nsRange)
+            let translationUTF16Length = (translation as NSString).length
+            let textOffset = primaryIsTranslation ? translationUTF16Length + 1 : 0
+            let translationOffset = primaryIsTranslation ? 0 : textUTF16Length + 1
+
+            if rendersOriginal {
+                // Preserve the V2 word-level spoken/unspoken foreground alpha split
+                // on the active line instead of flattening matched words to full alpha.
+                let textHighlightAttributes: [NSAttributedString.Key: Any] = isActiveLine
+                    ? [.backgroundColor: backgroundColor]
+                    : [.foregroundColor: Theme.playerText, .backgroundColor: backgroundColor]
+                for localRange in highlight.textRanges
+                where localRange.location != NSNotFound
+                    && localRange.length > 0
+                    && NSMaxRange(localRange) <= textUTF16Length {
+                    let nsRange = NSRange(
+                        location: textOffset + localRange.location,
+                        length: localRange.length
+                    )
+                    if NSMaxRange(nsRange) <= attributed.length {
+                        attributed.addAttributes(textHighlightAttributes, range: nsRange)
+                    }
                 }
             }
-            if let translation = line.translation, !translation.isEmpty {
-                let translationUTF16Length = (translation as NSString).length
-                let translationOffset = textUTF16Length + 1
+
+            if rendersTranslation {
+                let translationHighlightAttributes: [NSAttributedString.Key: Any] = [
+                    .foregroundColor: Theme.playerText,
+                    .backgroundColor: backgroundColor,
+                ]
                 for localRange in highlight.translationRanges
-                where localRange.location != NSNotFound && localRange.length > 0 && NSMaxRange(localRange) <= translationUTF16Length {
+                where localRange.location != NSNotFound
+                    && localRange.length > 0
+                    && NSMaxRange(localRange) <= translationUTF16Length {
                     let nsRange = NSRange(
                         location: translationOffset + localRange.location,
                         length: localRange.length
@@ -837,16 +984,18 @@ enum LyricsTextStyling {
         return attributed
     }
 
-    /// Text height at a given width. The font is the same in every state,
-    /// so one measurement serves all of them.
+    /// Text height at a given width. Fonts and visible slots are identical in
+    /// every state for a fixed display mode, so one measurement serves all of
+    /// them.
     static func height(
         for line: LyricLine,
         width: CGFloat,
+        display: TranscriptDisplayPreferences = TranscriptDisplayPreferences(),
         traits: UITraitCollection?
     ) -> CGFloat {
         let constraint = CGSize(width: max(width, 1), height: .greatestFiniteMagnitude)
         let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
-        return ceil(attributedText(for: line, state: .upcoming, traits: traits)
+        return ceil(attributedText(for: line, state: .upcoming, display: display, traits: traits)
             .boundingRect(with: constraint, options: options, context: nil).height)
     }
 
@@ -878,7 +1027,8 @@ final class LyricsLinearLayout: UICollectionViewLayout {
         frames.removeAll(keepingCapacity: true)
         for (index, line) in view.lines.enumerated() {
             let height = LyricsTextStyling.height(
-                for: line, width: textWidth, traits: collectionView.traitCollection
+                for: line, width: textWidth, display: view.display,
+                traits: collectionView.traitCollection
             )
             frames.append(CGRect(x: 0, y: y, width: width, height: height))
             y += height + LyricsView.lineGap

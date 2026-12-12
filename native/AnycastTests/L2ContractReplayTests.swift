@@ -10,9 +10,11 @@ import Testing
 /// `test/fixtures/api/` is replayed by name across the two suites — the
 /// `network_timeout`/`network_failure`/`slow_response` recordings are
 /// status-0 metadata (no body), so their replay maps to the synthetic
-/// transport failure through `fixture()`'s status-0 branch. The one name
-/// this suite never references, `shortlink_post/ok.json`, is replayed in
-/// `L2ContractTests.shortlink` via `fixtureResponse`.
+/// transport failure through `fixture()`'s status-0 branch. The exception is
+/// `shortlink_post/**`: those recordings belong to the retired password-based
+/// short-link endpoint, replaced by `POST /api/v2/shares` (covered by inline
+/// stubs in `L2ContractTests.sharesV2` and the `V2ContractTests` share
+/// suite).
 @Suite(.serialized)
 struct L2ContractReplayTests {
 
@@ -47,8 +49,9 @@ struct L2ContractReplayTests {
         let channel = ShareURL.channel(rssFeedURL: "https://example.com/feed.xml")
         #expect(channel == "https://anycast.website/channel?rssfeedurl=https%3A%2F%2Fexample.com%2Ffeed.xml")
 
-        // The shortlink md5 is over exactly this string — pin the composed
-        // form byte-for-byte for a URL with mixed escaping.
+        // Pin the composed long-URL form byte-for-byte for a URL with mixed
+        // escaping; the share request carries the raw RSS/enclosure URLs, so
+        // the server rebuilds this target URL from them.
         let tricky = ShareURL.player(
             rssFeedURL: "https://example.com/_feed?x=1&y=2",
             enclosureURL: "https://a.example/ep(1).mp3"
@@ -277,17 +280,5 @@ struct L2ContractReplayTests {
         await #expect(throws: (any Error).self) {
             _ = try await client.chat(enclosureURL: "u", input: "x", history: [])
         }
-    }
-
-    // MARK: - shortlink transport timeout
-
-    @Test("POST /api/shortlink timeout: 3 attempts, then degrade to the original URL")
-    func shortlinkNetworkTimeout() async throws {
-        L2ContractTests.ReplayProtocol.reset { _ in try! fixture("shortlink_post", "network_timeout") }
-        let original = URL(string: "https://anycast.website/player?rssfeedurl=a")!
-        let short = await makeClient().getShortURL(for: original)
-        #expect(short == nil, "ANY shortlink failure degrades to the long URL")
-        #expect(L2ContractTests.ReplayProtocol.requests().count == 3,
-                "3 total attempts (3 s timeout each) before giving up")
     }
 }

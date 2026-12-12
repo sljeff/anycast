@@ -154,9 +154,10 @@ final class ChannelViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         binder?.refreshPlaylistMembership()
-        if let model = viewModel, let url = URL(string: ShareURL.channel(rssFeedURL: model.rssFeedURL)) {
+        if let model = viewModel {
             let api = context.api
-            model.prefetchShortShareURL { await api.getShortURL(for: url) }
+            let rssFeedURL = model.rssFeedURL
+            model.prefetchShortShareURL { await api.createChannelShareV2(rssFeedURL: rssFeedURL) }
         }
     }
 

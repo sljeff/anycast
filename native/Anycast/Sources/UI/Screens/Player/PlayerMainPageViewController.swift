@@ -5,9 +5,9 @@ import AnycastKit
 /// Player page 1 (PlayerMain, player.dart:146-235, 03 §2.10) in the Anycast
 /// 2.0 now-playing form: the artwork just under the grabber, the episode
 /// title (wraps to two lines) over the show name (taps open the Channel
-/// sheet on top) with the share shortcut (shortlink → system share sheet)
-/// beside them, then — down by the page selector — the scrubber with the
-/// current chapter under it (taps open This episode), and the transport
+/// sheet on top) with the share shortcut (V2 share link → system share
+/// sheet) beside them, then — down by the page selector — the scrubber with
+/// the current chapter under it (taps open This episode), and the transport
 /// (−10 s / play-pause with the loading animation / +30 s, play centered —
 /// the shared `PlayerTransportView`) flanked by playback speed and the
 /// sleep timer, each a menu, in the slots the transcript page gives ••• and
@@ -297,7 +297,7 @@ final class PlayerMainPageViewController: UIViewController {
         chapterButton.accessibilityHint = "Shows this episode's chapters and notes"
     }
 
-    /// The share action needs the shortlink inputs — an episode with both
+    /// The share action needs the share-link inputs — an episode with both
     /// a feed URL and an enclosure URL. Everything else on the transport
     /// dims to 38% with no episode; share matches that affordance (the
     /// tap guard alone would leave it looking usable on a drained queue).
@@ -348,8 +348,9 @@ final class PlayerMainPageViewController: UIViewController {
         AppSheets.presentExpand(channel, from: topMostPresented())
     }
 
-    /// player.dart:175-224 — spinner → /api/shortlink → system share panel
-    /// with "title\n\nurl" (shortlink failure degrades to the full URL).
+    /// player.dart:175-224 — spinner → POST /api/v2/shares → system share
+    /// panel with "title\n\nurl" (a share-link failure degrades to the full
+    /// URL).
     private func shareTapped() {
         guard Self.shareAvailable(context.playback.currentEpisode),
               let episode = context.playback.currentEpisode,
@@ -360,7 +361,7 @@ final class PlayerMainPageViewController: UIViewController {
         let api = context.api
         let title = episode.title ?? ""
         Task { [weak self] in
-            let short = await api.getShortURL(for: url) ?? url
+            let short = await api.createEpisodeShareV2(rssFeedURL: rss, enclosureURL: enclosure) ?? url
             guard let self, self.shareSpinner.isAnimating else { return }
             self.shareSpinner.stopAnimating()
             let activity = UIActivityViewController(

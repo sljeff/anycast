@@ -43,10 +43,10 @@ final class SubtitlesPageViewController: UIViewController {
         var artworkURL: String?
     }
 
-    /// In-memory for now (no persisted setting): when false, a loaded
-    /// translation is not rendered, copied or counted — the page shows the
-    /// transcript as mono.
-    static var showsTranslation = true
+    /// Display preference for the transcript lines: rendered, searched and
+    /// copied through this value, persisted across page visits.
+    private let displayStore: TranscriptDisplayPreferencesStore
+    private var display: TranscriptDisplayPreferences
 
     // MARK: Chrome
 
@@ -92,6 +92,8 @@ final class SubtitlesPageViewController: UIViewController {
     private var wordPayload: V2TranscriptPayload?
     private var translationRowPhase: TranslationRowPhase = .idle
     private var translationRow: TranslationRow?
+    /// Previous translation poll status for the shown URL (transition detection).
+    private var lastTranslationStatus: String?
     private var renderedState: TranscriptVisualState?
     /// The signed-in account's transcript allowance, read while the page
     /// offers to generate so the prompt can say how many are left.
@@ -118,8 +120,13 @@ final class SubtitlesPageViewController: UIViewController {
     private var demoPositionMilliseconds = 0
     #endif
 
-    init(context: UIContext) {
+    init(
+        context: UIContext,
+        displayStore: TranscriptDisplayPreferencesStore = TranscriptDisplayPreferencesStore()
+    ) {
         self.context = context
+        self.displayStore = displayStore
+        self.display = displayStore.load()
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -163,6 +170,7 @@ final class SubtitlesPageViewController: UIViewController {
         view.backgroundColor = .clear
 
         buildChrome()
+        lyricsView.setDisplay(display)
 
         lyricsView.onTapLine = { [weak self] index in self?.jumpToLine(index) }
         jumpUndo.onChange = { [weak self] in self?.updateCapsule() }
@@ -208,6 +216,7 @@ final class SubtitlesPageViewController: UIViewController {
                 _ = self.context.playback.currentEpisode?.enclosureUrl
                 _ = self.context.subtitles.statuses
                 _ = self.context.translations.statuses
+                _ = self.context.translations.progress
             },
             onChange: { [weak self] in self?.refreshState() }
         )
@@ -231,6 +240,7 @@ final class SubtitlesPageViewController: UIViewController {
                 guard let self else { return }
                 self.translationRow = nil
                 self.translationRowPhase = .idle
+                self.lastTranslationStatus = nil
                 self.refreshState()
             }
         }
@@ -610,10 +620,6 @@ final class SubtitlesPageViewController: UIViewController {
         updateCapsule()
     }
 
-    private var isBilingualDisplayActive: Bool {
-        Self.showsTranslation && renderedState == .ready(translation: .bilingual)
-    }
-
     private func handleFindQueryChanged() {
         pendingBrowseLaunch = nil
         jumpUndo.clear()
@@ -623,17 +629,24 @@ final class SubtitlesPageViewController: UIViewController {
             return
         }
         refreshFindTrailingButton()
-        findState.update(
-            lines: lyricsView.lines,
-            query: query,
-            includeTranslation: isBilingualDisplayActive
-        )
-        lyricsView.setFindState(findState)
+        updateFindState()
         if let matchLine = findState.selectedLineIndex {
             lyricsView.detachFollowing()
             lyricsView.scrollToLine(matchLine, animated: false)
         }
         updateCapsule()
+    }
+
+    /// Recomputes matches against the current lines and display mode without
+    /// moving the page — used both while typing and right after a display
+    /// change, so an active query never points at hidden text.
+    private func updateFindState() {
+        findState.update(
+            lines: lyricsView.lines,
+            query: findField.text ?? "",
+            display: display
+        )
+        lyricsView.setFindState(findState)
     }
 
     func stepFindNext() {
@@ -712,6 +725,7 @@ final class SubtitlesPageViewController: UIViewController {
             translationRow = nil
             rowPhase = .fetching
             translationRowPhase = .idle
+            lastTranslationStatus = nil
             if !normalizedURL.isEmpty {
                 loadTranscriptRow(url: normalizedURL)
             }
@@ -730,6 +744,20 @@ final class SubtitlesPageViewController: UIViewController {
                 loadTranscriptRow(url: normalizedURL)
             }
         }
+        // A failed (nil) translation-row read while the job was still running
+        // must not hide the finished translation: re-read once on the
+        // processing→succeeded transition.
+        let translationStatus = normalizedURL.isEmpty ? nil : context.translations.statuses[normalizedURL]
+        if TranscriptStateReducer.shouldReloadTranslationRow(
+            translationStatus: translationStatus,
+            previousStatus: lastTranslationStatus,
+            rowPhase: translationRowPhase,
+            hasRow: translationRow != nil
+        ) {
+            translationRowPhase = .idle
+        }
+        lastTranslationStatus = translationStatus
+
         if let status = context.subtitles.statuses[normalizedURL], status == "succeeded",
            !normalizedURL.isEmpty, translationRowPhase == .idle {
             loadTranslationRow(url: normalizedURL)
@@ -840,18 +868,30 @@ final class SubtitlesPageViewController: UIViewController {
         translationRowPhase = .fetching
         render()
         Task { @MainActor in
+            // The row is keyed by target language; a switch while the read is
+            // in flight must not publish the old language's row.
             let language = self.context.settingsBox.current.targetLanguage
             do {
                 let row = try await self.context.database.translationRepository()
                     .get(byEnclosureURL: url, language: language)
-                guard self.loadedURL == url else { return }
+                guard TranscriptStateReducer.shouldApplyTranslationRow(
+                    loadedURL: self.loadedURL,
+                    url: url,
+                    loadedLanguage: language,
+                    currentLanguage: self.context.settingsBox.current.targetLanguage
+                ) else { return }
                 #if DEBUG
                 if self.demoMode { return }
                 #endif
                 self.translationRow = row
                 self.translationRowPhase = .loaded
             } catch {
-                guard self.loadedURL == url else { return }
+                guard TranscriptStateReducer.shouldApplyTranslationRow(
+                    loadedURL: self.loadedURL,
+                    url: url,
+                    loadedLanguage: language,
+                    currentLanguage: self.context.settingsBox.current.targetLanguage
+                ) else { return }
                 #if DEBUG
                 if self.demoMode { return }
                 #endif
@@ -902,7 +942,12 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func render() {
         let state = currentState()
-        guard state != renderedState else { return }
+        guard state != renderedState else {
+            // The panel state may be unchanged while capsule-only detail
+            // moved (e.g. translation chunk progress); refresh the pill.
+            updateCapsule()
+            return
+        }
         let wasReady = isReady
         renderedState = state
 
@@ -1029,7 +1074,16 @@ final class SubtitlesPageViewController: UIViewController {
             switch translation {
             case .translating:
                 // Baseline Row[RefreshProgressIndicator, "Translating
-                // subtitles..."] (player.dart 1.2.1+38).
+                // subtitles..."] (player.dart 1.2.1+38); the V2 backend
+                // reports real chunk counts, so show them when available.
+                if let progress = loadedURL.flatMap({ context.translations.progress[$0] }),
+                   progress.totalChunks > 0 {
+                    return .init(
+                        id: "translating-\(progress.completedChunks)-\(progress.totalChunks)",
+                        leading: .spinner,
+                        message: "Translating subtitles… \(progress.completedChunks)/\(progress.totalChunks)"
+                    )
+                }
                 return .init(id: "translating", leading: .spinner, message: "Translating subtitles…")
             case .loadingTranslation:
                 return .init(id: "loadingTranslation", leading: .spinner, message: "Loading translation…")
@@ -1291,7 +1345,7 @@ final class SubtitlesPageViewController: UIViewController {
         findState.update(
             lines: lines,
             query: findField.text ?? "",
-            includeTranslation: isBilingualDisplayActive,
+            display: display,
             preferredLineIndex: targetLine
         )
 
@@ -1339,12 +1393,23 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func currentLyricLines() -> [LyricLine] {
         guard let subtitleRow else { return [] }
+        // Both strings stay on the line whenever a bilingual translation is
+        // loaded; the display mode only decides what is rendered/searched.
+        let translationAvailable: Bool = {
+            if case .ready(.bilingual)? = renderedState { return true }
+            return false
+        }()
+        let translationSegments = translationAvailable ? translationRow?.v2Segments : nil
         var translationLRC: String? {
-            guard Self.showsTranslation, case .ready(.bilingual)? = renderedState else { return nil }
+            guard translationAvailable else { return nil }
             return LRC.render(rawJSON: translationRow?.translation)
         }
         if let wordPayload, wordPayload.granularity == .word {
-            return LyricDocument.build(from: wordPayload, translationLRC: translationLRC)
+            return LyricDocument.build(
+                from: wordPayload,
+                translationSegments: translationSegments,
+                fallbackTranslationLRC: translationLRC
+            )
         }
         let mainLRC = LRC.render(rawJSON: subtitleRow.subtitle)
         return LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
@@ -1352,9 +1417,12 @@ final class SubtitlesPageViewController: UIViewController {
 
     // MARK: - Line selection (long-press)
 
+    /// The selected line's text as the active display mode shows it (with the
+    /// original fallback), for copy, share and Ask AI.
     private func lineText(_ index: Int) -> String? {
         guard lyricsView.lines.indices.contains(index) else { return nil }
-        let text = lyricsView.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = lyricsView.lines[index].displayedText(display)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
 
@@ -1502,6 +1570,7 @@ final class SubtitlesPageViewController: UIViewController {
             ) { [weak self] _ in
                 self?.openFindBar(focus: true)
             },
+            displayMenu(attributes: enabled),
             UIAction(
                 title: "Episode Summary",
                 image: AppIcons.summary,
@@ -1510,21 +1579,13 @@ final class SubtitlesPageViewController: UIViewController {
                 self?.openSummary()
             },
         ]
-        // The toggle only exists once a translation has actually loaded.
-        if case .ready(.bilingual)? = renderedState {
-            elements.append(UIAction(
-                title: "Show translation",
-                state: Self.showsTranslation ? .on : .off
-            ) { [weak self] _ in
-                Self.showsTranslation.toggle()
-                self?.reloadLyrics()
-            })
-        }
         elements.append(UIAction(
             title: "Copy transcript", image: AppIcons.copy, attributes: enabled
         ) { [weak self] _ in
             guard let self else { return }
-            UIPasteboard.general.string = LyricDocument.plainText(lines: self.lyricsView.lines)
+            UIPasteboard.general.string = LyricDocument.plainText(
+                lines: self.lyricsView.lines, display: self.display
+            )
             self.showToast("Copied")
         })
         elements.append(UIAction(
@@ -1533,6 +1594,71 @@ final class SubtitlesPageViewController: UIViewController {
             self?.exportTranscript()
         })
         return elements
+    }
+
+    /// `Display` submenu: the three modes plus the bilingual-only order
+    /// toggle. Native checkmarks show the active choice; “Translation on top”
+    /// is disabled outside Bilingual (it only affects that mode).
+    private func displayMenu(attributes: UIMenuElement.Attributes) -> UIMenu {
+        let modeActions = TranscriptDisplayMode.allCases.map { mode in
+            UIAction(
+                title: Self.displayModeTitle(mode),
+                attributes: attributes,
+                state: display.mode == mode ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                var updated = self.display
+                updated.mode = mode
+                self.applyDisplay(updated)
+            }
+        }
+        let topAttributes: UIMenuElement.Attributes =
+            attributes.isEmpty && display.mode == .bilingual && hasLoadedTranslation
+            ? []
+            : .disabled
+        let topToggle = UIAction(
+            title: "Translation on top",
+            attributes: topAttributes,
+            state: display.translationFirst ? .on : .off
+        ) { [weak self] _ in
+            guard let self else { return }
+            var updated = self.display
+            updated.translationFirst.toggle()
+            self.applyDisplay(updated)
+        }
+        return UIMenu(
+            title: "Display",
+            children: modeActions + [UIMenu(options: .displayInline, children: [topToggle])]
+        )
+    }
+
+    private static func displayModeTitle(_ mode: TranscriptDisplayMode) -> String {
+        switch mode {
+        case .original: return "Original"
+        case .bilingual: return "Bilingual"
+        case .translation: return "Translation only"
+        }
+    }
+
+    /// True once a translated row for the shown episode actually exists; the
+    /// order toggle is meaningless (and disabled) without one.
+    private var hasLoadedTranslation: Bool {
+        guard case .ready(.bilingual)? = renderedState else { return false }
+        guard let translationRow else { return false }
+        return !(translationRow.translation ?? "").isEmpty
+    }
+
+    /// Applies a display choice to rendering, the active find query and the
+    /// persisted preference. The underlying document is untouched.
+    private func applyDisplay(_ preferences: TranscriptDisplayPreferences) {
+        guard preferences != display else { return }
+        display = preferences
+        displayStore.save(preferences)
+        lyricsView.setDisplay(preferences)
+        // Re-evaluate immediately: matches may now live in hidden text (or
+        // hidden text may have been the only match).
+        updateFindState()
+        updateCapsule()
     }
 
     private func showToast(_ text: String) {
@@ -1611,7 +1737,10 @@ final class SubtitlesPageViewController: UIViewController {
             episodeTitle: pinned?.title,
             enclosureURL: pinned?.enclosureURL,
             quote: quote,
-            currentLineProvider: { [weak self] in self?.lyricsView.activeLineText },
+            currentLineProvider: { [weak self] in
+                guard let self else { return nil }
+                return self.lineText(self.lyricsView.activeIndex)
+            },
             onJump: { [weak self] milliseconds in
                 self?.handleSheetJump(toMilliseconds: milliseconds)
             }
@@ -1628,9 +1757,37 @@ final class SubtitlesPageViewController: UIViewController {
         else { return }
 
         let mainLRC = LRC.render(rawJSON: subtitleRow.subtitle)
-        var translationLRC: String?
-        if case .ready(.bilingual)? = renderedState {
-            translationLRC = LRC.render(rawJSON: translationRow?.translation)
+        let translationAvailable: Bool = {
+            if case .ready(.bilingual)? = renderedState { return true }
+            return false
+        }()
+        let translationLRC = translationAvailable
+            ? LRC.render(rawJSON: translationRow?.translation)
+            : ""
+        let hasTranslation = !translationLRC.isEmpty
+
+        // The exported body follows the active display mode (and its order),
+        // falling back to the original whenever no translation exists.
+        let primaryLyric: String
+        let secondaryLyric: String?
+        let secondaryLabel: String
+        switch display.mode {
+        case .original:
+            primaryLyric = mainLRC
+            secondaryLyric = nil
+            secondaryLabel = "Translation"
+        case .translation:
+            primaryLyric = hasTranslation ? translationLRC : mainLRC
+            secondaryLyric = nil
+            secondaryLabel = "Translation"
+        case .bilingual where hasTranslation && display.translationFirst:
+            primaryLyric = translationLRC
+            secondaryLyric = mainLRC
+            secondaryLabel = "Original"
+        case .bilingual:
+            primaryLyric = mainLRC
+            secondaryLyric = hasTranslation ? translationLRC : nil
+            secondaryLabel = "Translation"
         }
 
         let subject = ExportText.deriveSubject(
@@ -1639,8 +1796,9 @@ final class SubtitlesPageViewController: UIViewController {
         let text = ExportText.build(
             title: episode.title,
             channelTitle: episode.channelTitle,
-            mainLyric: mainLRC,
-            translationLyric: translationLRC
+            primaryLyric: primaryLyric,
+            secondaryLyric: secondaryLyric,
+            secondaryLabel: secondaryLabel
         )
         let fileName = ExportText.sanitizedFileName(fromSubject: subject)
         let fileURL = FileManager.default.temporaryDirectory
@@ -1676,6 +1834,11 @@ final class SubtitlesPageViewController: UIViewController {
     /// (AnycastAppTests/Subtitles/SubtitlesDemoSmokeTests.swift).
     func activateDemoDocument() {
         demoMode = true
+        // The demo document is a pinned bilingual fixture; ignore (and leave
+        // untouched) the user's persisted display choice so screenshots and
+        // hosted smoke probes stay deterministic.
+        display = TranscriptDisplayPreferences()
+        lyricsView.setDisplay(display)
         loadedURL = "demo://t5"
         subtitleRow = SubtitleRow(
             enclosureUrl: loadedURL,
@@ -1712,6 +1875,11 @@ final class SubtitlesPageViewController: UIViewController {
 
     /// The status capsule's current content id (smoke-test probe).
     var demoCapsuleID: String? { capsule.currentID }
+
+    /// Applies a display choice through the same path as the menu (test hook).
+    func setDisplayForTests(_ preferences: TranscriptDisplayPreferences) {
+        applyDisplay(preferences)
+    }
 
     /// Taps a lyric line as the user would (smoke-test hook).
     func demoTapLine(_ index: Int) { lyricsView.onTapLine?(index) }

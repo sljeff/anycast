@@ -239,7 +239,7 @@ struct PaywallModelTests {
         let standard = PaywallModel(variant: .standard)
         #expect(standard.headline == "Understand any podcast, in any language")
         #expect(standard.contextLine == nil)
-        #expect(PaywallModel.featureLine == "100 AI transcripts a month · bilingual subtitles")
+        #expect(PaywallModel.featureLine == "AI transcripts · bilingual subtitles")
 
         let quota = PaywallModel(variant: .quota(Self.episode))
         #expect(quota.headline == "Keep going with this episode")

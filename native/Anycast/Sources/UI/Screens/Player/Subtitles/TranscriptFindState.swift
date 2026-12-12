@@ -14,14 +14,14 @@ struct TranscriptFindMatch: Equatable {
 }
 
 /// Pure in-page find model for the transcript page: indexes matches across
-/// spoken lines (including translations only when bilingual display is active),
-/// tracks the focused match ("2 of 5"), and steps forward/backward with wrap.
+/// the text the active display mode actually shows, tracks the focused match
+/// ("2 of 5"), and steps forward/backward with wrap.
 struct TranscriptFindState: Equatable {
 
     static let noMatchesMessage = "No matches"
 
     private(set) var query: String = ""
-    private var includeTranslation: Bool = false
+    private(set) var display = TranscriptDisplayPreferences()
     private(set) var matches: [TranscriptFindMatch] = []
     private(set) var selectedMatchIndex: Int = 0
 
@@ -56,13 +56,14 @@ struct TranscriptFindState: Equatable {
         isActive && matches.isEmpty
     }
 
-    /// Rebuilds matches against `lines`. `preferredLineIndex` anchors the
-    /// initial selection when opening from a target timestamp; otherwise an
-    /// already-selected line stays selected if it still matches.
+    /// Rebuilds matches against `lines` for the active display mode.
+    /// `preferredLineIndex` anchors the initial selection when opening from a
+    /// target timestamp; otherwise an already-selected line stays selected if
+    /// it still matches.
     mutating func update(
         lines: [LyricLine],
         query: String,
-        includeTranslation: Bool,
+        display: TranscriptDisplayPreferences,
         preferredLineIndex: Int? = nil
     ) {
         let normalized = TextSearch.normalizedQuery(query)
@@ -75,7 +76,7 @@ struct TranscriptFindState: Equatable {
         let previousLine = selectedLineIndex
 
         self.query = normalized
-        self.includeTranslation = includeTranslation
+        self.display = display
         self.matches.removeAll(keepingCapacity: true)
 
         guard TextSearch.meetsThreshold(normalized) else {
@@ -87,10 +88,9 @@ struct TranscriptFindState: Equatable {
             guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 continue
             }
-            let matchedOriginal = TextSearch.contains(normalized, in: line.text)
-            let matchedTranslation = includeTranslation
-                && (line.translation.map { TextSearch.contains(normalized, in: $0) } ?? false)
-            guard matchedOriginal || matchedTranslation else { continue }
+            let matched = line.searchableTexts(display)
+                .contains { TextSearch.contains(normalized, in: $0) }
+            guard matched else { continue }
             matches.append(TranscriptFindMatch(lineIndex: index))
         }
 
@@ -129,18 +129,34 @@ struct TranscriptFindState: Equatable {
 
     /// Computes UTF-16 highlight ranges directly against `line` at cell
     /// configuration time so no cached `String.Index` can outlive its text.
+    /// Ranges follow the same mode rules as the search: original only,
+    /// both (bilingual), or translation with an original fallback.
     func highlight(forLine lineIndex: Int, line: LyricLine) -> TranscriptLineHighlight? {
         guard isActive,
               let matchIdx = matches.firstIndex(where: { $0.lineIndex == lineIndex })
         else {
             return nil
         }
-        let textRanges = TextSearch.allNSRanges(of: query, in: line.text)
+        let textRanges: [NSRange]
         let translationRanges: [NSRange]
-        if includeTranslation, let translation = line.translation, !translation.isEmpty {
-            translationRanges = TextSearch.allNSRanges(of: query, in: translation)
-        } else {
+        let hasTranslation = line.hasTranslationText && line.translation != nil
+        switch display.mode {
+        case .original:
+            textRanges = TextSearch.allNSRanges(of: query, in: line.text)
             translationRanges = []
+        case .bilingual:
+            textRanges = TextSearch.allNSRanges(of: query, in: line.text)
+            translationRanges = hasTranslation
+                ? TextSearch.allNSRanges(of: query, in: line.translation ?? "")
+                : []
+        case .translation:
+            if hasTranslation {
+                textRanges = []
+                translationRanges = TextSearch.allNSRanges(of: query, in: line.translation ?? "")
+            } else {
+                textRanges = TextSearch.allNSRanges(of: query, in: line.text)
+                translationRanges = []
+            }
         }
         guard !textRanges.isEmpty || !translationRanges.isEmpty else { return nil }
         return TranscriptLineHighlight(

@@ -296,32 +296,62 @@ public final class SubtitlePollController {
     }
 }
 
-// MARK: - Translation polling (states/translation.dart)
+// MARK: - Translation polling (V2 async chunked jobs)
 
-/// The 10 s translation loop over succeeded subtitles:
-/// - skip when no target language; skip same-language subtitles (detected
-///   == target — re-checked each tick like the Dart loop, no network);
-/// - cached translation rows short-circuit to `succeeded`;
-/// - **K9**: failures (HTTP error, thrown transport error, or
-///   `translation: null`) count per URL; after 5 consecutive failures the
-///   URL moves to `failed` and leaves the loop — the old app re-requested
-///   forever with a permanent "Translating subtitles..." bar;
-/// - in-flight dedup so overlapping ticks never double-request.
+/// The translation state machine per succeeded subtitle URL:
+/// - skip when there is no target language, when the local transcript's
+///   `detected` language already is the target (`zh` vs `zh_hant` stay
+///   distinct), or when a local `TranslationRow` for the language exists;
+/// - **phase 1**: `POST /api/v2/translations` once per URL. A `200`
+///   `succeeded` answer either short-circuits a same-language episode (no
+///   redundant row write) or persists the returned segments; a `202`
+///   `queued`/`processing` answer starts **phase 2**;
+/// - **phase 2**: `GET /api/v2/translations/{key}/{language}?fields=full` on
+///   the cadence the server asks for (`poll_after_ms`, 2–4 s for chunked
+///   jobs). The same GET drives the backend's continuation lease, so long
+///   episodes keep translating while this loop polls;
+/// - background failures are silent. 401 pauses the loop without a login
+///   sheet; 403/404/`UNSUPPORTED_LANGUAGE`/`DAILY_BUDGET_EXHAUSTED` end this
+///   URL's language session silently; retryable 429 waits on `Retry-After`;
+///   transport/5xx failures count toward the K9 five-strike cap;
+/// - a target-language switch mid-request discards the old-language response
+///   (no stale row, no state written into the new session);
+/// - `progress` exposes `completed_chunks / total_chunks` for the status pill.
 @MainActor
 @Observable
 public final class TranslationPollController {
 
-    nonisolated public static let pollIntervalMilliseconds: Int64 = 10_000
-    /// K9: consecutive-failure cap before an URL leaves the loop.
+    /// Base tick. The V2 server hands out `poll_after_ms` of 2–4 s for active
+    /// chunked jobs, so the ticker runs at 2 s; each URL defers itself through
+    /// `pendingWaitMs` (clamped to 2–15 s) and idle rounds do no network work.
+    nonisolated public static let pollIntervalMilliseconds: Int64 = 2_000
+    /// K9: consecutive-failure cap before a URL leaves the loop.
     nonisolated public static let failureCap = 5
+    /// Server cadence bounds for `poll_after_ms` / `Retry-After`.
+    nonisolated public static let minimumWaitMilliseconds: Int64 = 2_000
+    nonisolated public static let maximumWaitMilliseconds: Int64 = 15_000
+    /// Fallback cadence when a `queued`/`processing` answer omits
+    /// `poll_after_ms`.
+    nonisolated public static let defaultWaitMilliseconds: Int64 = 2_500
 
     public private(set) var statuses: [String: String] = [:]
+    /// Chunk progress of actively translating URLs (empty for the rest).
+    public private(set) var progress: [String: V2TranslationProgress] = [:]
+
     /// Every write to `statuses` re-renders each screen observing it (the
     /// whole map is one observed property), so a status that did not
     /// change is not written — a retrying translation stays `processing`
     /// across rounds.
     private func setStatus(_ status: String?, for url: String) {
         if statuses[url] != status { statuses[url] = status }
+    }
+
+    /// Same no-op guard for progress: a poll that made no headway must not
+    /// tick every observer.
+    private func setProgress(_ value: V2TranslationProgress?, for url: String) {
+        if progress[url] != value {
+            progress[url] = value
+        }
     }
 
     private let api: APIClient
@@ -333,6 +363,16 @@ public final class TranslationPollController {
     private var timer: (any PollTimer)?
     private var inFlight: Set<String> = []
     private var failureCounts: [String: Int] = [:]
+    /// Per-URL remaining delay (ms) before the next request (server cadence).
+    private var pendingWaitMs: [String: Int64] = [:]
+    /// URLs in phase 2 (a job exists; poll with GET).
+    private var activeJobs: Set<String> = []
+    /// URLs that ended silently for the current language session.
+    private var terminal: Set<String> = []
+    /// Same-language short-circuits; no row write and no re-request this session.
+    private var skippedSameLanguage: Set<String> = []
+    /// Pauses polling silently after an unrecoverable 401.
+    private var pausedForAuth = false
 
     public init(api: APIClient,
                 translations: TranslationRepository,
@@ -351,12 +391,14 @@ public final class TranslationPollController {
     public func start() {
         guard timer == nil else { return }
         timer = timerFactory.periodic(milliseconds: Self.pollIntervalMilliseconds) { [weak self] in
-            await self?.refresh()
+            await self?.timerTick()
         }
     }
 
     public func setActive(_ active: Bool) async {
         if active {
+            pausedForAuth = false
+            pendingWaitMs.removeAll()
             start()
             await refresh()
         } else {
@@ -365,15 +407,37 @@ public final class TranslationPollController {
         }
     }
 
-    /// One round: the Dart `refreshSucceededSubtitles` (snapshot iteration).
+    private func timerTick() async {
+        guard !pausedForAuth else { return }
+        for url in Array(pendingWaitMs.keys) {
+            let next = (pendingWaitMs[url] ?? 0) - Self.pollIntervalMilliseconds
+            if next <= 0 {
+                pendingWaitMs.removeValue(forKey: url)
+            } else {
+                pendingWaitMs[url] = next
+            }
+        }
+        await refresh(respectWait: true)
+    }
+
+    /// One round over every succeeded subtitle that still needs a translation.
+    /// Tests call this directly; the timer path uses `respectWait: true`.
     public func refresh() async {
-        guard !targetLanguage().isEmpty else { return }
+        await refresh(respectWait: false)
+    }
+
+    private func refresh(respectWait: Bool) async {
+        guard !targetLanguage().isEmpty, !pausedForAuth else { return }
         let subtitleStatus = subtitleStatuses()
         for url in subtitleStatus.keys.sorted()
         where subtitleStatus[url] == "succeeded"
             && statuses[url] != "succeeded"
-            && statuses[url] != "failed" {
+            && statuses[url] != "failed"
+            && !terminal.contains(url)
+            && !skippedSameLanguage.contains(url) {
+            if respectWait, (pendingWaitMs[url] ?? 0) > 0 { continue }
             await loadTranslation(url)
+            if pausedForAuth { break }
         }
     }
 
@@ -384,58 +448,255 @@ public final class TranslationPollController {
         let language = targetLanguage()
         guard !language.isEmpty else { return }
 
-        // Same-language (or unknown-language) subtitles are skipped, but
-        // stay eligible — the Dart loop re-checked them every tick.
+        // Same-language (or unknown-language) subtitles are skipped, but stay
+        // eligible — the Dart loop re-checked them every tick. The comparison
+        // is exact, keeping `zh` and `zh_hant` distinct.
         guard let detected = (try? await subtitles.get(byEnclosureURL: url))??.language,
               detected != language
         else { return }
 
         if (try? await translations.get(byEnclosureURL: url, language: language)) != nil {
-            setStatus("succeeded", for: url)
-            failureCounts[url] = 0
+            guard targetLanguage() == language else { return }
+            finish(url)
             return
         }
 
+        guard targetLanguage() == language else { return }
+        if activeJobs.contains(url) {
+            await pollActiveJob(url: url, language: language)
+        } else {
+            await startJob(url: url, language: language)
+        }
+    }
+
+    // MARK: - Phase 1: POST
+
+    private func startJob(url: String, language: String) async {
         setStatus("processing", for: url)
         do {
-            let result = try await api.getTranslation(enclosureURL: url, language: language)
-            guard case .segments(let segments) = result else {
+            let response = try await api.createTranslationV2(
+                enclosureURL: url, language: language
+            )
+            // The user may have switched target language while the request
+            // was in flight; a response for the old language must not touch
+            // the new session's state or write a stale row.
+            guard targetLanguage() == language else { return }
+            await apply(response, url: url, language: language)
+        } catch {
+            guard targetLanguage() == language else { return }
+            registerFailure(url)
+        }
+    }
+
+    // MARK: - Phase 2: GET (also drives the backend continuation lease)
+
+    private func pollActiveJob(url: String, language: String) async {
+        let key = APIClient.episodeKey(forEnclosureURL: url)
+        do {
+            let response = try await api.getTranslationV2(
+                episodeKey: key, language: language, fields: .full
+            )
+            guard targetLanguage() == language else { return }
+            await apply(response, url: url, language: language)
+        } catch {
+            guard targetLanguage() == language else { return }
+            registerFailure(url)
+        }
+    }
+
+    // MARK: - Response handling
+
+    private func apply(
+        _ response: V2TranslationResponse,
+        url: String,
+        language: String
+    ) async {
+        guard targetLanguage() == language else { return }
+        if let error = response.error {
+            handle(error, url: url)
+            return
+        }
+
+        switch response.status {
+        case "succeeded":
+            if response.sameLanguage {
+                // Same-language means "no translation to show": the visual
+                // state is `.mono`, not a succeeded translation row. Marking
+                // it succeeded would strand the pill on "Loading
+                // translation…" (or claim bilingual lines that do not exist)
+                // and trigger a row refetch that can never succeed.
+                skippedSameLanguage.insert(url)
+                clearActive(url)
+                setProgress(nil, for: url)
+                setStatus(nil, for: url)
+                failureCounts[url] = 0
+                return
+            }
+            guard let payload = response.data else {
+                // A succeeded answer without a payload cannot be shown;
+                // treat it like a transient failure so a retry can fix it.
                 registerFailure(url)
                 return
             }
-            try? await translations.insert(TranslationRow(
-                enclosureUrl: url,
-                status: "succeeded",
-                translation: SubtitleSegment.encode(segments),
-                language: language
-            ))
-            setStatus("succeeded", for: url)
-            failureCounts[url] = 0
-        } catch {
+            do {
+                try await translations.insert(TranslationRow(
+                    enclosureUrl: url,
+                    status: "succeeded",
+                    translation: V2TranslationSegment.encode(payload.segments),
+                    language: language
+                ))
+                // The insert is an await too; the language may have changed
+                // while it ran. The written row stays (K15 replaces it), but
+                // it must not leak into the new language session's status map.
+                guard targetLanguage() == language else { return }
+                finish(url)
+            } catch {
+                guard targetLanguage() == language else { return }
+                registerFailure(url)
+            }
+
+        case "queued", "processing":
+            activeJobs.insert(url)
+            setProgress(response.progress, for: url)
+            pendingWaitMs[url] = Self.clampedWait(
+                Int64(response.pollAfterMs ?? Int(Self.defaultWaitMilliseconds))
+            )
+            setStatus("processing", for: url)
+
+        case "missing":
+            // The job disappeared (or was never created). Drop the active
+            // marker so a bounded retry can POST again.
+            clearActive(url)
+            setProgress(nil, for: url)
+            registerFailure(url)
+
+        case "failed":
+            // A failed job row is not re-run by the backend's GET; the next
+            // attempt must be a fresh POST. Keep the active marker cleared,
+            // count the K9 strike, and back off 10 s (unless the strike
+            // already ended the loop) so transient failures do not re-POST
+            // every 2 s tick.
+            clearActive(url)
+            setProgress(nil, for: url)
+            if let jobError = response.jobError, jobError.retryable {
+                registerFailure(url)
+                if statuses[url] != "failed" {
+                    pendingWaitMs[url] = 10_000
+                }
+            } else {
+                failureCounts[url] = nil
+                setStatus("failed", for: url)
+            }
+
+        default:
             registerFailure(url)
         }
+    }
+
+    /// Silent error branch. 401 pauses the whole loop; terminal codes end the
+    /// URL's session without a popup; retryable 429 backs off; everything else
+    /// counts toward the K9 cap.
+    private func handle(_ error: V2Error, url: String) {
+        if error.isUnauthorized {
+            pausedForAuth = true
+            clearActive(url)
+            setProgress(nil, for: url)
+            setStatus(nil, for: url)
+            return
+        }
+
+        if Self.isTerminal(error) {
+            terminal.insert(url)
+            clearActive(url)
+            setProgress(nil, for: url)
+            failureCounts[url] = nil
+            setStatus(nil, for: url)
+            return
+        }
+
+        if error.status == 429, error.retryable {
+            // Respect Retry-After (capped at a minute so a malformed value
+            // cannot stall the loop indefinitely).
+            let seconds = Int64(error.retryAfterSeconds ?? 60)
+            pendingWaitMs[url] = min(max(seconds * 1_000, Self.minimumWaitMilliseconds), 60_000)
+            setStatus("processing", for: url)
+            return
+        }
+
+        registerFailure(url)
+    }
+
+    private static func isTerminal(_ error: V2Error) -> Bool {
+        if error.status == 403 || error.status == 404 || error.status == 400 { return true }
+        if error.status == 429, !error.retryable { return true }
+        switch error.code {
+        case "FORBIDDEN", "TRANSCRIPT_NOT_FOUND", "UNSUPPORTED_LANGUAGE",
+             "DAILY_BUDGET_EXHAUSTED":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func clampedWait(_ milliseconds: Int64) -> Int64 {
+        min(max(milliseconds, minimumWaitMilliseconds), maximumWaitMilliseconds)
+    }
+
+    // MARK: - State bookkeeping
+
+    private func finish(_ url: String) {
+        clearActive(url)
+        setProgress(nil, for: url)
+        setStatus("succeeded", for: url)
+        failureCounts[url] = 0
+    }
+
+    private func clearActive(_ url: String) {
+        activeJobs.remove(url)
+        pendingWaitMs.removeValue(forKey: url)
     }
 
     private func registerFailure(_ url: String) {
         let count = (failureCounts[url] ?? 0) + 1
         failureCounts[url] = count
         if count >= Self.failureCap {
+            clearActive(url)
+            setProgress(nil, for: url)
             setStatus("failed", for: url)
         }
     }
 
-    /// Language switch clears the in-memory map (the Dart
-    /// `setTargetLanguage` reset).
+    /// A successful sign-in un-pauses the loop: clear the silent 401 pause,
+    /// the terminal marks from signed-out 403s, and any server backoff so the
+    /// next round can retry immediately.
+    public func resumeAfterAuthChange() {
+        pausedForAuth = false
+        terminal.removeAll()
+        pendingWaitMs.removeAll()
+    }
+
+    /// Language switch clears every per-URL map (the Dart
+    /// `setTargetLanguage` reset) and lifts the auth pause.
     public func resetForLanguageChange() {
         statuses.removeAll()
+        progress.removeAll()
+        pendingWaitMs.removeAll()
         failureCounts.removeAll()
+        activeJobs.removeAll()
+        terminal.removeAll()
+        skippedSameLanguage.removeAll()
+        pausedForAuth = false
     }
 
     /// Drops the URL's translation state and row. Not called on queue
     /// removal or completion (no K3 cascade: translations are paid for).
     public func remove(url: String) async {
+        clearActive(url)
+        setProgress(nil, for: url)
         setStatus(nil, for: url)
         failureCounts[url] = nil
+        terminal.remove(url)
+        skippedSameLanguage.remove(url)
         try? await translations.delete(byEnclosureURL: url)
     }
 }

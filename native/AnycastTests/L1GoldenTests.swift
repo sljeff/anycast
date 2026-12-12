@@ -728,30 +728,6 @@ struct L1GoldenTests {
         }
     }
 
-    // MARK: - G12 shortlink params
-
-    @Test("G12: shortlink md5 + body bytes")
-    func g12Shortlink() throws {
-        let data = try golden("G12_shortlink_params.json")
-        #expect(data["timeout_seconds"] as! Int == 3)
-        #expect(data["retry_max_attempts"] as! Int == 3)
-
-        for caseValue in data["cases"] as! [[String: Any]] {
-            let url = caseValue["url"] as! String
-            let md5 = caseValue["md5"] as! String
-            let bodyJSON = caseValue["body_json"] as! String
-
-            #expect(Shortlink.md5Hex(of: url) == md5)
-            #expect((Shortlink.md5Hex(of: url) as String).count == caseValue["md5_len"] as! Int)
-            #expect(Shortlink.requestBody(for: url) == bodyJSON)
-        }
-
-        // Response mapping: status≠200 or malformed → nil (degrade path).
-        #expect(Shortlink.shortURL(fromResponseBody: #"{"status":200,"key":"ab12cd"}"#) == "https://s.kindjeff.com/ab12cd")
-        #expect(Shortlink.shortURL(fromResponseBody: #"{"status":500,"key":"x"}"#) == nil)
-        #expect(Shortlink.shortURL(fromResponseBody: "not json") == nil)
-    }
-
     // MARK: - G13 chat history
 
     @Test("G13: chat history construction quirk")
