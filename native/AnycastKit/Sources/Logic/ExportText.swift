@@ -58,11 +58,30 @@ public enum ExportText {
         mainLyric: String,
         translationLyric: String?
     ) -> String {
+        build(
+            title: title,
+            channelTitle: channelTitle,
+            primaryLyric: mainLyric,
+            secondaryLyric: translationLyric,
+            secondaryLabel: "Translation"
+        )
+    }
+
+    /// Display-mode aware variant: the transcript's active mode decides which
+    /// LRC body is primary and whether a labelled secondary block follows
+    /// (`Translation on top` swaps them, Translation only drops the original).
+    public static func build(
+        title: String?,
+        channelTitle: String?,
+        primaryLyric: String,
+        secondaryLyric: String?,
+        secondaryLabel: String
+    ) -> String {
         let subject = deriveSubject(title: title, channelTitle: channelTitle)
         var buffer = "# \(subject)\n\n---\n\n"
-        buffer += mainLyric + "\n"
-        if let translationLyric, !translationLyric.isEmpty {
-            buffer += "\n--- Translation ---\n\n" + translationLyric + "\n"
+        buffer += primaryLyric + "\n"
+        if let secondaryLyric, !secondaryLyric.isEmpty {
+            buffer += "\n--- \(secondaryLabel) ---\n\n" + secondaryLyric + "\n"
         }
         return buffer
     }

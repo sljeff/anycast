@@ -187,7 +187,7 @@ struct TranscriptSearchAndBrowseTests {
             )
         }
         var find = TranscriptFindState()
-        find.update(lines: longLines, query: "配方", includeTranslation: true)
+        find.update(lines: longLines, query: "配方", display: TranscriptDisplayPreferences(mode: .bilingual))
         lyrics.updateDocument(lines: longLines, positionMilliseconds: 0, findState: find)
         window.layoutIfNeeded()
         #expect(find.matches.count == longLines.count)
@@ -210,7 +210,7 @@ struct TranscriptSearchAndBrowseTests {
         #expect(recomputed?.translationRanges == [NSRange(location: 1, length: 2)])
 
         // 3. Recomputing `find` before `updateDocument(..., findState:)` updates highlights cleanly in one pass.
-        find.update(lines: shorterLines, query: "配方", includeTranslation: true)
+        find.update(lines: shorterLines, query: "配方", display: TranscriptDisplayPreferences(mode: .bilingual))
         lyrics.updateDocument(lines: shorterLines, positionMilliseconds: 0, findState: find)
         window.layoutIfNeeded()
         #expect(find.matches.map(\.lineIndex) == [1])
@@ -410,7 +410,7 @@ struct TranscriptSearchAndBrowseTests {
         var state = TranscriptFindState()
 
         // 1. English query matches original lines [2, 3] regardless of bilingual toggle.
-        state.update(lines: lines, query: "recipe", includeTranslation: false)
+        state.update(lines: lines, query: "recipe", display: TranscriptDisplayPreferences(mode: .original))
         #expect(state.isActive)
         #expect(state.matches.map(\.lineIndex) == [2, 3])
         #expect(state.countText == "1 of 2")
@@ -428,28 +428,28 @@ struct TranscriptSearchAndBrowseTests {
         #expect(state.stepPrevious() == 3)
         #expect(state.countText == "2 of 2")
 
-        // 2. Chinese query matches translations [2, 3, 4] ONLY when includeTranslation is true.
-        state.update(lines: lines, query: "配方", includeTranslation: true, preferredLineIndex: 3)
+        // 2. Chinese query matches translations [2, 3, 4] ONLY in Bilingual/Translation modes.
+        state.update(lines: lines, query: "配方", display: TranscriptDisplayPreferences(mode: .bilingual), preferredLineIndex: 3)
         #expect(state.matches.map(\.lineIndex) == [2, 3, 4])
         #expect(state.selectedLineIndex == 3)
         #expect(state.countText == "2 of 3")
         #expect(state.accessibilityCountText == "Match 2 of 3")
 
         // Turning bilingual display OFF excludes translation-only matches.
-        state.update(lines: lines, query: "配方", includeTranslation: false)
+        state.update(lines: lines, query: "配方", display: TranscriptDisplayPreferences(mode: .original))
         #expect(state.matches.isEmpty)
         #expect(state.countText == nil)
         #expect(state.accessibilityCountText == nil)
         #expect(state.showsNoMatches)
 
         // Below-threshold single Latin letter is inactive (neither count nor empty message).
-        state.update(lines: lines, query: "r", includeTranslation: true)
+        state.update(lines: lines, query: "r", display: TranscriptDisplayPreferences(mode: .bilingual))
         #expect(!state.isActive)
         #expect(state.countText == nil)
         #expect(!state.showsNoMatches)
 
-        // Whitespace-only query normalizes to empty initial state, and clear() resets includeTranslation too.
-        state.update(lines: lines, query: "   \n\t ", includeTranslation: true)
+        // Whitespace-only query normalizes to empty initial state, and clear() resets the display too.
+        state.update(lines: lines, query: "   \n\t ", display: TranscriptDisplayPreferences(mode: .bilingual))
         #expect(state == TranscriptFindState())
         #expect(state.query.isEmpty)
     }
@@ -481,7 +481,7 @@ struct TranscriptSearchAndBrowseTests {
 
         var find = TranscriptFindState()
         for query in ["re", "recipe", "配方", "notebook", ""] {
-            find.update(lines: lines, query: query, includeTranslation: true)
+            find.update(lines: lines, query: query, display: TranscriptDisplayPreferences(mode: .bilingual))
             lyrics.setFindState(find)
             window.layoutIfNeeded()
             #expect(allItemFrames() == baselineFrames, "frames reflowed for query '\(query)'")
@@ -492,10 +492,6 @@ struct TranscriptSearchAndBrowseTests {
     @Test("Pre-filled browse query, No matches copy, single-seek adopt arg, and Finding 5 state resets")
     func prefilledFindResetsAndLifecycle() async throws {
         guard let context = await Self.liveUIContext() else { return }
-        let savedTranslationPref = SubtitlesPageViewController.showsTranslation
-        SubtitlesPageViewController.showsTranslation = true
-        defer { SubtitlesPageViewController.showsTranslation = savedTranslationPref }
-
         let page = SubtitlesPageViewController(context: context)
         var adoptedStartMilliseconds: [Int?] = []
         let target = TranscriptBrowseTarget(
@@ -545,8 +541,6 @@ struct TranscriptSearchAndBrowseTests {
         // 4. `pendingBrowseLaunch` was cleared after anchoring: resuming follow stays following across reloads.
         page.demoLyricsView.returnToNow()
         #expect(page.demoLyricsView.isFollowing)
-        SubtitlesPageViewController.showsTranslation.toggle()
-        SubtitlesPageViewController.showsTranslation.toggle()
         page.openFindBar(focus: true)
         #expect(field.isFirstResponder)
         // Disappear dismisses keyboard (Finding 5).

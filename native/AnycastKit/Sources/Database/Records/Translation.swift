@@ -29,4 +29,14 @@ public struct TranslationRow: Codable, Sendable, Equatable, FetchableRecord, Per
         else { return nil }
         return try? JSONDecoder().decode([SubtitleSegment].self, from: data)
     }
+
+    /// The V2 translation segments, including each line's `segment_id`.
+    /// Legacy V1 rows (no `id`) still decode because the field is optional;
+    /// `segments` keeps decoding both shapes for LRC/export callers.
+    public var v2Segments: [V2TranslationSegment]? {
+        guard let translation, !translation.isEmpty, translation != "null",
+              let data = translation.data(using: .utf8)
+        else { return nil }
+        return try? JSONDecoder().decode([V2TranslationSegment].self, from: data)
+    }
 }

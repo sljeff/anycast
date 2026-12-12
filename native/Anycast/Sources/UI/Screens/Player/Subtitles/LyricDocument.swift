@@ -75,7 +75,34 @@ enum LyricDocument {
     /// Modal word-level timing spans when `payload.granularity == .word` and
     /// aligning translations by the same exact-ms LRC floor key.
     static func build(from payload: V2TranscriptPayload, translationLRC: String?) -> [LyricLine] {
-        let translationMap = extractTranslationMap(translationLRC)
+        build(from: payload, translationSegments: nil, fallbackTranslationLRC: translationLRC)
+    }
+
+    /// Builds lyric lines from a V2 transcript with exact `segment_id`
+    /// alignment: a translation line is matched to its transcript segment by
+    /// id first, so drifting timestamps between the two payloads cannot
+    /// misalign a bilingual pair. Timestamp matching (V2 translation segments
+    /// or a legacy LRC string) is the fallback for legacy rows without ids.
+    /// Word timings and segment ends are always taken from the transcript
+    /// payload and never replaced by translation data.
+    static func build(
+        from payload: V2TranscriptPayload,
+        translationSegments: [V2TranslationSegment]?,
+        fallbackTranslationLRC: String? = nil
+    ) -> [LyricLine] {
+        var translationById: [Int: String] = [:]
+        var translationByTimestamp: [Int: String] = extractTranslationMap(fallbackTranslationLRC)
+        if let translationSegments {
+            for segment in translationSegments {
+                guard let text = Self.translationText(segment.text) else { continue }
+                if let id = segment.id {
+                    translationById[id] = text
+                }
+                // V2 segments win over a legacy LRC fallback at the same stamp.
+                translationByTimestamp[floorMilliseconds(segment.start)] = text
+            }
+        }
+
         // Sort segments stably by start time upfront so each content line stays
         // ahead of its end spacer even when timestamps tie.
         let orderedSegments = payload.segments.enumerated().sorted { lhs, rhs in
@@ -98,11 +125,19 @@ enum LyricDocument {
             } else {
                 mappedWords = nil
             }
+            let alignedTranslation: String?
+            if text.isEmpty {
+                alignedTranslation = nil
+            } else if let id = segment.id, let byId = translationById[id] {
+                alignedTranslation = byId
+            } else {
+                alignedTranslation = translationByTimestamp[startMs]
+            }
             lines.append(LyricLine(
                 startMilliseconds: startMs,
                 endMilliseconds: endMs,
                 text: text,
-                translation: text.isEmpty ? nil : translationMap[startMs],
+                translation: alignedTranslation,
                 words: mappedWords
             ))
             // Keep a blank spacer after the segment only when there is a real
@@ -120,6 +155,14 @@ enum LyricDocument {
             }
         }
         return lines
+    }
+
+    /// `""` and `"//"` translations are treated as absent (`//` marks a
+    /// deliberately skipped line in the LRC contract).
+    private static func translationText(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "//" else { return nil }
+        return raw
     }
 
     /// Computes how many `Character`s of `line.text` have been spoken at
@@ -260,17 +303,32 @@ enum LyricDocument {
     }
 
     /// Plain text of the transcript for "Copy transcript": blank spacer
-    /// lines dropped, each line's translation (when present) on the line
-    /// below it, and a blank line between bilingual pairs.
-    static func plainText(lines: [LyricLine]) -> String {
-        let entries = lines.compactMap { line -> String? in
+    /// lines dropped, and each line rendered in the active display mode.
+    /// Missing translations always fall back to the original text, so a mono
+    /// transcript or translation only on a subset of lines never produces a
+    /// blank row.
+    static func plainText(
+        lines: [LyricLine],
+        display: TranscriptDisplayPreferences = TranscriptDisplayPreferences()
+    ) -> String {
+        let rendered = lines.compactMap { line -> String? in
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            guard let translation = line.translation, !translation.isEmpty else { return text }
-            return "\(text)\n\(translation)"
+            if text.isEmpty { return nil }
+            guard line.hasTranslationText, let translation = line.translation else {
+                return text
+            }
+            switch display.mode {
+            case .original:
+                return text
+            case .translation:
+                return translation
+            case .bilingual:
+                return display.translationFirst ? "\(translation)\n\(text)" : "\(text)\n\(translation)"
+            }
         }
-        let hasTranslation = lines.contains { !($0.translation ?? "").isEmpty }
-        return entries.joined(separator: hasTranslation ? "\n\n" : "\n")
+        let hasTranslation = display.mode != .original
+            && lines.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.hasTranslationText }
+        return rendered.joined(separator: hasTranslation ? "\n\n" : "\n")
     }
 
     // MARK: - Parsing internals (Dart LrcParser)

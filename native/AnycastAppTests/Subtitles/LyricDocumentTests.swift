@@ -233,4 +233,84 @@ struct LyricDocumentTests {
         #expect(lines[2].startMilliseconds == 3_000 && lines[2].text == "Later")
         #expect(lines[3].startMilliseconds == 3_000 && lines[3].text == "")
     }
+
+    // MARK: - V2 translation segment_id alignment
+
+    @Test("V2 translations align by segment_id even when timestamps drift")
+    func v2TranslationAlignsByID() {
+        let payload = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .word,
+            detectedLanguage: "en",
+            duration: 8.0,
+            segments: [
+                V2TranscriptSegment(
+                    id: 10, start: 0.0, end: 2.0, text: "Hello world",
+                    words: [
+                        V2TranscriptWord(w: "Hello", s: 0.2, e: 0.8),
+                        V2TranscriptWord(w: "world", s: 1.0, e: 1.8),
+                    ]
+                ),
+                V2TranscriptSegment(id: 11, start: 4.0, end: 6.5, text: "Second line"),
+            ]
+        )
+        // Deliberately drifting timestamps (no exact-ms match for line 2) and
+        // reverse order: only the ids are authoritative.
+        let translations = [
+            V2TranslationSegment(id: 11, start: 4.250, end: 6.500, text: "第二行"),
+            V2TranslationSegment(id: 10, start: 0.125, end: 2.000, text: "你好世界"),
+        ]
+        let lines = LyricDocument.build(from: payload, translationSegments: translations)
+
+        #expect(lines[0].text == "Hello world")
+        #expect(lines[0].translation == "你好世界")
+        #expect(lines[0].endMilliseconds == 2_000, "segment end is never replaced by translation data")
+        #expect(lines[0].words?.count == 2, "word timings survive translation alignment")
+
+        let second = lines.first { $0.text == "Second line" }
+        #expect(second?.translation == "第二行")
+        #expect(second?.endMilliseconds == 6_500)
+    }
+
+    @Test("An unmatched id or a legacy row falls back to exact-ms translation alignment")
+    func v2TranslationTimestampFallback() {
+        let payload = V2TranscriptPayload(
+            engine: "cohere-transcribe-2.0",
+            granularity: .line,
+            detectedLanguage: "en",
+            duration: 4.0,
+            segments: [
+                V2TranscriptSegment(id: 7, start: 0.0, end: 4.0, text: "Line A"),
+                V2TranscriptSegment(id: nil, start: 4.0, end: 8.0, text: "Line B"),
+            ]
+        )
+
+        // id 7 has no matching translation → fall back to its timestamp; the
+        // id-less segment always uses the timestamp.
+        let translations = [
+            V2TranslationSegment(id: 99, start: 0.0, end: 4.0, text: "甲"),
+            V2TranslationSegment(id: nil, start: 4.0, end: 8.0, text: "乙"),
+        ]
+        let lines = LyricDocument.build(from: payload, translationSegments: translations)
+        #expect(lines.first { $0.text == "Line A" }?.translation == "甲")
+        #expect(lines.first { $0.text == "Line B" }?.translation == "乙")
+
+        // Legacy LRC only — the old exact-ms behavior is unchanged.
+        let legacy = LyricDocument.build(
+            from: payload,
+            translationLRC: "[00:00.000]甲\n[00:04.000]乙\n"
+        )
+        #expect(legacy.first { $0.text == "Line A" }?.translation == "甲")
+        #expect(legacy.first { $0.text == "Line B" }?.translation == "乙")
+
+        // "//" and blank translations are treated as absent.
+        let filtered = LyricDocument.build(
+            from: payload,
+            translationSegments: [
+                V2TranslationSegment(id: 7, start: 0.0, end: 4.0, text: "//"),
+                V2TranslationSegment(id: nil, start: 4.0, end: 8.0, text: "   "),
+            ]
+        )
+        #expect(filtered.allSatisfy { $0.translation == nil })
+    }
 }
