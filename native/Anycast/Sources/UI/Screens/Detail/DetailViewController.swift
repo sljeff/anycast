@@ -747,9 +747,13 @@ final class DetailViewController: UIViewController {
 
         // Show-notes pipeline wiring. The document arrives pre-styled from
         // ShowNotesStore (ShowNotesStyle owns fonts/colors), so the view
-        // gets no manual typography here. Links keep the system default
-        // action. Images zoom above whatever sheet stack is live; weak self
-        // breaks the view-owns-closure-owns-self cycle.
+        // gets no manual typography here. Timestamp links (`anycast-seek:`)
+        // start playback at that position; regular links route through the
+        // shared htmlRenderer. Images zoom above whatever sheet stack is live;
+        // weak self breaks the view-owns-closure-owns-self cycle.
+        descriptionTextView.onLinkTap = { [weak self] url in
+            self?.openLink(url)
+        }
         descriptionTextView.presentImage = { [weak self] image, thumbnail in
             guard let self else { return }
             ZoomingImageViewController.present(
@@ -1253,10 +1257,11 @@ final class DetailViewController: UIViewController {
         // normalizer collapses ALL whitespace, which would fuse a plain
         // multi-line description into one paragraph.
         if case .text(let plain) = HtmlText.displayPayload(for: html) {
+            let attributed = ShowNotesStore.shared.attributedFallback(
+                plain: DisplayText.plainText(fromHTML: plain), style: ShowNotesStyle(), traits: traits
+            )
             descriptionTextView.setDocument(
-                ShowNotesStore.shared.attributedFallback(
-                    plain: DisplayText.plainText(fromHTML: plain), style: ShowNotesStyle(), traits: traits
-                ),
+                EpisodeChapters.linkingTimestamps(in: attributed),
                 imageLoader: KingfisherShowNotesImageLoader.shared
             )
             return
@@ -1275,8 +1280,49 @@ final class DetailViewController: UIViewController {
             // A newer render (trait change) superseded this one: drop it.
             guard self.renderedNotesSignature == signature else { return }
             self.descriptionTextView.setDocument(
-                attributed, imageLoader: KingfisherShowNotesImageLoader.shared
+                EpisodeChapters.linkingTimestamps(in: attributed),
+                imageLoader: KingfisherShowNotesImageLoader.shared
             )
+        }
+    }
+
+    private func openLink(_ url: URL) {
+        if let target = EpisodeChapters.seekTarget(of: url) {
+            jump(to: target)
+        } else {
+            // Every Detail presenter builds its renderer without a link
+            // handler; the player's shared renderer owns the in-app Safari
+            // presentation for show-notes links everywhere.
+            HTMLContentRenderer.playerShared.onLinkTap?(url)
+        }
+    }
+
+    private func jump(to milliseconds: Int) {
+        guard let context = transcript?.context else { return }
+        let position = Int64(max(0, milliseconds))
+        let episode = self.episode
+        Task {
+            if context.playback.currentEpisode?.enclosureUrl == episode.enclosureURL {
+                await context.playback.seek(position)
+                return
+            }
+            let playlistId = ChannelPlaylistLogic.defaultPlaylistID
+            var row = PlaylistEpisodeRow(
+                title: episode.title,
+                description: episode.descriptionHTML,
+                enclosureUrl: episode.enclosureURL,
+                imageUrl: episode.imageURL,
+                channelTitle: episode.channelTitle,
+                rssFeedUrl: episode.rssFeedURL,
+                playlistId: playlistId
+            )
+            let repository = context.database.playlistRepository()
+            try? await repository.insertOrUpdateByIndex(row, playlistId: playlistId, index: 0)
+            if let stored = try? await repository.episode(byEnclosureURL: episode.enclosureURL) {
+                row = stored
+            }
+            row.playedDuration = position
+            await context.playback.playByEpisode(row)
         }
     }
 

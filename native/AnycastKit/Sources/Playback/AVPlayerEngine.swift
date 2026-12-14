@@ -17,6 +17,7 @@ public final class AVPlayerEngine: PlaybackEngine {
 
     private let player = AVPlayer()
     private var desiredSpeed: Float = 1.0
+    private var pendingSeek: (id: UUID, milliseconds: Int64)?
     // Observer tokens: removed from a nonisolated deinit (the underlying
     // AVPlayer/NSNotificationCenter APIs are documented thread-safe).
     nonisolated(unsafe) private var timeObserver: Any?
@@ -29,10 +30,10 @@ public final class AVPlayerEngine: PlaybackEngine {
         let observer = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] time in
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.emitTick(at: time)
+                self.emitTick(at: self.player.currentTime())
             }
         }
         self.timeObserver = observer
@@ -45,6 +46,7 @@ public final class AVPlayerEngine: PlaybackEngine {
         rateObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard let self else { return }
+                guard player.currentItem?.status != .failed else { return }
                 let status = player.timeControlStatus
                 self.events?(.playingChanged(status != .paused))
                 self.events?(.bufferingChanged(status == .waitingToPlayAtSpecifiedRate))
@@ -99,6 +101,7 @@ public final class AVPlayerEngine: PlaybackEngine {
     public var desiredSpeedValue: Float { desiredSpeed }
 
     public var positionMilliseconds: Int64 {
+        if let pendingSeek { return pendingSeek.milliseconds }
         let seconds = player.currentTime().seconds
         guard seconds.isFinite, seconds >= 0 else { return 0 }
         return Int64((seconds * 1000).rounded())
@@ -121,18 +124,20 @@ public final class AVPlayerEngine: PlaybackEngine {
     public func load(url: URL, initialPositionMilliseconds: Int64) {
         let item = AVPlayerItem(url: url)
         item.audioTimePitchAlgorithm = .timeDomain
+        pendingSeek = nil
         player.replaceCurrentItem(with: item)
         events?(.loadingChanged(true))
 
         if initialPositionMilliseconds > 0 {
-            let target = CMTime(value: CMTimeValue(initialPositionMilliseconds), timescale: 1000)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            seek(toMilliseconds: initialPositionMilliseconds)
         }
 
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === item else { return }
                 switch item.status {
+                case .unknown:
+                    break
                 case .readyToPlay:
                     self.events?(.loadingChanged(false))
                 case .failed:
@@ -141,7 +146,6 @@ public final class AVPlayerEngine: PlaybackEngine {
                     // must be cleared explicitly — otherwise the UI spins
                     // forever on a track that will never play (just_audio
                     // lands in ProcessingState.idle on error).
-                    self.events?(.loadingChanged(false))
                     self.events?(.failed(item.error?.localizedDescription ?? "load failed"))
                 @unknown default:
                     break
@@ -166,12 +170,20 @@ public final class AVPlayerEngine: PlaybackEngine {
         // The item-scoped status observation must not outlive its item.
         statusObservation?.invalidate()
         statusObservation = nil
+        pendingSeek = nil
         player.replaceCurrentItem(with: nil)
     }
 
     public func seek(toMilliseconds: Int64) {
         let target = CMTime(value: CMTimeValue(max(0, toMilliseconds)), timescale: 1000)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        let identifier = UUID()
+        pendingSeek = (identifier, max(0, toMilliseconds))
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.pendingSeek?.id == identifier else { return }
+                self.pendingSeek = nil
+            }
+        }
     }
 
     public func setDesiredSpeed(_ speed: Float) {
@@ -184,6 +196,7 @@ public final class AVPlayerEngine: PlaybackEngine {
 
     private func emitTick(at time: CMTime) {
         // CMTime is NaN/indefinite before an item's timeline exists.
+        guard pendingSeek == nil, player.currentItem?.status == .readyToPlay else { return }
         let seconds = time.seconds
         guard seconds.isFinite, seconds >= 0 else { return }
         let position = Int64((seconds * 1000).rounded())

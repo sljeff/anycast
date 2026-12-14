@@ -180,6 +180,15 @@ public struct CacheMetaDatabase: Sendable {
     }
 
     @concurrent
+    func delete(url: String, matching fileName: String) async {
+        guard let queue else { return }
+        _ = try? await queue.write { database in
+            try database.execute(sql: "DELETE FROM cacheObject WHERE url = ? AND relativePath = ?",
+                                 arguments: [url, fileName])
+        }
+    }
+
+    @concurrent
     public func delete(_id: Int64) async {
         guard let queue else { return }
         _ = try? await queue.write { db in

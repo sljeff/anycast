@@ -95,6 +95,122 @@ struct CacheStoreTests {
         return ServingProtocol.Stub(headers: headers, body: mp3Bytes)
     }
 
+    @Test("A new download has a distinct immutable file identity, while 304 preserves it")
+    func redownloadIdentity() async throws {
+        let (store, directory, meta, _) = await makeStore()
+        defer { SandboxCleanup.remove(directory, closing: [meta.queue]) }
+        let url = "https://cdn.example.com/identity.mp3"
+        ServingProtocol.reset([url: stubAudio(contentType: "audio/mpeg", etag: "old")])
+        let original = try await store.startDownload(url: url).value
+        let identity = try #require(await store.cachedAudioFile(for: url))
+        ServingProtocol.reset([url: stubAudio(contentType: "audio/mpeg", etag: "new")])
+        let replacement = try await store.startDownload(url: url).value
+        #expect(original != replacement)
+        #expect(await store.cachedAudioFile(for: url) != identity)
+        #expect(identity.isCurrent == false)
+        #expect(FileManager.default.fileExists(atPath: original.path) == false)
+        let replacementIdentity = await store.cachedAudioFile(for: url)
+        var unchanged = stubAudio(contentType: "audio/mpeg")
+        unchanged.status = 304
+        ServingProtocol.reset([url: unchanged])
+        #expect(try await store.startDownload(url: url).value == replacement)
+        #expect(await store.cachedAudioFile(for: url) == replacementIdentity)
+        await store.selectPlayback(url: url)
+        #expect(try await store.startDownload(url: url).value == replacement)
+        await store.remove(url: url)
+        #expect(await store.cachedAudioFile(for: url) == nil)
+    }
+
+    @Test("Partial, empty and mismatched replacements preserve the existing complete download")
+    func incompleteDownloadsPreserveCache() async throws {
+        let (store, directory, meta, _) = await makeStore()
+        defer { SandboxCleanup.remove(directory, closing: [meta.queue]) }
+        let url = "https://cdn.example.com/complete.mp3"
+        ServingProtocol.reset([url: stubAudio(contentType: "audio/mpeg", etag: "complete")])
+        let original = try await store.startDownload(url: url).value
+        let originalIdentity = try #require(await store.cachedAudioFile(for: url))
+        let originalRow = await meta.entry(forURL: url)
+        var partial = stubAudio(contentType: "audio/mpeg")
+        partial.status = 206
+        partial.headers["Content-Range"] = "bytes 0-2047/10000"
+        var rangeOnSuccess = stubAudio(contentType: "audio/mpeg")
+        rangeOnSuccess.headers["Content-Range"] = "bytes 0-2047/10000"
+        var rangeOnRevalidation = rangeOnSuccess
+        rangeOnRevalidation.status = 304
+        var tooLong = stubAudio(contentType: "audio/mpeg")
+        tooLong.headers["Content-Length"] = "10000"
+        var tooShort = stubAudio(contentType: "audio/mpeg")
+        tooShort.headers["Content-Length"] = "2"
+        var empty = stubAudio(contentType: "audio/mpeg")
+        empty.body = Data()
+        var noContent = empty
+        noContent.status = 204
+        for invalid in [partial, rangeOnSuccess, rangeOnRevalidation, tooLong, tooShort, empty, noContent] {
+            ServingProtocol.reset([url: invalid])
+            await #expect(throws: (any Error).self) { try await store.startDownload(url: url).value }
+            #expect(await store.cachedAudioFile(for: url) == originalIdentity)
+            #expect(try Data(contentsOf: original) == mp3Bytes)
+            #expect(await meta.entry(forURL: url)?.relativePath == originalRow?.relativePath)
+        }
+    }
+
+    @Test("304 cannot revive truncated or empty files, while legacy unknown-length files remain readable")
+    func cachedLengthValidation() async throws {
+        let (store, directory, meta, _) = await makeStore()
+        defer { SandboxCleanup.remove(directory, closing: [meta.queue]) }
+        let url = "https://cdn.example.com/revalidate.mp3"
+        ServingProtocol.reset([url: stubAudio(contentType: "audio/mpeg", etag: "complete")])
+        let original = try await store.startDownload(url: url).value
+        let validRow = try #require(await meta.entry(forURL: url))
+        for replacement in [Data(), Data(repeating: 7, count: 1000)] {
+            try replacement.write(to: original)
+            #expect(await store.cachedFile(for: url) == nil)
+            #expect(await store.cachedAudioFile(for: url) == nil)
+            #expect(await store.cachedURLs().contains(url) == false)
+            var notModified = stubAudio(contentType: "audio/mpeg")
+            notModified.status = 304
+            ServingProtocol.reset([url: notModified])
+            await #expect(throws: (any Error).self) { try await store.startDownload(url: url).value }
+            #expect(ServingProtocol.requests().last?.value(forHTTPHeaderField: "If-None-Match") == nil)
+            #expect(await meta.entry(forURL: url)?.length == validRow.length)
+        }
+        try mp3Bytes.write(to: original)
+        var unknownRow = validRow
+        unknownRow.length = nil
+        await meta.upsert(row: unknownRow)
+        #expect(await store.cachedAudioFile(for: url)?.url == original)
+    }
+
+    @Test("Complete response validation rejects partial/mismatched lengths but tolerates gzip-encoded CDNs")
+    func responseLengthValidation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("body")
+        try mp3Bytes.write(to: file)
+        let url = URL(string: "https://example.test/audio.mp3")!
+        let partial = try #require(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: nil))
+        #expect(throws: EpisodeCacheStore.DownloadError.httpStatus(206)) {
+            try EpisodeCacheStore.validateDownload(response: partial, file: file)
+        }
+        let ranged = try #require(HTTPURLResponse(url: url, statusCode: 304, httpVersion: "HTTP/1.1",
+                                                  headerFields: ["Content-Range": "bytes 0-2047/10000"]))
+        #expect(throws: EpisodeCacheStore.DownloadError.storageFailure) {
+            try EpisodeCacheStore.validateDownload(response: ranged, file: file)
+        }
+        for value in ["0", "-1", "2048, 2048", "invalid", "999999999999999999999999"] {
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                       headerFields: ["Content-Length": value]))
+            #expect(throws: (any Error).self) { try EpisodeCacheStore.validateDownload(response: response, file: file) }
+        }
+        let encoded = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                   headerFields: ["Content-Encoding": "gzip", "Content-Length": "512"]))
+        #expect(try EpisodeCacheStore.validateDownload(response: encoded, file: file) == 2048)
+        let complete = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                   headerFields: ["Content-Length": "2048"]))
+        #expect(try EpisodeCacheStore.validateDownload(response: complete, file: file) == 2048)
+    }
+
     // MARK: - Naming / row semantics
 
     @Test("download stores a UUIDv1-named file with the mime extension and indexes it (key = url)")

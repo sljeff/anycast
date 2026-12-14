@@ -1,11 +1,11 @@
 import UIKit
 import ChatLayout
 
-/// Plain-text message on the player's always-dark palette: the listener's
-/// messages sit in a quiet filled bubble, the assistant's replies read as
-/// plain text on the sheet, with a "▶ 12:40" button under it for each moment
-/// the reply cites (tap to play from there). A message that failed to send
-/// is dimmed and carries an inline "Not sent · Tap to resend" button under it.
+/// Chat message view on the player's always-dark palette: the listener's
+/// messages sit in a quiet filled bubble, while the assistant's replies render
+/// Markdown directly on the sheet with inline tappable timestamps. A message
+/// that failed to send is dimmed and carries an inline "Not sent · Tap to
+/// resend" button under it.
 final class ChatBubbleView: UIView {
 
     private enum Metrics {
@@ -18,11 +18,6 @@ final class ChatBubbleView: UIView {
         /// Cap on the bubble width as a fraction of the list width
         /// (ChatLayout example's Constants.maxWidth role).
         static let maxBubbleWidthFraction: CGFloat = 0.75
-        /// At most this many jump buttons under one reply.
-        static let maxJumps = 3
-        static let jumpHeight: CGFloat = 44
-        static let jumpSpacing: CGFloat = 8
-        static let jumpTopGap: CGFloat = 8
     }
 
     /// Fill of the listener's bubble (playerText at ~12%).
@@ -30,15 +25,14 @@ final class ChatBubbleView: UIView {
 
     /// Called when the failed-message button is tapped.
     var onResend: (() -> Void)?
-    /// Called with the cited moment (milliseconds) when a jump button is tapped.
+    /// Called with the cited moment (milliseconds) when an inline timestamp is tapped.
     var onJump: ((Int) -> Void)?
 
     /// The filled rounded bubble (clear for assistant replies).
     let bubble = UIView()
-    private let textLabel = UILabel()
+    private let textView = ChatMessageTextView()
     private let streamStatusLabel = UILabel()
     private let resendButton = UIButton(type: .system)
-    private let jumpRow = UIStackView()
     private let stack = UIStackView()
     private var bubbleWidthConstraint: NSLayoutConstraint?
     private var viewportWidth: CGFloat = 320
@@ -60,20 +54,22 @@ final class ChatBubbleView: UIView {
         bubble.layer.cornerRadius = Metrics.bubbleRadius
         bubble.layer.cornerCurve = .continuous
 
-        textLabel.numberOfLines = 0
-        // Word wrapping still breaks a token wider than the line (AI replies
-        // quote URLs) per character, so the width cap always wins and the
-        // bubble never overflows the list.
-        textLabel.lineBreakMode = .byWordWrapping
-        textLabel.textColor = Theme.playerText
-        textLabel.font = TypographyV2.body.font()
-        textLabel.adjustsFontForContentSizeCategory = true
-        textLabel.setContentHuggingPriority(.required, for: .horizontal)
-        textLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        textLabel.translatesAutoresizingMaskIntoConstraints = false
-        bubble.addSubview(textLabel)
-        bubble.isAccessibilityElement = true
-        bubble.accessibilityTraits = .staticText
+        textView.isEditable = false
+        textView.isScrollEnabled = false
+        textView.isSelectable = true
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.textContainer.lineFragmentPadding = 0
+        textView.textContainer.lineBreakMode = .byWordWrapping
+        textView.adjustsFontForContentSizeCategory = true
+        textView.linkTextAttributes = [
+            .foregroundColor: Theme.primary,
+        ]
+        textView.delegate = self
+        textView.setContentHuggingPriority(.required, for: .horizontal)
+        textView.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(textView)
 
         var buttonConfig = UIButton.Configuration.plain()
         buttonConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
@@ -96,14 +92,9 @@ final class ChatBubbleView: UIView {
         stack.axis = .vertical
         stack.spacing = Metrics.resendGap
         stack.translatesAutoresizingMaskIntoConstraints = false
-        jumpRow.axis = .horizontal
-        jumpRow.spacing = Metrics.jumpSpacing
-        jumpRow.isHidden = true
 
         stack.addArrangedSubview(bubble)
         stack.addArrangedSubview(streamStatusLabel)
-        stack.addArrangedSubview(jumpRow)
-        stack.setCustomSpacing(Metrics.jumpTopGap, after: bubble)
         stack.addArrangedSubview(resendButton)
         addSubview(stack)
 
@@ -115,10 +106,10 @@ final class ChatBubbleView: UIView {
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
             resendButton.heightAnchor.constraint(greaterThanOrEqualToConstant: Metrics.resendHeight),
-            textLabel.leadingAnchor.constraint(equalTo: bubble.layoutMarginsGuide.leadingAnchor),
-            textLabel.trailingAnchor.constraint(equalTo: bubble.layoutMarginsGuide.trailingAnchor),
-            textLabel.topAnchor.constraint(equalTo: bubble.layoutMarginsGuide.topAnchor),
-            textLabel.bottomAnchor.constraint(equalTo: bubble.layoutMarginsGuide.bottomAnchor),
+            textView.leadingAnchor.constraint(equalTo: bubble.layoutMarginsGuide.leadingAnchor),
+            textView.trailingAnchor.constraint(equalTo: bubble.layoutMarginsGuide.trailingAnchor),
+            textView.topAnchor.constraint(equalTo: bubble.layoutMarginsGuide.topAnchor),
+            textView.bottomAnchor.constraint(equalTo: bubble.layoutMarginsGuide.bottomAnchor),
         ])
     }
 
@@ -126,12 +117,8 @@ final class ChatBubbleView: UIView {
         bubbleWidthConstraint?.constant = isHuman
             ? viewportWidth * Metrics.maxBubbleWidthFraction
             : viewportWidth
-        // A multi-line label sizes itself from its current bounds, so a cell
-        // reconfigured from "..." to a long reply stayed one character wide.
-        // Pin the wrap width explicitly (padding is known per author, since
-        // the live layout margins may not be set yet).
         let padding = isHuman ? Metrics.bubbleHorizontalPadding * 2 : 0
-        textLabel.preferredMaxLayoutWidth = max((bubbleWidthConstraint?.constant ?? 0) - padding, 0)
+        textView.preferredMaxLayoutWidth = max((bubbleWidthConstraint?.constant ?? 0) - padding, 0)
     }
 
     func configure(with message: ChatMessage) {
@@ -151,7 +138,21 @@ final class ChatBubbleView: UIView {
         stack.alignment = isHuman ? .trailing : .leading
         bubble.alpha = isFailed ? Metrics.failedAlpha : 1
         resendButton.isHidden = !isFailed
-        textLabel.text = message.text
+
+        if isHuman {
+            textView.attributedText = NSAttributedString(
+                string: message.text,
+                attributes: [
+                    .font: TypographyV2.body.font(),
+                    .foregroundColor: Theme.playerText,
+                ]
+            )
+        } else {
+            let rendered = ChatMarkdownRenderer.render(message.text)
+            textView.attributedText = EpisodeChapters.linkingTimestamps(in: rendered)
+        }
+        textView.invalidateIntrinsicContentSize()
+
         if case .truncated(let reason) = message.streamState {
             streamStatusLabel.text = reason
             streamStatusLabel.isHidden = false
@@ -159,37 +160,24 @@ final class ChatBubbleView: UIView {
             streamStatusLabel.text = nil
             streamStatusLabel.isHidden = true
         }
-        let showJumps = !isHuman && message.streamState != .streaming
-        configureJumps(showJumps ? Array(EpisodeChapters.timestamps(in: message.text).prefix(Metrics.maxJumps)) : [])
-        bubble.accessibilityLabel = "\(ChatConversation.displayName(for: message.author)): \(message.text)"
+        textView.accessibilityLabel = "\(ChatConversation.displayName(for: message.author)): \(message.text)"
     }
+}
 
-    private func configureJumps(_ targets: [Int]) {
-        jumpRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        jumpRow.isHidden = targets.isEmpty
-        for target in targets {
-            let time = PlayerProgressClock.positionText(Int64(target))
-            var config = UIButton.Configuration.filled()
-            config.baseBackgroundColor = Self.humanFill
-            config.baseForegroundColor = Theme.primary
-            config.cornerStyle = .capsule
-            config.image = UIImage(systemName: "play.fill")
-            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-                font: TypographyV2.meta.font(), scale: .small
-            )
-            config.imagePadding = Spacing.sm
-            config.contentInsets = NSDirectionalEdgeInsets(
-                top: 0, leading: Spacing.gap, bottom: 0, trailing: Spacing.gap
-            )
-            config.attributedTitle = AttributedString(
-                time, attributes: AttributeContainer([.font: TypographyV2.meta.font().monospacedDigits()])
-            )
-            let button = UIButton(configuration: config)
-            button.accessibilityLabel = "Play from \(time)"
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: Metrics.jumpHeight).isActive = true
-            button.addAction(UIAction { [weak self] _ in self?.onJump?(target) }, for: .touchUpInside)
-            jumpRow.addArrangedSubview(button)
+extension ChatBubbleView: UITextViewDelegate {
+
+    func textView(
+        _ textView: UITextView,
+        primaryActionFor textItem: UITextItem,
+        defaultAction: UIAction
+    ) -> UIAction? {
+        if case .link(let url) = textItem.content,
+           let target = EpisodeChapters.seekTarget(of: url) {
+            return UIAction { [weak self] _ in
+                self?.onJump?(target)
+            }
         }
+        return defaultAction
     }
 }
 
@@ -203,5 +191,158 @@ extension ChatBubbleView: ContainerCollectionViewCellDelegate {
     func apply(_ layoutAttributes: ChatLayoutAttributes) {
         viewportWidth = layoutAttributes.layoutFrame.width
         updateWidthCap()
+    }
+}
+
+// MARK: - Self-sizing text view
+
+/// Non-scrolling `UITextView` that honours `preferredMaxLayoutWidth` when
+/// computing its `intrinsicContentSize` so reconfigured chat cells never
+/// collapse to a narrow strip.
+private final class ChatMessageTextView: UITextView {
+
+    var preferredMaxLayoutWidth: CGFloat = 0 {
+        didSet {
+            guard abs(oldValue - preferredMaxLayoutWidth) > 0.5 else { return }
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let cap = preferredMaxLayoutWidth > 0 ? preferredMaxLayoutWidth : bounds.width
+        guard cap > 0 else { return super.intrinsicContentSize }
+        let fitted = sizeThatFits(CGSize(width: cap, height: .greatestFiniteMagnitude))
+        return CGSize(width: min(ceil(fitted.width), cap), height: ceil(fitted.height))
+    }
+}
+
+// MARK: - Markdown renderer
+
+/// Renders assistant Markdown replies (headings, bullet/numbered lists, bold,
+/// italic, inline code, links) into an `NSAttributedString` styled for the
+/// player's dark palette.
+enum ChatMarkdownRenderer {
+
+    private static let headingRegex = try! NSRegularExpression(pattern: #"^(#{1,6})\s+(.+)$"#)
+    private static let bulletRegex = try! NSRegularExpression(pattern: #"^(\s*)[-*•]\s+(.+)$"#)
+    private static let orderedRegex = try! NSRegularExpression(pattern: #"^(\s*)(\d+[.)])\s+(.+)$"#)
+
+    static func render(_ markdown: String) -> NSAttributedString {
+        let bodyFont = TypographyV2.body.font()
+        let headingFont = TypographyV2.emphasis.font()
+        let textColor = Theme.playerText
+        let lines = markdown.components(separatedBy: "\n")
+        let output = NSMutableAttributedString()
+
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+
+            if output.length > 0 {
+                output.append(NSAttributedString(string: "\n", attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: textColor,
+                ]))
+            }
+
+            let nsLine = line as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+
+            if let match = headingRegex.firstMatch(in: line, range: fullRange) {
+                let content = nsLine.substring(with: match.range(at: 2))
+                let styled = inlineAttributed(content, baseFont: headingFont, textColor: textColor)
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.paragraphSpacingBefore = output.length > 0 ? 8 : 0
+                paragraph.paragraphSpacing = 4
+                paragraph.lineBreakMode = .byWordWrapping
+                styled.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: styled.length))
+                output.append(styled)
+            } else if let match = bulletRegex.firstMatch(in: line, range: fullRange) {
+                let content = nsLine.substring(with: match.range(at: 2))
+                let styled = NSMutableAttributedString(string: "• ", attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: Theme.playerSecondary,
+                ])
+                styled.append(inlineAttributed(content, baseFont: bodyFont, textColor: textColor))
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.firstLineHeadIndent = 4
+                paragraph.headIndent = 16
+                paragraph.paragraphSpacing = 4
+                paragraph.lineBreakMode = .byWordWrapping
+                styled.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: styled.length))
+                output.append(styled)
+            } else if let match = orderedRegex.firstMatch(in: line, range: fullRange) {
+                let marker = nsLine.substring(with: match.range(at: 2))
+                let content = nsLine.substring(with: match.range(at: 3))
+                let styled = NSMutableAttributedString(string: "\(marker) ", attributes: [
+                    .font: bodyFont,
+                    .foregroundColor: Theme.playerSecondary,
+                ])
+                styled.append(inlineAttributed(content, baseFont: bodyFont, textColor: textColor))
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.firstLineHeadIndent = 4
+                paragraph.headIndent = 20
+                paragraph.paragraphSpacing = 4
+                paragraph.lineBreakMode = .byWordWrapping
+                styled.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: styled.length))
+                output.append(styled)
+            } else {
+                let styled = inlineAttributed(line, baseFont: bodyFont, textColor: textColor)
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.paragraphSpacing = 6
+                paragraph.lineBreakMode = .byWordWrapping
+                styled.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: styled.length))
+                output.append(styled)
+            }
+
+            index += 1
+        }
+
+        if output.length == 0 {
+            return NSAttributedString(string: markdown, attributes: [
+                .font: bodyFont,
+                .foregroundColor: textColor,
+            ])
+        }
+        return output
+    }
+
+    private static func inlineAttributed(
+        _ text: String,
+        baseFont: UIFont,
+        textColor: UIColor
+    ) -> NSMutableAttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        guard let parsed = try? AttributedString(markdown: text, options: options) else {
+            return NSMutableAttributedString(string: text, attributes: [
+                .font: baseFont,
+                .foregroundColor: textColor,
+            ])
+        }
+        let result = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
+        let fullRange = NSRange(location: 0, length: result.length)
+        result.enumerateAttribute(.font, in: fullRange) { value, range, _ in
+            let existing = (value as? UIFont)?.fontDescriptor.symbolicTraits ?? []
+            var traits: UIFontDescriptor.SymbolicTraits = []
+            if existing.contains(.traitBold) { traits.insert(.traitBold) }
+            if existing.contains(.traitItalic) { traits.insert(.traitItalic) }
+            if existing.contains(.traitMonoSpace) {
+                let mono = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize * 0.92, weight: .regular)
+                result.addAttribute(.font, value: mono, range: range)
+            } else if !traits.isEmpty, let descriptor = baseFont.fontDescriptor.withSymbolicTraits(traits) {
+                result.addAttribute(.font, value: UIFont(descriptor: descriptor, size: baseFont.pointSize), range: range)
+            } else {
+                result.addAttribute(.font, value: baseFont, range: range)
+            }
+        }
+        result.addAttribute(.foregroundColor, value: textColor, range: fullRange)
+        return result
     }
 }
