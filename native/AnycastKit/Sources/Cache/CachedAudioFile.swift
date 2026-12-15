@@ -15,7 +15,7 @@ public struct CachedAudioFile: Equatable, Sendable {
               let length = attributes[.size] as? NSNumber,
               length.int64Value > 0 else { return nil }
         self.url = url
-        identity = [url.path, device.stringValue, number.stringValue,
+        identity = [url.lastPathComponent, device.stringValue, number.stringValue,
                     String(created.timeIntervalSince1970), String(modified.timeIntervalSince1970), length.stringValue].joined(separator: "|")
     }
 

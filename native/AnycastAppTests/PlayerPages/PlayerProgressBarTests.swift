@@ -79,4 +79,21 @@ struct PlayerProgressBarTests {
         bar.setAllowsSeek(true)
         #expect(bar.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden && $0.text == "Loading…" }.isEmpty)
     }
+
+    @MainActor
+    @Test("releasing a scrub commits the new target position immediately without snapping back")
+    func endTrackingCommitsImmediately() {
+        let bar = PlayerProgressBarView()
+        bar.frame = CGRect(x: 0, y: 0, width: 320, height: 60)
+        bar.layoutIfNeeded()
+        bar.update(positionMilliseconds: 130_000, bufferedMilliseconds: 180_000, durationMilliseconds: 300_000)
+
+        var committed: Int64?
+        bar.onSeek = { committed = $0 }
+        // Default dragPositionMilliseconds is 0; releasing commits 0:00 immediately.
+        bar.endTracking(nil, with: nil)
+
+        #expect(committed == 0)
+        #expect(bar.accessibilityValue == "0:00 of 5:00")
+    }
 }

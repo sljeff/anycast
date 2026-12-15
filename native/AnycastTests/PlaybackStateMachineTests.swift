@@ -52,6 +52,13 @@ struct PlaybackStateMachineTests {
                 appliesInitialPositionSynchronously ? initialPositionMilliseconds : 0
         }
 
+        private(set) var streams: [ProgressiveAudioHandle] = []
+        func load(progressive: ProgressiveAudioHandle, initialPositionMilliseconds: Int64) {
+            streams.append(progressive)
+            hasItem = true
+            positionMilliseconds = initialPositionMilliseconds
+        }
+
         func playImmediately() { playCount += 1 }
         func pause() { pauseCount += 1 }
         func unload() {
@@ -266,7 +273,8 @@ struct PlaybackStateMachineTests {
         defer { SandboxCleanup.remove(harness.databaseURL.deletingLastPathComponent(),
                                      closing: [harness.database.queue]) }
         await restore(harness)
-        let local = URL(fileURLWithPath: "/tmp/ep1.mp3")
+        let local = harness.databaseURL.deletingLastPathComponent().appending(path: "ep1.mp3")
+        try Data([1, 2]).write(to: local)
         await harness.cache.setFile(url: "https://x.example/ep1.mp3", file: local)
 
         await harness.service.playByEpisode(harness.service.queue.first!)
@@ -276,41 +284,6 @@ struct PlaybackStateMachineTests {
         #expect(harness.engine.loads[0].initialPositionMilliseconds == 120_000,
                 "resume from playedDuration")
         #expect(await harness.cache.downloads.isEmpty, "cache hit never re-downloads")
-    }
-
-    @Test("cache miss: stream the URL while the full file downloads in parallel")
-    func cacheMissLoad() async throws {
-        let harness = try await makeHarness()
-        defer { SandboxCleanup.remove(harness.databaseURL.deletingLastPathComponent(),
-                                     closing: [harness.database.queue]) }
-        await restore(harness)
-        await harness.service.playByEpisode(harness.service.queue.first!)
-
-        #expect(harness.engine.loads.count == 1)
-        #expect(harness.engine.loads[0].url.absoluteString == "https://x.example/ep1.mp3")
-        #expect(harness.engine.loads[0].initialPositionMilliseconds == 120_000)
-        await waitUntil { await harness.cache.downloads.count == 1 }
-        #expect(await harness.cache.downloads == ["https://x.example/ep1.mp3"],
-                "playing an episode caches the whole file (play-to-cache)")
-    }
-
-    @Test("a FAILED play-to-cache download must not display as downloaded")
-    func playToCacheFailureClearsCardState() async throws {
-        let harness = try await makeHarness()
-        defer { SandboxCleanup.remove(harness.databaseURL.deletingLastPathComponent(),
-                                     closing: [harness.database.queue]) }
-        await restore(harness)
-        let url = harness.service.queue.first!.enclosureUrl!
-        await harness.cache.failDownloads(of: [url])
-
-        await harness.service.playByEpisode(harness.service.queue.first!)
-
-        // The download task fails immediately; the card state must revert
-        // (entry removed → not-downloaded), never flip to 1 (downloaded).
-        await waitUntil { await harness.cache.downloads.count == 1 }
-        await waitUntil { harness.service.cacheStates[url] == nil }
-        #expect(harness.service.cacheStates[url] == nil,
-                "a failed download must not read as complete")
     }
 
     @Test("a stale cache lookup never loads over a newer play (load-window race)")
@@ -877,7 +850,7 @@ struct PlaybackStateMachineTests {
         #expect(harness.engine.seeks == [10_000], "no further seek once cleared")
     }
 
-    @Test("seek on the loaded episode: pause → seek → play, and NO extra history insert")
+    @Test("seek on the loaded episode updates positionData immediately (incl. 0), avoids pausing while playing, and resumes if paused")
     func seekSameEpisode() async throws {
         let harness = try await makeHarness()
         defer { SandboxCleanup.remove(harness.databaseURL.deletingLastPathComponent(),
@@ -888,10 +861,24 @@ struct PlaybackStateMachineTests {
         #expect(try await harness.database.historyRepository().listAll().count == 1,
                 "playByEpisode inserts history once")
 
+        let pausesBefore = harness.engine.pauseCount
+        let playsBefore = harness.engine.playCount
         await harness.service.seek(50_000)
-        #expect(harness.engine.pauseCount >= 1, "pause first (the old unawaited pause)")
+        #expect(harness.engine.pauseCount == pausesBefore, "already-playing seek does not pause/restart playback")
+        #expect(harness.engine.playCount == playsBefore)
         #expect(harness.engine.seeks == [50_000])
-        #expect(harness.engine.playCount >= 2)
+        #expect(harness.service.positionData.positionMilliseconds == 50_000)
+
+        await harness.service.seek(0)
+        #expect(harness.engine.seeks == [50_000, 0])
+        #expect(harness.service.positionData.positionMilliseconds == 0,
+                "seeking to 0:00 commits immediately without waiting for a non-zero tick")
+
+        harness.service.pause()
+        let playsWhilePaused = harness.engine.playCount
+        await harness.service.seek(12_000)
+        #expect(harness.service.positionData.positionMilliseconds == 12_000)
+        #expect(harness.engine.playCount == playsWhilePaused + 1, "seeking while paused resumes playback")
         #expect(try await harness.database.historyRepository().listAll().count == 1,
                 "same-episode seek never re-inserts history")
     }
@@ -1303,5 +1290,268 @@ struct PlaybackStateMachineTests {
             await service.play()
         }
         #expect(!notified)
+    }
+}
+
+private final class DelayedAudio: URLProtocol, @unchecked Sendable {
+    static let requests = L2ContractTests.Locked<[DelayedAudio]>([])
+    static let mp3 = L2ContractTests.Locked<Data?>(nil)
+    static let body = Data((0..<400_000).map { UInt8(truncatingIfNeeded: $0 * 37) })
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let mp3 = Self.mp3.with { $0 }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "audio/mpeg",
+                           "Content-Length": String((mp3 ?? Self.body).count)])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: mp3?.prefix(650_000) ?? Self.body.prefix(150_000))
+        Self.requests.with { $0.append(self) }
+    }
+    override func stopLoading() {}
+    func finish(truncate: Bool = false) {
+        if !truncate { client?.urlProtocol(self, didLoad: Self.mp3.with { $0?.dropFirst(650_000) } ?? Self.body.dropFirst(150_000)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private final class ByteProbe: @unchecked Sendable {
+    let result = L2ContractTests.Locked((bytes: Data(), finished: 0, failed: false))
+    func start(_ loader: ProgressiveResourceLoader, at offset: Int64, count: Int? = nil) {
+        loader.queue.sync {
+            loader.enqueue(.init(info: { uti, length, _ in
+                #expect(uti == "public.mp3")
+                #expect(length == 400_000)
+            }, offset: offset, length: count, current: { self.result.with { offset + Int64($0.bytes.count) } },
+            respond: { chunk in self.result.with { $0.bytes.append(chunk) } },
+            finish: { error in self.result.with { $0.finished += 1; $0.failed = error != nil } }), id: ObjectIdentifier(self))
+        }
+    }
+}
+
+extension PlaybackStateMachineTests {
+    @Test(arguments: ["play", "manualFirst", "manualAfter", "truncated", "fallback", "switch"])
+    func sharedStream(_ scenario: String) async throws {
+        DelayedAudio.requests.with { $0.removeAll() }
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let meta = try await CacheMetaDatabase.openWritable(at: dir.appending(path: "cache.db"))
+        let cache = EpisodeCacheStore(meta: meta, directory: dir.appending(path: "audio"), maxObjects: { 10 },
+                                      protocolClasses: [DelayedAudio.self])
+        let harness = try await makeHarness(cacheOverride: cache)
+        defer {
+            SandboxCleanup.remove(dir, closing: [meta.queue])
+            SandboxCleanup.remove(harness.databaseURL.deletingLastPathComponent(), closing: [harness.database.queue])
+            DelayedAudio.requests.with { $0.removeAll() }
+        }
+        await restore(harness)
+        let service = harness.service, engine = harness.engine
+        let first = try #require(service.queue.first)
+        let second = try #require(service.queue.dropFirst().first)
+        let url = try #require(first.enclosureUrl)
+        var manual: Task<URL, Error>?
+        if scenario == "manualFirst" { manual = await cache.startDownload(url: url) }
+        await service.playByEpisode(first)
+        let session = try #require(service.mediaSession)
+        let handle = try #require(engine.streams.first)
+        #expect(session.sourceKind == .progressive(producerID: handle.id))
+        #expect(session.file == nil)
+        engine.emit(.loadingChanged(false))
+        engine.emit(.positionTick(positionMilliseconds: 124_567, bufferedMilliseconds: 0, durationMilliseconds: 300_000))
+        #expect(service.positionData.positionMilliseconds == 124_567)
+        await waitUntil { (service.cacheStates[url] ?? 0) > 0 }
+        #expect(service.cacheStates[url] == 0.375)
+        let transfer = try #require(DelayedAudio.requests.with { $0.first })
+        #expect(transfer.request.httpMethod == "GET")
+        #expect(transfer.request.value(forHTTPHeaderField: "Range") == nil)
+        #expect(transfer.request.value(forHTTPHeaderField: "Accept-Encoding") == "identity")
+        let loader = ProgressiveResourceLoader(handle: handle) { _ in }
+        let future = ByteProbe(), probe = ByteProbe(), rest = ByteProbe(), cancelled = ByteProbe()
+        future.start(loader, at: 327_777, count: 512)
+        cancelled.start(loader, at: 280_000)
+        loader.queue.sync { loader.cancel(id: ObjectIdentifier(cancelled)) }
+        rest.start(loader, at: 777)
+        probe.start(loader, at: 0, count: 2)
+        await waitUntil { probe.result.with { $0.finished == 1 } }
+        #expect(probe.result.with { $0.bytes } == DelayedAudio.body.prefix(2))
+        #expect(rest.result.with { $0.bytes == DelayedAudio.body[777..<150_000] && $0.finished == 0 })
+        #expect(future.result.with { $0.finished == 0 && $0.bytes.isEmpty })
+        let plays = engine.playCount, pauses = engine.pauseCount
+        if scenario == "manualAfter" || scenario == "fallback" {
+            let replay = L2ContractTests.Locked<Double?>(nil)
+            manual = await cache.startDownload(url: url) { value in replay.with { $0 = value } }
+            await waitUntil { replay.with { $0 != nil } }
+            #expect(replay.with { $0 } == 0.375)
+            if scenario == "fallback" {
+                service.pause()
+                engine.emit(.failed("decoder"))
+                await waitUntil { service.mediaSession?.sourceKind == .remote }
+                #expect(engine.playCount == plays)
+            } else { await service.setByEpisode(second) }
+        }
+        if scenario == "switch" {
+            await service.setByEpisode(second)
+            await service.setByEpisode(first)
+            #expect(service.mediaSession?.id != session.id)
+            await #expect(throws: (any Error).self) { try await handle.awaitCommit() }
+            #expect(service.mediaSession?.file == nil)
+            await cache.selectPlayback(url: nil)
+            return
+        }
+        transfer.finish(truncate: scenario == "truncated")
+        await waitUntil { future.result.with { $0.finished == 1 } }
+        #expect(DelayedAudio.requests.with { $0.filter { $0.request.url?.absoluteString == url }.count } == 1)
+        #expect(cancelled.result.with { $0.finished == 0 && $0.bytes.isEmpty })
+        if scenario == "truncated" {
+            await #expect(throws: (any Error).self) { try await handle.awaitCommit() }
+            let late = ByteProbe()
+            late.start(loader, at: 0, count: 2)
+            await waitUntil { late.result.with { $0.finished == 1 } }
+            #expect(late.result.with { $0.failed })
+            #expect(future.result.with { $0.failed })
+            #expect(rest.result.with { $0.failed })
+            await waitUntil { service.cacheStates[url] == nil }
+            #expect(service.cacheStates[url] == nil)
+            #expect(await cache.cachedFile(for: url) == nil)
+            return
+        }
+        let file = try await handle.awaitCommit()
+        if let manual { #expect(try await manual.value == file.url) }
+        #expect(future.result.with { $0.bytes == DelayedAudio.body[327_777..<328_289] })
+        await waitUntil { rest.result.with { $0.finished == 1 } }
+        #expect(rest.result.with { $0.bytes == DelayedAudio.body.dropFirst(777) && $0.finished == 1 })
+        #expect(try Data(contentsOf: file.url) == DelayedAudio.body)
+        await waitUntil { service.cacheStates[url] == 1 }
+        if scenario == "manualAfter" || scenario == "fallback" {
+            #expect(service.mediaSession?.file == nil)
+            await cache.selectPlayback(url: nil)
+        } else {
+            #expect(service.mediaSession?.id == session.id)
+            #expect(service.mediaSession?.file == file)
+            #expect(engine.streams.count == 1 && engine.loads.isEmpty)
+            #expect(engine.playCount == plays && engine.pauseCount == pauses)
+            engine.emit(.failed("decoder"))
+            await waitUntil { service.mediaSession?.sourceKind == .remote }
+            #expect(service.mediaSession?.sourceKind == .remote)
+            #expect(service.mediaSession?.file == nil)
+            engine.emit(.failed("remote"))
+            await service.flushStoreWrites()
+            #expect(engine.loads.count == 1 && engine.streams.count == 1)
+            #expect(await cache.cachedAudioFile(for: url) == file)
+        }
+        await cache.remove(url: url)
+        let backwards = ByteProbe()
+        backwards.start(loader, at: 99, count: 1234)
+        await waitUntil { backwards.result.with { $0.finished == 1 } }
+        #expect(backwards.result.with { $0.bytes == DelayedAudio.body[99..<1333] && $0.finished == 1 })
+    }
+}
+
+extension PlaybackStateMachineTests {
+    @Test func playerAdvancesBeforeEOF() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let meta = try await CacheMetaDatabase.openWritable(at: dir.appending(path: "cache.db"))
+        let cache = EpisodeCacheStore(meta: meta, directory: dir.appending(path: "audio"), maxObjects: { 10 },
+                                      protocolClasses: [DelayedAudio.self])
+        let engine = AVPlayerEngine()
+        defer {
+            engine.unload()
+            DelayedAudio.mp3.with { $0 = nil }
+            DelayedAudio.requests.with { $0.removeAll() }
+            SandboxCleanup.remove(dir, closing: [meta.queue])
+        }
+        // MPEG-1 Layer III, 128 kbps at 44.1 kHz, silent granules.
+        let frame = Data([0xff, 0xfb, 0x90, 0x00]) + Data(repeating: 0, count: 413)
+        var body = Data()
+        for _ in 0..<8000 { body.append(frame) }
+        DelayedAudio.mp3.with { $0 = body }
+        let url = "https://stream.invalid/audio.mp3"
+        await cache.selectPlayback(url: url)
+        guard case let .progressive(handle) = await cache.playbackSource(for: url) else {
+            Issue.record("Expected streaming playback")
+            return
+        }
+        var failure: String?
+        engine.events = { if case .failed(let message) = $0 { failure = message } }
+        engine.load(progressive: handle, initialPositionMilliseconds: 0)
+        engine.playImmediately()
+        await waitUntil { engine.positionMilliseconds > 50 || failure != nil }
+        #expect(failure == nil)
+        #expect(engine.positionMilliseconds > 50)
+        #expect(await cache.cachedFile(for: url) == nil)
+        let transfer = try #require(DelayedAudio.requests.with { $0.first })
+        transfer.finish()
+        let committed = try await handle.awaitCommit()
+        #expect(try Data(contentsOf: committed.url) == body)
+        let item = try #require(engine.currentItemForTesting)
+        engine.seek(toMilliseconds: 150_000)
+        await waitUntil { item.currentTime().seconds >= 149.5 && engine.positionMilliseconds > 150_050 }
+        #expect((149.5...155).contains(item.currentTime().seconds))
+        #expect(engine.currentItemForTesting === item && failure == nil)
+        #expect(DelayedAudio.requests.with { $0.count } == 1)
+    }
+}
+
+extension PlaybackStateMachineTests {
+    @Test func commitBetweenMissAndReservation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let meta = try await CacheMetaDatabase.openWritable(at: dir.appending(path: "cache.db"))
+        let cache = EpisodeCacheStore(meta: meta, directory: dir.appending(path: "audio"), maxObjects: { 10 },
+                                      protocolClasses: [DelayedAudio.self])
+        defer {
+            DelayedAudio.requests.with { $0.removeAll() }
+            SandboxCleanup.remove(dir, closing: [meta.queue])
+        }
+        let url = "https://stream.invalid/race.mp3"
+        await cache.selectPlayback(url: url)
+        let transfer = await cache.startDownload(url: url)
+        await waitUntil { DelayedAudio.requests.with { !$0.isEmpty } }
+        #expect(await cache.cachedAudioFile(for: url) == nil)
+        let response = try #require(DelayedAudio.requests.with { $0.first })
+        response.finish()
+        let file = try await transfer.value
+        // Resume the lookup only after the old generation has committed and released its slot.
+        let remote = try #require(URL(string: url))
+        guard case let .progressive(handle) = await cache.reservePlaybackAfterMiss(url: url, remote: remote) else {
+            Issue.record("Missing playback handle")
+            return
+        }
+        #expect(try await handle.awaitCommit().url == file)
+        let loader = ProgressiveResourceLoader(handle: handle) { _ in Issue.record("Failed to adopt file") }
+        let late = ByteProbe()
+        late.start(loader, at: 0)
+        await waitUntil { late.result.with { $0.finished == 1 } }
+        #expect(late.result.with { !$0.failed && $0.finished == 1 && $0.bytes == DelayedAudio.body })
+        #expect(DelayedAudio.requests.with { $0.count } == 1)
+    }
+
+    @Test func largeSeekYieldsToCancellation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "long.mp3")
+        let body = Data(repeating: 42, count: 8 * 1024 * 1024)
+        try body.write(to: file)
+        let handle = ProgressiveAudioHandle(url: file, directory: dir)
+        try handle.adopt(file, expectedLength: Int64(body.count))
+        let loader = ProgressiveResourceLoader(handle: handle) { _ in Issue.record("Unexpected failure") }
+        let large = ByteProbe(), small = ByteProbe()
+        loader.queue.sync {
+            loader.enqueue(.init(info: { _, _, _ in }, offset: 0, length: nil,
+                current: { large.result.with { Int64($0.bytes.count) } }, respond: { bytes in
+                    let first = large.result.with { state in
+                        state.bytes.append(bytes)
+                        return state.bytes.count == bytes.count
+                    }
+                    if first { loader.queue.async { loader.cancel(id: ObjectIdentifier(large)) } }
+                }, finish: { _ in large.result.with { $0.finished += 1 } }), id: ObjectIdentifier(large))
+            loader.enqueue(.init(info: { _, _, _ in }, offset: 0, length: 2,
+                current: { small.result.with { Int64($0.bytes.count) } },
+                respond: { bytes in small.result.with { $0.bytes.append(bytes) } },
+                finish: { _ in small.result.with { $0.finished += 1 } }), id: ObjectIdentifier(small))
+        }
+        await waitUntil { small.result.with { $0.finished == 1 } && large.result.with { !$0.bytes.isEmpty } }
+        loader.queue.sync {}
+        #expect(small.result.with { $0.bytes == body.prefix(2) && $0.finished == 1 })
+        #expect(large.result.with { (1...524_288).contains($0.bytes.count) && $0.finished == 0 })
     }
 }

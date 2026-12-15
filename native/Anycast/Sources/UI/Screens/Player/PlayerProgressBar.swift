@@ -451,6 +451,9 @@ final class PlayerProgressBarView: UIControl {
         setExpanded(false)
         isDragging = false
         dragPositionMilliseconds = target
+        if isEnabled {
+            positionMilliseconds = target
+        }
         render()
         if isEnabled {
             Haptics.seekCommit()

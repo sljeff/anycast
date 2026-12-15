@@ -106,3 +106,21 @@ struct CacheDownloadLifecycleTests {
         #expect(try await joinedAutomatic.value == manualFile)
     }
 }
+
+extension CacheDownloadLifecycleTests {
+    @Test func relocatedContainerPreservesIdentity() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appending(path: "first"), next = root.appending(path: "next")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        let url = first.appending(path: "episode.mp3")
+        try Data([1, 2]).write(to: url)
+        let original = try #require(CachedAudioFile(url: url))
+        try FileManager.default.moveItem(at: first, to: next)
+        let relocated = try #require(CachedAudioFile(url: next.appending(path: "episode.mp3")))
+        #expect(original.identity == relocated.identity)
+        #expect(!original.isCurrent && relocated.isCurrent)
+        try Data([3, 4]).write(to: relocated.url, options: .atomic)
+        #expect(!relocated.isCurrent)
+    }
+}

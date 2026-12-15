@@ -78,6 +78,7 @@ final class PlayerTransportView: UIView {
                 _ = self.context.playback.positionData
                 _ = self.context.playback.isPlaying
                 _ = self.context.playback.isLoading
+                _ = self.context.playback.mediaSession
             },
             onChange: { [weak self] in self?.render() }
         )
@@ -271,10 +272,14 @@ final class PlayerTransportView: UIView {
         let playback = context.playback
         let episode = playback.currentEpisode
         let position = playback.positionData
+        let isCached = playback.mediaSession?.file != nil
+        let bufferedMilliseconds = isCached && position.durationMilliseconds > 0
+            ? position.durationMilliseconds
+            : position.bufferedMilliseconds
 
         progressBar.update(
             positionMilliseconds: position.positionMilliseconds,
-            bufferedMilliseconds: position.bufferedMilliseconds,
+            bufferedMilliseconds: bufferedMilliseconds,
             durationMilliseconds: position.durationMilliseconds
         )
 

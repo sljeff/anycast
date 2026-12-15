@@ -115,14 +115,44 @@ public final class AVPlayerEngine: PlaybackEngine {
 
     public var bufferedMilliseconds: Int64 {
         guard let item = player.currentItem else { return 0 }
-        guard let range = item.loadedTimeRanges.first?.timeRangeValue else { return 0 }
+        let current = player.currentTime()
+        let ranges = item.loadedTimeRanges.map(\.timeRangeValue)
+        guard let range = ranges.first(where: { $0.containsTime(current) }) else { return 0 }
         let seconds = CMTimeGetSeconds(range.start) + CMTimeGetSeconds(range.duration)
         guard seconds.isFinite, seconds > 0 else { return 0 }
         return Int64((seconds * 1000).rounded())
     }
 
+    private var loader: ProgressiveResourceLoader?
+    private var loadID = UUID()
+
+    public func load(progressive handle: ProgressiveAudioHandle, initialPositionMilliseconds: Int64) {
+        let identifier = UUID()
+        loadID = identifier
+        var url = URL(string: "anycast-stream://\(identifier.uuidString)/episode")!
+        let suffix = handle.originalURL.pathExtension.lowercased()
+        if ["mp3", "m4a", "mp4", "aac", "wav", "flac", "caf", "aiff"].contains(suffix) {
+            url.appendPathExtension(suffix)
+        }
+        let asset = AVURLAsset(url: url)
+        let loader = ProgressiveResourceLoader(handle: handle) { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self, self.loadID == identifier else { return }
+                self.events?(.failed(message))
+            }
+        }
+        self.loader = loader
+        asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+        attach(AVPlayerItem(asset: asset), initialPositionMilliseconds: initialPositionMilliseconds)
+    }
+
     public func load(url: URL, initialPositionMilliseconds: Int64) {
-        let item = AVPlayerItem(url: url)
+        loader = nil
+        loadID = UUID()
+        attach(AVPlayerItem(url: url), initialPositionMilliseconds: initialPositionMilliseconds)
+    }
+
+    private func attach(_ item: AVPlayerItem, initialPositionMilliseconds: Int64) {
         item.audioTimePitchAlgorithm = .timeDomain
         pendingSeek = nil
         player.replaceCurrentItem(with: item)
@@ -167,6 +197,8 @@ public final class AVPlayerEngine: PlaybackEngine {
     }
 
     public func unload() {
+        loadID = UUID()
+        loader = nil
         // The item-scoped status observation must not outlive its item.
         statusObservation?.invalidate()
         statusObservation = nil
@@ -175,13 +207,16 @@ public final class AVPlayerEngine: PlaybackEngine {
     }
 
     public func seek(toMilliseconds: Int64) {
-        let target = CMTime(value: CMTimeValue(max(0, toMilliseconds)), timescale: 1000)
+        let clamped = max(0, toMilliseconds)
+        let target = CMTime(value: CMTimeValue(clamped), timescale: 1000)
+        let tolerance = clamped == 0 ? CMTime.zero : CMTime(value: 50, timescale: 1000)
         let identifier = UUID()
-        pendingSeek = (identifier, max(0, toMilliseconds))
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        pendingSeek = (identifier, clamped)
+        player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.pendingSeek?.id == identifier else { return }
                 self.pendingSeek = nil
+                self.emitTick(at: self.player.currentTime())
             }
         }
     }

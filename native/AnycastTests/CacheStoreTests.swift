@@ -265,6 +265,26 @@ struct CacheStoreTests {
         #expect(row?.validTill == clock.now + 30 * 86_400_000)
     }
 
+    @Test("short DAI max-age headers never shorten cache lifetime below the 30-day stale period")
+    func shortMaxAgeFlooredToStalePeriod() async throws {
+        let clock = FakeClock()
+        clock.value = 1_790_121_600 * 1000 // matches stub Date header (Wed, 23 Sep 2026 00:00:00 GMT)
+        let (store, directory, meta, _) = await makeStore(clock: clock)
+        defer { SandboxCleanup.remove(directory, closing: [meta.queue]) }
+        let url = "https://cdn.example.com/dai-episode.mp3"
+        ServingProtocol.reset([url: stubAudio(contentType: "audio/mpeg", cacheControl: "max-age=3600")])
+
+        let file = try await store.startDownload(url: url).value
+        let row = await meta.entry(forURL: url)
+        #expect(row?.validTill == clock.now + 30 * 86_400_000)
+
+        // Two hours later (past max-age=3600) cleanup must keep the cached file intact.
+        clock.advance(2 * 3_600_000)
+        await store.cleanupOnce()
+        #expect(await store.cachedFile(for: url) == file)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test("cache hit refreshes touched and returns the file; missing file is a plain miss")
     func cacheHitTouches() async throws {
         let (store, directory, meta, clock) = await makeStore()
@@ -460,5 +480,25 @@ struct CacheStoreTests {
         #expect(EpisodeCacheStore.fileExtension(forContentType: "application/octet-stream") == ".bin")
         #expect(EpisodeCacheStore.fileExtension(forContentType: "audio/x-weird") == ".x-weird")
         #expect(EpisodeCacheStore.fileExtension(forContentType: nil) == ".bin")
+    }
+}
+
+extension CacheStoreTests {
+    @Test func enclosureAliasesAndDisguisedHTML() async throws {
+        let (store, directory, meta, _) = await makeStore()
+        defer { SandboxCleanup.remove(directory, closing: [meta.queue]) }
+        let url = "https://cdn.example.org/podcast.m4a"
+        for mime in ["video/mp4", "application/mp4", "binary/octet-stream"] {
+            let body = Data([0, 0, 0, 20]) + Data("ftypiso2abcdefgh".utf8)
+            ServingProtocol.reset([url: .init(headers: ["Content-Type": mime, "Content-Length": String(body.count)], body: body)])
+            let file = try await store.startDownload(url: url).value
+            #expect(["mp4", "m4a"].contains(file.pathExtension))
+            #expect(try Data(contentsOf: file) == body)
+            await store.remove(url: url)
+        }
+        let html = Data([0xef, 0xbb, 0xbf]) + Data(repeating: 32, count: 4096) + Data("\t\r\n<!doctype html>".utf8)
+        ServingProtocol.reset([url: .init(headers: ["Content-Type": "audio/mpeg", "Content-Length": String(html.count)], body: html)])
+        await #expect(throws: (any Error).self) { try await store.startDownload(url: url).value }
+        #expect(await store.cachedFile(for: url) == nil)
     }
 }

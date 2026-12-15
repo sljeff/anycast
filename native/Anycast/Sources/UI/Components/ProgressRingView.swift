@@ -10,6 +10,8 @@ final class ProgressRingView: UIView {
         didSet { applyStroke() }
     }
 
+    private let trackLayer = CAShapeLayer()
+    private var indeterminate = false
     private let ringLayer = CAShapeLayer()
 
     init(lineWidth: CGFloat = 3) {
@@ -17,6 +19,11 @@ final class ProgressRingView: UIView {
         isAccessibilityElement = true
         accessibilityTraits = [.updatesFrequently]
 
+        trackLayer.fillColor = UIColor.clear.cgColor
+        trackLayer.lineWidth = lineWidth
+        layer.addSublayer(trackLayer)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateRotation),
+                                               name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
         ringLayer.fillColor = UIColor.clear.cgColor
         ringLayer.lineWidth = lineWidth
         ringLayer.lineCap = .round
@@ -30,7 +37,9 @@ final class ProgressRingView: UIView {
 
     /// The stroke is a CGColor (frozen at assignment, 09 §9a).
     private func applyStroke() {
-        ringLayer.strokeColor = (tintColorOverride ?? Theme.primary).resolvedColor(with: traitCollection).cgColor
+        let tint = (tintColorOverride ?? Theme.primary).resolvedColor(with: traitCollection)
+        ringLayer.strokeColor = tint.cgColor
+        trackLayer.strokeColor = tint.withAlphaComponent(0.22).cgColor
     }
 
     @available(*, unavailable)
@@ -40,13 +49,37 @@ final class ProgressRingView: UIView {
     /// do not filter NaN). Drives strokeEnd — no animation (the Dart ring
     /// tracked download callbacks frame by frame), so the implicit layer
     /// action is disabled and every update lands immediately.
-    func setProgress(_ progress: Double) {
+    func setProgress(_ progress: Double, downloading: Bool = false) {
+        indeterminate = downloading && progress <= 0
         let clamped = min(max(progress.isFinite ? progress : 0, 0), 1)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ringLayer.strokeEnd = CGFloat(clamped)
+        ringLayer.strokeEnd = indeterminate ? 0.28 : CGFloat(clamped)
         CATransaction.commit()
-        accessibilityValue = "\(Int(clamped * 100)) percent"
+        updateRotation()
+        accessibilityValue = indeterminate ? "Downloading" : "\(Int(clamped * 100)) percent"
+    }
+
+    override var isHidden: Bool {
+        didSet { updateRotation() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateRotation()
+    }
+
+    @objc private func updateRotation() {
+        guard indeterminate, !isHidden, window != nil, !Motion.reduceMotion else {
+            ringLayer.removeAnimation(forKey: "download")
+            return
+        }
+        guard ringLayer.animation(forKey: "download") == nil else { return }
+        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+        rotation.byValue = Double.pi * 2
+        rotation.duration = 1
+        rotation.repeatCount = .infinity
+        ringLayer.add(rotation, forKey: "download")
     }
 
     override func layoutSubviews() {
@@ -60,7 +93,10 @@ final class ProgressRingView: UIView {
             endAngle: .pi * 1.5,
             clockwise: true
         )
-        ringLayer.frame = bounds
+        trackLayer.frame = bounds
+        trackLayer.path = path.cgPath
+        ringLayer.bounds = bounds
+        ringLayer.position = center
         ringLayer.path = path.cgPath
     }
 }
