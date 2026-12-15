@@ -199,6 +199,8 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        downloadRing.isHidden = true
+        downloadRing.setProgress(0)
         setActionGap(0)
         layer.removeAnimation(forKey: ListActionMotion.translationKey)
         cancelDescriptionTask()
@@ -892,7 +894,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
             break
         case let .downloading(progress):
             downloadRing.isHidden = false
-            downloadRing.setProgress(progress)
+            downloadRing.setProgress(progress, downloading: true)
         case .downloaded:
             downloadDoneIcon.isHidden = false
         }

@@ -90,6 +90,11 @@ final class SubtitlesPageViewController: UIViewController {
     private var subtitleRow: SubtitleRow?
     /// Gzipped V2 word-level payload when `subtitleRow?.granularity == "word"`.
     private var wordPayload: V2TranscriptPayload?
+    private var currentTimeMap = AudioTimeMap.identity
+    private var baseLines: [LyricLine] = []
+    private var alignmentRequest: AudioAlignmentStore.Request?
+    private var isSubtitlesVisible = false
+    private var alignmentTask: Task<Void, Never>?
     private var translationRowPhase: TranslationRowPhase = .idle
     private var translationRow: TranslationRow?
     /// Previous translation poll status for the shown URL (transition detection).
@@ -137,8 +142,15 @@ final class SubtitlesPageViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isSubtitlesVisible = true
+        updateAlignment()
         speedSleep.pageWillAppear()
         refreshAllowance()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        updateAlignment()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -151,6 +163,12 @@ final class SubtitlesPageViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        isSubtitlesVisible = false
+        if presentedViewController == nil, let inFlight = alignmentTask {
+            inFlight.cancel()
+            alignmentTask = nil
+            alignmentRequest = nil
+        }
         speedSleep.pageDidDisappear()
         if isBeingDismissed {
             resetForContainerClose()
@@ -214,6 +232,7 @@ final class SubtitlesPageViewController: UIViewController {
             read: { [weak self] in
                 guard let self else { return }
                 _ = self.context.playback.currentEpisode?.enclosureUrl
+                _ = self.context.playback.mediaSession
                 _ = self.context.subtitles.statuses
                 _ = self.context.translations.statuses
                 _ = self.context.translations.progress
@@ -224,9 +243,7 @@ final class SubtitlesPageViewController: UIViewController {
             read: { [weak self] in _ = self?.context.playback.positionData },
             onChange: { [weak self] in
                 guard let self, !self.isBrowsingOtherEpisode else { return }
-                self.lyricsView.setProgress(
-                    positionMilliseconds: Int(self.context.playback.positionData.positionMilliseconds)
-                )
+                self.lyricsView.setProgress(mapping: self.playbackMapping)
             }
         )
         // Target-language switch re-fetches the translation row under the
@@ -317,6 +334,7 @@ final class SubtitlesPageViewController: UIViewController {
     }
 
     deinit {
+        alignmentTask?.cancel()
         // UI teardown runs on the main thread; the observer token is not
         // Sendable so the access goes through an isolated assertion.
         MainActor.assumeIsolated {
@@ -712,6 +730,7 @@ final class SubtitlesPageViewController: UIViewController {
     }
 
     private func loadURL(_ url: String) {
+        defer { updateAlignment() }
         let normalizedURL = Self.trimmedURL(url)
         if normalizedURL != loadedURL {
             loadedURL = normalizedURL
@@ -722,6 +741,8 @@ final class SubtitlesPageViewController: UIViewController {
             }
             subtitleRow = nil
             wordPayload = nil
+            baseLines = []
+            updateAlignment()
             translationRow = nil
             rowPhase = .fetching
             translationRowPhase = .idle
@@ -860,6 +881,7 @@ final class SubtitlesPageViewController: UIViewController {
             self.rowPhase = phase.0
             self.subtitleRow = phase.1
             self.wordPayload = loadedWordPayload
+            self.updateAlignment()
             self.render()
         }
     }
@@ -1124,6 +1146,7 @@ final class SubtitlesPageViewController: UIViewController {
     private func jumpToLine(_ index: Int) {
         guard lyricsView.lines.indices.contains(index) else { return }
         let line = lyricsView.lines[index]
+        guard !line.isUntranscribedGap else { return }
         // Blank spacer lines (the LRC `[end]` rows) are not jump targets.
         guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         pendingBrowseLaunch = nil
@@ -1152,8 +1175,9 @@ final class SubtitlesPageViewController: UIViewController {
 
         let previous = Int(context.playback.positionData.positionMilliseconds)
         lyricsView.jump(toLine: index)
-        seek(toMilliseconds: line.startMilliseconds)
-        jumpUndo.record(from: previous, to: line.startMilliseconds)
+        let local = currentTimeMap.transcriptToLocal(line.startMilliseconds)
+        seek(toMilliseconds: local)
+        jumpUndo.record(from: previous, to: local)
     }
 
     /// A moment an AI reply cites: the same jump as a line tap, landing on
@@ -1169,8 +1193,9 @@ final class SubtitlesPageViewController: UIViewController {
             )
             lyricsView.jump(toLine: target, scrollsToAnchor: true)
         }
-        seek(toMilliseconds: milliseconds)
-        jumpUndo.record(from: previous, to: milliseconds)
+        let local = currentTimeMap.transcriptToLocal(milliseconds)
+        seek(toMilliseconds: local)
+        jumpUndo.record(from: previous, to: local)
     }
 
     private func undoJump() {
@@ -1197,10 +1222,7 @@ final class SubtitlesPageViewController: UIViewController {
             }
             return
         }
-        let index = LyricDocument.activeLineIndex(
-            lines: lyricsView.lines, positionMilliseconds: jump.previousMilliseconds
-        )
-        lyricsView.jump(toLine: index, scrollsToAnchor: lyricsView.isFollowing)
+        lyricsView.jump(to: currentTimeMap.localToTranscript(jump.previousMilliseconds))
         seek(toMilliseconds: jump.previousMilliseconds)
     }
 
@@ -1307,8 +1329,54 @@ final class SubtitlesPageViewController: UIViewController {
 
     // MARK: - Lyrics
 
+    private var playbackMapping: AudioTimeMap.PlaybackMapping {
+        currentTimeMap.localToTranscript(Int(context.playback.positionData.positionMilliseconds))
+    }
+
+    private var eligibleAlignment: AudioAlignmentStore.Request? {
+        guard !isBrowsingOtherEpisode, let loadedURL, let wordPayload,
+              let session = context.playback.mediaSession,
+              Self.trimmedURL(context.playback.currentEpisode?.enclosureUrl) == loadedURL else { return nil }
+        return AudioAlignmentStore.Request(enclosure: loadedURL, payload: wordPayload, session: session)
+    }
+
+    private func updateAlignment() {
+        let request = eligibleAlignment
+        guard alignmentRequest != request else { return }
+        alignmentTask?.cancel()
+        alignmentTask = nil
+        alignmentRequest = nil
+        applyTimeMap(.identity)
+        guard let request, isSubtitlesVisible, viewIfLoaded?.window != nil else { return }
+        alignmentRequest = request
+        let api = context.api
+        alignmentTask = Task(priority: .utility) { [weak self] in
+            let store = AudioAlignmentStore.shared
+            let resolved = try? await store.resolve(request, api: api)
+            guard !Task.isCancelled, let self, self.alignmentRequest == request else { return }
+            self.alignmentTask = nil
+            guard let map = resolved, self.eligibleAlignment == request, request.file.isCurrent else {
+                self.alignmentRequest = nil
+                return
+            }
+            self.applyTimeMap(map)
+            await store.store(map, for: request)
+        }
+    }
+
+    private func applyTimeMap(_ map: AudioTimeMap) {
+        guard currentTimeMap != map else { return }
+        currentTimeMap = map
+        if isReady { displayLyrics() }
+    }
+
     private func reloadLyrics() {
-        let lines = currentLyricLines()
+        baseLines = currentLyricLines()
+        displayLyrics()
+    }
+
+    private func displayLyrics() {
+        let lines = LyricDocument.insertingUntranscribedGaps(into: baseLines, timeMap: currentTimeMap)
         let currentLoadedURL = Self.trimmedURL(loadedURL)
         let activeLaunch: PendingBrowseLaunch?
         if let launch = pendingBrowseLaunch,
@@ -1353,13 +1421,17 @@ final class SubtitlesPageViewController: UIViewController {
         if isBrowsingOtherEpisode {
             positionMilliseconds = activeLaunch?.targetMilliseconds ?? 0
         } else {
-            positionMilliseconds = Int(context.playback.positionData.positionMilliseconds)
+            switch playbackMapping {
+            case .transcript(let milliseconds): positionMilliseconds = milliseconds
+            case .untranscribedGap(let index): positionMilliseconds = currentTimeMap.gaps[index].transcriptAnchorMs
+            }
         }
         lyricsView.updateDocument(
             lines: lines,
             positionMilliseconds: positionMilliseconds,
             findState: findState
         )
+        if !isBrowsingOtherEpisode { lyricsView.setProgress(mapping: playbackMapping, immediately: true) }
         syncKeptMarks()
 
         if activeLaunch != nil {
@@ -1420,7 +1492,7 @@ final class SubtitlesPageViewController: UIViewController {
     /// The selected line's text as the active display mode shows it (with the
     /// original fallback), for copy, share and Ask AI.
     private func lineText(_ index: Int) -> String? {
-        guard lyricsView.lines.indices.contains(index) else { return nil }
+        guard lyricsView.lines.indices.contains(index), !lyricsView.lines[index].isUntranscribedGap else { return nil }
         let text = lyricsView.lines[index].displayedText(display)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
@@ -1446,7 +1518,7 @@ final class SubtitlesPageViewController: UIViewController {
     }
 
     private func isKept(_ index: Int) -> Bool {
-        guard lyricsView.lines.indices.contains(index), let url = loadedURL else { return false }
+        guard lyricsView.lines.indices.contains(index), !lyricsView.lines[index].isUntranscribedGap, let url = loadedURL else { return false }
         return momentStore.contains(episode: url, start: lyricsView.lines[index].startMilliseconds)
     }
 
@@ -1541,6 +1613,7 @@ final class SubtitlesPageViewController: UIViewController {
     func toggleMoment(at index: Int) {
         guard lyricsView.lines.indices.contains(index), let source = momentSource() else { return }
         let line = lyricsView.lines[index]
+        guard !line.isUntranscribedGap else { return }
         Haptics.tap()
         if momentStore.contains(episode: source.enclosureURL, start: line.startMilliseconds) {
             momentStore.remove(episode: source.enclosureURL, start: line.startMilliseconds)

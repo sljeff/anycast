@@ -31,6 +31,34 @@ struct EpisodeChaptersTests {
         #expect(chapters.map(\.title) == ["Intro", "News", "Interview"])
     }
 
+    @Test("Full-width brackets/colons, bullets, numbering and >=60m timestamps parse")
+    func parsesChinesePodcastForms() {
+        let showNotes = """
+        【04:04】开场闲聊
+        （08:15）历史背景
+        - 12:30 核心话题
+        • 20：00 延伸讨论
+        1. 65:10 结语与推荐
+        """
+        let chapters = EpisodeChapters.parse(plainText: showNotes)
+        #expect(chapters.map(\.startMilliseconds) == [244_000, 495_000, 750_000, 1_200_000, 3_910_000])
+        #expect(chapters.map(\.title) == ["开场闲聊", "历史背景", "核心话题", "延伸讨论", "结语与推荐"])
+    }
+
+    @Test("A stray non-ascending timestamp does not discard the real timeline")
+    func extractsLongestAscendingRun() {
+        let showNotes = """
+        20:00 今晚直播预告
+        00:00 片头
+        05:30 第一部分
+        18:45 第二部分
+        00:00 片尾曲
+        """
+        let chapters = EpisodeChapters.parse(plainText: showNotes)
+        #expect(chapters.map(\.startMilliseconds) == [0, 330_000, 1_125_000])
+        #expect(chapters.map(\.title) == ["片头", "第一部分", "第二部分"])
+    }
+
     @Test("One timestamp, or starts out of order, mean no chapters")
     func rejectsWeakLists() {
         #expect(EpisodeChapters.parse(plainText: "(00:10:00) Only one").isEmpty)

@@ -49,6 +49,16 @@ public actor EpisodeCacheStore {
     private let configuration: Configuration
 
     private var inFlight: [String: Task<URL, Error>] = [:]
+    private var automaticURL: String?
+    private var protectedURL: String?
+    private var retiringDownload: Task<URL, Error>?
+    private var handles: [String: ProgressiveAudioHandle] = [:]
+
+    public func cachedAudioFile(for url: String) async -> CachedAudioFile? {
+        guard let file = await cachedFile(for: url) else { return nil }
+        return CachedAudioFile(url: file)
+    }
+
     private var lastCleanupAt: Int64 = 0  // epoch-ms zero: first read always schedules
     private var cleanupTask: Task<Void, Never>?
 
@@ -72,6 +82,15 @@ public actor EpisodeCacheStore {
             configuration.protocolClasses = protocolClasses
         }
         self.sessionConfiguration = configuration
+        let staging = directory.appending(path: ".staging")
+        // All stores in this process share ownership. Only sweep abandoned producer files.
+        for file in (try? FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
+        where file.pathExtension == "part" && !file.lastPathComponent.hasPrefix(ProgressiveAudioHandle.processPrefix) {
+            if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
     }
 
     // MARK: - Read path (play: cache hit → local file)
@@ -85,7 +104,7 @@ public actor EpisodeCacheStore {
         guard let row = await meta.entry(forURL: url) else { return nil }
         guard let name = row.relativePath else { return nil }
         let fileURL = directory.appendingPathComponent(name, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        guard Self.validCachedFile(fileURL, row: row) else { return nil }
 
         if let id = row._id {
             await meta.updateTouched(_id: id, toMilliseconds: nowMilliseconds())
@@ -100,7 +119,7 @@ public actor EpisodeCacheStore {
         var urls: [String] = []
         for row in await meta.allRows() {
             guard let url = row.url, let name = row.relativePath else { continue }
-            if FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path) {
+            if Self.validCachedFile(directory.appendingPathComponent(name), row: row) {
                 urls.append(url)
             }
         }
@@ -110,104 +129,140 @@ public actor EpisodeCacheStore {
 
     // MARK: - Download path (manual download + play-to-cache)
 
-    /// Starts (or joins) a full-file download, reporting progress as 0…1
-    /// (`nil` when the size is unknown). Registering the task lets
-    /// `remove(url:)` cancel it — deleting a card mid-download at least
-    /// stops the transfer, which the fork could not do.
     @discardableResult
     public func startDownload(
         url: String,
         onProgress: @escaping @Sendable (Double?) -> Void = { _ in }
     ) -> Task<URL, Error> {
+        if automaticURL == url { automaticURL = nil }
+        return download(url: url, onProgress: onProgress)
+    }
+
+    public func playbackSource(for url: String) async -> PlaybackAudioSource {
+        guard let remote = URL(string: url) else { return .invalid }
+        if let file = await cachedAudioFile(for: url), file.isCurrent { return .file(file) }
+        return reservePlaybackAfterMiss(url: url, remote: remote)
+    }
+
+    // A miss is only a hint. The producer rechecks disk before making its request.
+    func reservePlaybackAfterMiss(url: String, remote: URL) -> PlaybackAudioSource {
+        guard protectedURL == url, ["http", "https"].contains(remote.scheme?.lowercased()) else { return .direct(remote) }
+        if let handle = handles[url] { return .progressive(handle) }
+        automaticURL = url
+        _ = download(url: url, after: retiringDownload, onProgress: { _ in })
+        guard let handle = handles[url] else { return .direct(remote) }
+        return .progressive(handle)
+    }
+
+    public func selectPlayback(url: String?) async {
+        protectedURL = url
+        guard let previous = automaticURL, previous != url, let id = handles[previous]?.id else { return }
+        await cancelAutomatic(url: previous, producerID: id)
+    }
+
+    public func cancelAutomatic(url previous: String, producerID: UUID) async {
+        guard automaticURL == previous, handles[previous]?.id == producerID else { return }
+        automaticURL = nil
+        retiringDownload = inFlight.removeValue(forKey: previous)
+        retiringDownload?.cancel()
+        handles[previous] = nil
+    }
+
+    public func automaticDownload(url: String, onProgress: @escaping @Sendable (Double?) -> Void) async -> Task<URL, Error> {
+        guard protectedURL == url else { return Task { throw CancellationError() } }
+        if let existing = inFlight[url] { handles[url]?.onProgress(onProgress); return existing }
+        automaticURL = url
+        return download(url: url, after: retiringDownload, onProgress: onProgress)
+    }
+
+    private func download(url: String, after previous: Task<URL, Error>? = nil,
+                          onProgress: @escaping @Sendable (Double?) -> Void) -> Task<URL, Error> {
         if let existing = inFlight[url] {
+            handles[url]?.onProgress(onProgress)
             return existing
         }
-        let task = Task { [weak self] in
-            guard let self else { throw DownloadError.storageFailure }
+        guard let remote = URL(string: url) else { return Task { throw DownloadError.storageFailure } }
+        let handle = ProgressiveAudioHandle(url: remote, directory: directory)
+        handles[url] = handle
+        handle.onProgress(onProgress)
+        let task = Task {
+            defer { finished(url: url, generation: handle.id) }
             do {
-                let file = try await self.performDownload(url: url, onProgress: onProgress)
-                await self.finished(url: url)
+                let file = try await performDownload(url: url, handle: handle, after: previous)
+                handle.finishCommit()
                 return file
             } catch {
-                await self.finished(url: url)
+                handle.failBeforeEOF(error)
                 throw error
             }
         }
+        handle.bind(task)
         inFlight[url] = task
         return task
     }
 
-    private func finished(url: String) {
+    private func finished(url: String, generation: UUID) {
+        guard handles[url]?.id == generation else { return }
+        if automaticURL == url { automaticURL = nil }
         inFlight[url] = nil
+        handles[url] = nil
     }
 
-    /// The download itself: a `URLSessionDownloadTask` (streamed to disk by
-    /// the system — no whole-file memory footprint), moved into place on
-    /// completion, indexed in the meta DB, then cleanup is scheduled.
+    private func checkDownload(url: String, generation: UUID) throws {
+        try Task.checkCancellation()
+        guard handles[url]?.id == generation else { throw CancellationError() }
+    }
+
     private func performDownload(
-        url: String,
-        onProgress: @escaping @Sendable (Double?) -> Void
+        url: String, handle: ProgressiveAudioHandle, after previous: Task<URL, Error>?
     ) async throws -> URL {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let generation = handle.id
+        defer { try? FileManager.default.removeItem(at: handle.staging) }
+        _ = await previous?.result
+        try checkDownload(url: url, generation: generation)
+        try? FileManager.default.createDirectory(at: handle.staging.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         let existingRow = await meta.entry(forURL: url)
 
         guard let requestURL = URL(string: url) else {
             throw DownloadError.storageFailure
         }
+        try checkDownload(url: url, generation: generation)
         var request = URLRequest(url: requestURL)
-        if let eTag = existingRow?.eTag {
-            request.setValue(eTag, forHTTPHeaderField: "If-None-Match")
-        }
-
-        let outcome = try await Self.runDownload(
-            configuration: sessionConfiguration,
-            request: request,
-            onProgress: onProgress
-        )
-
-        // 304: the indexed file is still good — extend its life (fork
-        // behavior on http-cache revalidation) and return it.
-        if outcome.response.statusCode == 304, let row = existingRow, let name = row.relativePath {
-            let fileURL = directory.appendingPathComponent(name, isDirectory: false)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                var updated = row
-                updated.touched = nowMilliseconds()
-                updated.validTill = Self.validTill(response: outcome.response, now: nowMilliseconds(),
-                                                   stalePeriod: configuration.stalePeriodMilliseconds)
-                await meta.upsert(row: updated)
-                onProgress(1)
-                scheduleCleanup()
-                return fileURL
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let row = existingRow, let name = row.relativePath,
+           Self.validCachedFile(directory.appendingPathComponent(name), row: row) {
+            if protectedURL == url {
+                let file = directory.appendingPathComponent(name)
+                try handle.adopt(file, expectedLength: row.length)
+                return file
             }
+            if let eTag = row.eTag { request.setValue(eTag, forHTTPHeaderField: "If-None-Match") }
         }
 
-        guard (200..<300).contains(outcome.response.statusCode) else {
-            throw DownloadError.httpStatus(outcome.response.statusCode)
+        let outcome = try await handle.run(configuration: sessionConfiguration, request: request)
+        try checkDownload(url: url, generation: generation)
+
+        guard let length = try Self.validateDownload(response: outcome.response, file: handle.staging) else {
+            guard var row = existingRow, let name = row.relativePath else { throw DownloadError.httpStatus(304) }
+            let fileURL = directory.appendingPathComponent(name, isDirectory: false)
+            guard Self.validCachedFile(fileURL, row: row) else { throw DownloadError.httpStatus(304) }
+            row.touched = nowMilliseconds()
+            row.validTill = Self.validTill(response: outcome.response, now: nowMilliseconds(),
+                                          stalePeriod: configuration.stalePeriodMilliseconds)
+            await meta.upsert(row: row)
+            try checkDownload(url: url, generation: generation)
+            scheduleCleanup()
+            return fileURL
         }
 
-        let fileName = Self.fileName(
-            for: existingRow,
-            contentType: outcome.response.value(forHTTPHeaderField: "Content-Type"),
-            now: nowMilliseconds()
-        )
+        let fileName = UUIDv1.generate(nowMilliseconds: nowMilliseconds()) + outcome.suffix
         let finalURL = directory.appendingPathComponent(fileName, isDirectory: false)
 
-        // A re-download that changed extension gets a fresh UUIDv1 name —
-        // the old file goes away (fork `_setDataFromHeaders`).
-        if let old = existingRow?.relativePath, old != fileName {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(old))
-        }
-        try? FileManager.default.removeItem(at: finalURL)
-        do {
-            try FileManager.default.moveItem(at: outcome.fileLocation, to: finalURL)
-        } catch {
-            try? FileManager.default.removeItem(at: outcome.fileLocation)
-            throw DownloadError.storageFailure
-        }
+        try checkDownload(url: url, generation: generation)
 
-        let attributes = try? FileManager.default.attributesOfItem(atPath: finalURL.path)
-        let length = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard rename(handle.staging.path, finalURL.path) == 0 else { throw DownloadError.storageFailure }
+
         await meta.upsert(row: CacheMetaDatabase.CacheObjectRow(
             _id: nil,
             url: url,
@@ -219,90 +274,56 @@ public actor EpisodeCacheStore {
             touched: nowMilliseconds(),
             length: length
         ))
-        onProgress(1)
+        do {
+            guard await meta.entry(forURL: url)?.relativePath == fileName else { throw DownloadError.storageFailure }
+            try checkDownload(url: url, generation: generation)
+        } catch {
+            try? FileManager.default.removeItem(at: finalURL)
+            await meta.delete(url: url, matching: fileName)
+            throw error
+        }
+        if let old = existingRow?.relativePath, old != fileName {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(old))
+        }
         scheduleCleanup()
         return finalURL
     }
 
-    /// One download through the system streaming path. The delegate moves
-    /// the system's temporary file somewhere stable before the continuation
-    /// resumes (iOS deletes it otherwise).
-    private struct DownloadOutcome: Sendable {
-        var response: HTTPURLResponse
-        var fileLocation: URL
+    static func validateDownload(response: HTTPURLResponse, file: URL) throws -> Int64? {
+        guard response.value(forHTTPHeaderField: "Content-Range") == nil else { throw DownloadError.storageFailure }
+        if response.statusCode == 304 { return nil }
+        guard response.statusCode == 200 else { throw DownloadError.httpStatus(response.statusCode) }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else {
+            throw DownloadError.storageFailure
+        }
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isIdentityEncoded = encoding == nil || encoding == "" || encoding == "identity"
+        if isIdentityEncoded {
+            if let rawLength = response.value(forHTTPHeaderField: "Content-Length") {
+                let trimmed = rawLength.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let expected = Int64(trimmed), expected > 0, expected == size else {
+                    throw DownloadError.storageFailure
+                }
+            }
+            if response.expectedContentLength >= 0, response.expectedContentLength != size {
+                throw DownloadError.storageFailure
+            }
+        }
+        return size
     }
 
-    private static func runDownload(
-        configuration: URLSessionConfiguration,
-        request: URLRequest,
-        onProgress: @escaping @Sendable (Double?) -> Void
-    ) async throws -> DownloadOutcome {
-        try await withCheckedThrowingContinuation { continuation in
-            let delegate = DownloadDelegate(continuation: continuation, onProgress: onProgress)
-            // One session per download, invalidated when the delegate is
-            // done with it — the injected protocolClasses ride along.
-            let session = URLSession(configuration: configuration,
-                                     delegate: delegate,
-                                     delegateQueue: nil)
-            delegate.finish = { [weak session] in session?.finishTasksAndInvalidate() }
-            session.downloadTask(with: request).resume()
+    private static func validCachedFile(_ file: URL, row: CacheMetaDatabase.CacheObjectRow) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return false }
+        if let expected = row.length {
+            return expected > 0 && size == expected
         }
-    }
-
-    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let continuation: CheckedContinuation<DownloadOutcome, any Error>
-        let onProgress: @Sendable (Double?) -> Void
-        var finish: (() -> Void)?
-
-        init(continuation: CheckedContinuation<DownloadOutcome, any Error>,
-             onProgress: @escaping @Sendable (Double?) -> Void) {
-            self.continuation = continuation
-            self.onProgress = onProgress
-        }
-
-        private func done(_ resume: () -> Void) {
-            resume()
-            finish?()
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            downloadTask: URLSessionDownloadTask,
-            didWriteData bytesWritten: Int64,
-            totalBytesWritten: Int64,
-            totalBytesExpectedToWrite: Int64
-        ) {
-            guard totalBytesExpectedToWrite > 0 else { return }
-            onProgress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            downloadTask: URLSessionDownloadTask,
-            didFinishDownloadingTo location: URL
-        ) {
-            // Park the file outside the system's cleanup scope.
-            let parked = FileManager.default.temporaryDirectory
-                .appendingPathComponent("anycast-dl-\(UUID().uuidString)")
-            do {
-                try? FileManager.default.removeItem(at: parked)
-                try FileManager.default.moveItem(at: location, to: parked)
-            } catch {
-                done { continuation.resume(throwing: DownloadError.storageFailure) }
-                return
-            }
-            guard let response = downloadTask.response as? HTTPURLResponse else {
-                try? FileManager.default.removeItem(at: parked)
-                done { continuation.resume(throwing: DownloadError.storageFailure) }
-                return
-            }
-            done { continuation.resume(returning: DownloadOutcome(response: response, fileLocation: parked)) }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-            guard let error else { return } // success path resumed in didFinishDownloadingTo
-            done { continuation.resume(throwing: error) }
-        }
+        return true
     }
 
     // MARK: - Removal (K3 cascade: deleting a queue entry deletes its cache)
@@ -311,11 +332,25 @@ public actor EpisodeCacheStore {
     /// meta row.
     public func remove(url: String) async {
         inFlight[url]?.cancel()
+        if automaticURL == url {
+            retiringDownload = inFlight[url]
+            automaticURL = nil
+        }
         inFlight[url] = nil
+        handles[url] = nil
         if let row = await meta.entry(forURL: url), let name = row.relativePath {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+            await meta.delete(url: url, matching: name)
+        } else if inFlight[url] == nil {
+            await meta.delete(forURL: url)
         }
-        await meta.delete(forURL: url)
+    }
+
+    public func discard(url: String, file: CachedAudioFile) async {
+        guard let row = await meta.entry(forURL: url), let name = row.relativePath,
+              directory.appendingPathComponent(name) == file.url, file.isCurrent else { return }
+        try? FileManager.default.removeItem(at: file.url)
+        await meta.delete(url: url, matching: name)
     }
 
     // MARK: - Settings: space used and clearing
@@ -341,7 +376,7 @@ public actor EpisodeCacheStore {
     public func clearCached(keeping urls: Set<String>) async -> Int {
         var removed = 0
         for row in await meta.allRows() {
-            if let url = row.url, urls.contains(url) || inFlight[url] != nil { continue }
+            if let url = row.url, urls.contains(url) || protectedURL == url || inFlight[url] != nil { continue }
             await deleteRow(row)
             removed += 1
         }
@@ -399,10 +434,15 @@ public actor EpisodeCacheStore {
     }
 
     private func deleteRow(_ row: CacheMetaDatabase.CacheObjectRow) async {
+        if let url = row.url {
+            guard protectedURL != url, inFlight[url] == nil else { return }
+        }
         if let name = row.relativePath {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
-        if let id = row._id {
+        if let url = row.url, let name = row.relativePath {
+            await meta.delete(url: url, matching: name)
+        } else if let id = row._id {
             await meta.delete(_id: id)
         } else if let url = row.url {
             await meta.delete(forURL: url)
@@ -411,37 +451,27 @@ public actor EpisodeCacheStore {
 
     // MARK: - Name / expiry helpers
 
-    /// `<uuidv1><ext>`: a fresh time-based UUID for a new object; an
-    /// existing object keeps its name unless the extension changed.
-    static func fileName(
-        for existingRow: CacheMetaDatabase.CacheObjectRow?,
-        contentType: String?,
-        now: Int64
-    ) -> String {
-        let ext = fileExtension(forContentType: contentType)
-        if let oldName = existingRow?.relativePath, oldName.hasSuffix(ext) {
-            return oldName
-        }
-        return UUIDv1.generate(nowMilliseconds: now) + ext
-    }
-
-    /// `validTill` from HTTP cache headers when the origin states a max-age
-    /// (the real-device fixture follows `Cache-Control: max-age=604800`),
-    /// else `now + stalePeriod`.
+    /// `validTill` uses the longer of the origin's `Cache-Control: max-age`
+    /// and `now + stalePeriod` (30 days), so short DAI CDN `max-age` values
+    /// (e.g. 1 hour) never evict a cached episode out from under the listener.
     static func validTill(response: HTTPURLResponse, now: Int64, stalePeriod: Int64) -> Int64 {
+        let minimum = now + stalePeriod
         let maxAgeMilliseconds: Int64? = response.value(forHTTPHeaderField: "Cache-Control")?
             .split(separator: ",")
             .compactMap { part -> Int64? in
                 let trimmed = part.trimmingCharacters(in: .whitespaces)
                 guard trimmed.lowercased().hasPrefix("max-age=") else { return nil }
-                return Int64(trimmed.dropFirst("max-age=".count)) .map { $0 * 1000 }
+                return Int64(trimmed.dropFirst("max-age=".count)).map { $0 * 1000 }
             }
             .first
-        guard let maxAge = maxAgeMilliseconds else { return now + stalePeriod }
+        guard let maxAge = maxAgeMilliseconds else { return minimum }
+        let headerValidTill: Int64
         if let date = response.value(forHTTPHeaderField: "Date").flatMap({ Self.parseHTTPDate($0) }) {
-            return date + maxAge
+            headerValidTill = date + maxAge
+        } else {
+            headerValidTill = now + maxAge
         }
-        return now + maxAge
+        return max(headerValidTill, minimum)
     }
 
     static func parseHTTPDate(_ string: String) -> Int64? {

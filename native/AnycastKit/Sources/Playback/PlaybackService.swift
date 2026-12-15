@@ -8,9 +8,7 @@ import Observation
 /// (K3, docs/migration/04 §1.2).
 ///
 /// Behavior pinned by 05 §5.1 (unit-tested against a scriptable engine):
-/// - cache hit loads the local file at `playedDuration`; a miss streams the
-///   URL while a full-file download runs in parallel (the old double-pull,
-///   deliberately kept for v1 — 08 §5.3);
+/// - cache hits load locally. Misses share a single stream with the cache.
 /// - a completed track is REMOVED from the queue (with its subtitle,
 ///   translation and cache file), then the new head plays; an emptied queue
 ///   pauses and clears the player pointer;
@@ -91,17 +89,31 @@ public final class PlaybackService {
     private let nowMilliseconds: @Sendable () -> Int64
     private var settings: AppSettings
 
-    /// Notified after a completed episode leaves the queue. Production sets
-    /// no pollers here: transcripts outlive the queue entry (not the Dart
-    /// removeTop cascade).
     public var onEpisodeRemoved: ((String) -> Void)?
     /// Asked once per completed episode; true holds the next episode paused
     /// even with continuous play on (the sleep timer's "End of episode").
     public var shouldStopAtEpisodeEnd: (() -> Bool)?
 
-    /// The enclosure URL of the source the engine currently holds (the Dart
-    /// `mediaItem.value?.id` comparison in seekAndPlayByEpisode).
-    private var loadedEnclosureURL: String?
+    public struct MediaSession: Equatable, Sendable {
+        public let id: UUID
+        public let enclosureURL: String
+        public let source: URL
+        public enum SourceKind: Equatable, Sendable {
+            case file, progressive(producerID: UUID), remote
+        }
+        public fileprivate(set) var sourceKind: SourceKind = .file
+        public fileprivate(set) var file: CachedAudioFile?
+        public fileprivate(set) var durationMilliseconds: Int64?
+    }
+
+    public private(set) var mediaSession: MediaSession?
+    private var playbackGeneration = UUID()
+    private var engineItemID: UUID?
+    private var attemptedRecovery = false
+    private var wantsPlayback = false
+    private var trustedPosition: Int64 = 0
+    private var downloadRequests: [String: UUID] = [:]
+
     private var lastProgressPersistAt: Int64 = 0
 
     /// The engine is attaching an item (until ready or failed).
@@ -150,14 +162,8 @@ public final class PlaybackService {
         self.nowPlaying = nowPlaying
         self.nowMilliseconds = nowMilliseconds
         self.speed = Float(settings.speed)
-
-        engine.events = { [weak self] event in
-            self?.handle(event)
-        }
     }
 
-    /// Awaits every pending store write (test determinism; also usable on
-    /// app termination).
     public func flushStoreWrites() async {
         while let task = storeWrites.popLast() {
             await task.value
@@ -165,11 +171,16 @@ public final class PlaybackService {
         storeWrites.removeAll()
     }
 
-    // MARK: - Cold-start restore (no source preloaded)
+    private func beginPlaybackSelection() {
+        playbackGeneration = UUID()
+        engineItemID = nil
+        engine.events = nil
+        mediaSession = nil
+        attemptedRecovery = false
+        wantsPlayback = false
+        resetLoading()
+    }
 
-    /// Startup DAG step: restore the pointer and the queue for display —
-    /// position shows `playedDuration`, the engine stays EMPTY until the
-    /// user actually plays (docs/migration/04 §3.2).
     public func restore(pointer: PlayerPointer?, settings: AppSettings) async {
         self.settings = settings
         self.speed = Float(settings.speed)
@@ -190,14 +201,20 @@ public final class PlaybackService {
     /// full path — pointer, history, load, activate, play.
     public func playByEpisode(_ episode: PlaylistEpisodeRow) async {
         guard let playlistId = episode.playlistId else { return }
+        beginPlaybackSelection()
+        wantsPlayback = true
+        let generation = playbackGeneration
         currentPlaylistId = playlistId
         currentEpisode = episode
         initProgress()
         if queue.first?.enclosureUrl != episode.enclosureUrl {
-            queue = (try? await store.episodes(playlistId: playlistId)) ?? []
+            let rows = (try? await store.episodes(playlistId: playlistId)) ?? []
+            guard generation == playbackGeneration else { return }
+            queue = rows
         }
 
         try? await store.insertHistory(episode: episode)
+        guard generation == playbackGeneration else { return }
         trackStoreWrite { try await self.store.savePointer(playlistId: playlistId) }
 
         await setByEpisodeInner(episode)
@@ -205,8 +222,14 @@ public final class PlaybackService {
         // suspended already emptied the player; the load was dropped by the
         // identity guard there. Do not re-activate the audio session for an
         // episode that is no longer current.
-        guard currentEpisode?.enclosureUrl == episode.enclosureUrl else { return }
+        guard generation == playbackGeneration else { return }
+        await resumeLoadedItem()
+    }
+
+    private func resumeLoadedItem() async {
+        guard let identifier = mediaSession?.id, wantsPlayback else { return }
         await session.activateForPlayback()
+        guard mediaSession?.id == identifier, wantsPlayback else { return }
         clearPlaybackError()
         engine.playImmediately()
         // As in play(): the tapped card's glyph flips without waiting for
@@ -214,11 +237,9 @@ public final class PlaybackService {
         setPlaying(true)
     }
 
-    /// Load without playing — the reorder-involving-index-0 path
-    /// (`setByEpisode`, pause + reload; the 100 ms blocking sleep of the
-    /// Dart `move()` is cargo cult and NOT ported — 08 §11.4).
     public func setByEpisode(_ episode: PlaylistEpisodeRow) async {
         guard let playlistId = episode.playlistId else { return }
+        beginPlaybackSelection()
         currentPlaylistId = playlistId
         currentEpisode = episode
         initProgress()
@@ -226,18 +247,13 @@ public final class PlaybackService {
         await setByEpisodeInner(episode)
     }
 
-    /// The Dart `autoSet`: cache hit → local file at the saved position;
-    /// miss → stream the URL while the full file downloads in parallel.
-    /// Metadata publishes BEFORE the load completes (08 §12.2); the load
-    /// future itself is discarded (failures arrive as engine events, K6).
     private func setByEpisodeInner(_ episode: PlaylistEpisodeRow) async {
         guard let urlString = episode.enclosureUrl else { return }
         let initialPosition = episode.playedDuration ?? 0
-        loadedEnclosureURL = urlString
+        trustedPosition = initialPosition
         lastProgressPersistAt = nowMilliseconds()
         clearPlaybackError()
 
-        // mediaItem timing: published the moment loading is initiated.
         nowPlaying.update(
             metadata: NowPlayingController.Metadata(
                 title: episode.title ?? "",
@@ -250,54 +266,104 @@ public final class PlaybackService {
             playing: false
         )
 
-        let cachedFile = await cache.cachedFile(for: urlString)
-        // The lookup suspended — a concurrent play of another episode may
-        // have taken over by now. Never load a stale source over the newer
-        // selection: the engine item and `loadedEnclosureURL` diverging
-        // makes the next same-episode seek and the progress persistence
-        // act on the wrong episode.
-        guard loadedEnclosureURL == urlString else { return }
-        if let file = cachedFile {
-            engine.load(url: file, initialPositionMilliseconds: initialPosition)
-        } else if let remote = URL(string: urlString) {
-            engine.load(url: remote, initialPositionMilliseconds: initialPosition)
-            cacheStates[urlString] = 0
-            observeDownload(urlString)
-        } else {
+        let generation = playbackGeneration
+        await cache.selectPlayback(url: urlString)
+        guard generation == playbackGeneration else { return }
+        let source = await cache.playbackSource(for: urlString)
+        guard generation == playbackGeneration, currentEpisode?.enclosureUrl == urlString else { return }
+        load(source, for: urlString)
+    }
+
+    private func load(_ source: PlaybackAudioSource, for enclosure: String) {
+        let identifier = UUID()
+        let url: URL
+        let kind: MediaSession.SourceKind
+        var cached: CachedAudioFile?
+        switch source {
+        case .file(let file):
+            url = file.url
+            cached = file
+            kind = .file
+        case .progressive(let handle):
+            url = handle.originalURL
+            kind = .progressive(producerID: handle.id)
+        case .direct(let remote):
+            url = remote
+            kind = .remote
+        case .invalid:
             playbackError = "Invalid audio URL"
+            return
+        }
+        engineItemID = identifier
+        mediaSession = MediaSession(id: identifier, enclosureURL: enclosure, source: url, sourceKind: kind, file: cached)
+        engine.events = { [weak self] event in
+            guard let self, self.engineItemID == identifier else { return }
+            if self.mediaSession == nil {
+                switch event {
+                case .playingChanged, .loadingChanged: break
+                default: return
+                }
+            }
+            self.handle(event)
+        }
+        clearPlaybackError()
+        if case .progressive(let handle) = source {
+            observe(handle, enclosure: enclosure, identifier: identifier)
+            engine.load(progressive: handle, initialPositionMilliseconds: trustedPosition)
+        } else {
+            engine.load(url: url, initialPositionMilliseconds: trustedPosition)
         }
     }
 
-    /// Download progress → the card state map (the old
-    /// `key2FileResponse`/`CacheController.get`).
-    private func observeDownload(_ urlString: String) {
+    private func recover(from failure: MediaSession) async {
+        let generation = playbackGeneration
+        let enclosure = failure.enclosureURL
+        let source: PlaybackAudioSource
+        switch failure.sourceKind {
+        case .file, .progressive:
+            if failure.sourceKind == .file, let file = failure.file {
+                await cache.discard(url: enclosure, file: file)
+                if generation == playbackGeneration { cacheStates[enclosure] = nil }
+            } else if case .progressive(let producerID) = failure.sourceKind {
+                await cache.cancelAutomatic(url: enclosure, producerID: producerID)
+            }
+            guard let remote = URL(string: enclosure) else { return }
+            source = .direct(remote)
+        case .remote:
+            guard let cached = await cache.cachedAudioFile(for: enclosure), cached.isCurrent else { return }
+            source = .file(cached)
+        }
+        guard generation == playbackGeneration, mediaSession == nil else { return }
+        resetLoading()
+        load(source, for: enclosure)
+        await resumeLoadedItem()
+    }
+
+    private func observe(_ handle: ProgressiveAudioHandle, enclosure: String, identifier: UUID) {
+        let generation = playbackGeneration
+        downloadRequests[enclosure] = identifier
+        cacheStates[enclosure] = 0
+        handle.onProgress { [weak self] value in
+            guard let value, value < 1 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.downloadRequests[enclosure] == identifier,
+                      DownloadProgressStep.isVisibleChange(from: self.cacheStates[enclosure], to: value) else { return }
+                self.cacheStates[enclosure] = value
+            }
+        }
         Task { [weak self] in
-            guard let self else { return }
-            let task = await self.cache.startDownload(url: urlString) { [weak self] progress in
-                Task { @MainActor in
-                    guard let self, let progress,
-                          DownloadProgressStep.isVisibleChange(from: self.cacheStates[urlString], to: progress)
-                    else { return }
-                    self.cacheStates[urlString] = progress
-                }
+            let file = try? await handle.awaitCommit()
+            guard let self, self.downloadRequests[enclosure] == identifier else { return }
+            self.downloadRequests[enclosure] = nil
+            guard let file, file.isCurrent else {
+                self.cacheStates[enclosure] = nil
+                return
             }
-            // The explicit completion set matters when this observer JOINED
-            // an in-flight download (the store reuses the existing task, so
-            // this onProgress never fires). A FAILED download must not read
-            // as complete: drop the entry so the card reverts to its
-            // not-downloaded display — same rule as the manual-download
-            // path in the playlist binder.
-            let downloadResult = try? await task.value
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if downloadResult != nil {
-                    if self.cacheStates[urlString] != nil {
-                        self.cacheStates[urlString] = 1
-                    }
-                } else {
-                    self.cacheStates.removeValue(forKey: urlString)
-                }
-            }
+            self.cacheStates[enclosure] = 1
+            guard generation == self.playbackGeneration, self.mediaSession?.id == identifier,
+                  self.mediaSession?.sourceKind == .progressive(producerID: handle.id),
+                  self.mediaSession?.enclosureURL == enclosure else { return }
+            self.mediaSession?.file = file
         }
     }
 
@@ -312,17 +378,14 @@ public final class PlaybackService {
 
     /// Resume/pause entry (mini player, lock screen toggle, lyrics tap).
     public func play() async {
-        if !engine.hasItem {
+        wantsPlayback = true
+        guard engine.hasItem, mediaSession != nil else {
+            if playbackError != nil { await retry(); return }
             guard let episode = currentEpisode else { return }
             await playByEpisode(episode)
             return
         }
-        await session.activateForPlayback()
-        clearPlaybackError()
-        engine.playImmediately()
-        // The glyph flips now instead of after the engine's status hop; the
-        // engine's own playingChanged follows with the same value.
-        setPlaying(true)
+        await resumeLoadedItem()
         if let episode = currentEpisode {
             // K30: every resume re-inserts the history row (same id — the
             // delete+INSERT(REPLACE) preserves it). After the play call so
@@ -332,17 +395,17 @@ public final class PlaybackService {
     }
 
     public func pause() {
+        wantsPlayback = false
         engine.pause()
         saveProgressNow()
         setPlaying(false)
     }
 
-    /// The completed-transition pause: Dart's pause here is handler-level
-    /// and never persists (its only writer is the 2 s timer, gated on
-    /// isPlaying). The new head's initial seek has not landed yet either, so
+    /// The new head's initial seek may not have landed yet, so
     /// reading the engine position now would persist ~0 over the head's
     /// saved playedDuration.
     private func pauseEngineOnly() {
+        wantsPlayback = false
         engine.pause()
         setPlaying(false)
     }
@@ -356,59 +419,60 @@ public final class PlaybackService {
         }
     }
 
-    /// Progress-bar seek / mini-player +30 s — the `seekAndPlayByEpisode`
-    /// semantics: an unawaited pause first; SAME episode → seek + play
-    /// (no history insert); DIFFERENT → the Dart HANDLER-level reload (load
-    /// + play only — unlike a controller-level playByEpisode it inserts no
-    /// history row and writes no pointer). The target only enters memory;
-    /// the 2 s persist still owns the DB.
     public func seek(_ positionMilliseconds: Int64) async {
         guard let episode = currentEpisode else { return }
-        engine.pause()
-        if engine.hasItem && loadedEnclosureURL == episode.enclosureUrl {
-            engine.seek(toMilliseconds: positionMilliseconds)
-            await session.activateForPlayback()
-            clearPlaybackError()
-            engine.playImmediately()
-            return
+        let target = max(0, positionMilliseconds)
+        wantsPlayback = true
+        if engine.hasItem, mediaSession?.enclosureURL == episode.enclosureUrl {
+            trustedPosition = target
+            applyOptimisticSeekPosition(target)
+            engine.seek(toMilliseconds: target)
+            if !isPlaying {
+                await resumeLoadedItem()
+            }
+        } else {
+            engine.pause()
+            beginPlaybackSelection()
+            wantsPlayback = true
+            let generation = playbackGeneration
+            var updated = episode
+            updated.playedDuration = target
+            currentEpisode = updated
+            applyOptimisticSeekPosition(target)
+            await setByEpisodeInner(updated)
+            guard generation == playbackGeneration else { return }
+            await resumeLoadedItem()
         }
-        var updated = episode
-        updated.playedDuration = positionMilliseconds
-        currentEpisode = updated
-        await setByEpisodeInner(updated)
-        await session.activateForPlayback()
-        clearPlaybackError()
-        engine.playImmediately()
     }
 
-    /// ±10 s (lock screen, K1) and −10 s/+30 s (full-screen controls):
-    /// clamped to [0, duration] — a nil duration no longer crashes (K4),
-    /// it simply skips the upper clamp. No current episode (a drained or
-    /// cleared player) is a no-op, matching the controller-level seek
-    /// guard — a zombie card must not time-travel.
     public func seekByRelative(_ deltaMilliseconds: Int64) {
-        guard currentEpisode?.enclosureUrl != nil else { return }
+        guard mediaSession != nil else { return }
         var target = engine.positionMilliseconds + deltaMilliseconds
         if target < 0 { target = 0 }
         if let duration = engine.durationMilliseconds, target > duration {
             target = duration
         }
+        trustedPosition = target
+        applyOptimisticSeekPosition(target)
         engine.seek(toMilliseconds: target)
+    }
+
+    private func applyOptimisticSeekPosition(_ positionMilliseconds: Int64) {
+        let next = PositionData(
+            positionMilliseconds: positionMilliseconds,
+            bufferedMilliseconds: positionData.bufferedMilliseconds,
+            durationMilliseconds: mediaSession?.durationMilliseconds ?? positionData.durationMilliseconds
+        )
+        if next != positionData { positionData = next }
+        nowPlaying.updatePlaybackState(positionMilliseconds: positionMilliseconds, speed: speed, playing: isPlaying)
     }
 
     /// K6: manual retry after a failure — reload at the last known position.
     public func retry() async {
         guard let episode = currentEpisode else { return }
-        let position = max(engine.positionMilliseconds, episode.playedDuration ?? 0)
-        var updated = episode
-        updated.playedDuration = position
-        await setByEpisode(updated)
-        await session.activateForPlayback()
-        clearPlaybackError()
-        engine.playImmediately()
+        await seek(playbackError == nil ? episode.playedDuration ?? 0 : trustedPosition)
     }
 
-    /// K24: entering the background saves once more.
     public func applicationDidEnterBackground() {
         saveProgressNow()
     }
@@ -448,11 +512,12 @@ public final class PlaybackService {
         case let .playingChanged(playing):
             setPlaying(playing)
             nowPlaying.updatePlaybackState(
-                positionMilliseconds: engine.positionMilliseconds,
+                positionMilliseconds: engine.positionMilliseconds > 0 ? engine.positionMilliseconds : trustedPosition,
                 speed: speed,
                 playing: playing
             )
         case let .loadingChanged(loading):
+            if !loading { updateDuration(engine.durationMilliseconds) }
             isItemLoading = loading
             updateLoading()
         case let .bufferingChanged(buffering):
@@ -463,29 +528,42 @@ public final class PlaybackService {
         case .completed:
             // Tracked like a store write so `flushStoreWrites` (tests,
             // graceful quit) can await the fire-and-forget completion.
-            trackStoreWrite { await self.handleCompleted() }
+            let identifier = mediaSession?.id
+            trackStoreWrite {
+                guard self.mediaSession?.id == identifier else { return }
+                await self.handleCompleted()
+            }
         case let .failed(message):
-            // K6: a failure ends the loading attempt — clear the transport
-            // flags so the loading lottie stops and the controls re-enable.
-            // (The engine may never follow up with loadingChanged(false).)
+            guard let failed = mediaSession else { return }
+            capturePosition()
+            mediaSession = nil
             resetLoading()
             setPlaying(false)
-            // A status observation from the just-unloaded item can still
-            // deliver its failure after a clear — no error toast for a
-            // player that no longer has an episode.
-            if currentEpisode?.enclosureUrl != nil {
-                playbackError = message
+            playbackError = message
+            nowPlaying.updatePlaybackState(positionMilliseconds: trustedPosition, speed: speed, playing: false)
+            if !attemptedRecovery {
+                attemptedRecovery = true
+                let generation = playbackGeneration
+                trackStoreWrite {
+                    guard self.playbackGeneration == generation else { return }
+                    await self.recover(from: failed)
+                }
+            } else if failed.sourceKind == .file, let file = failed.file {
+                trackStoreWrite { await self.cache.discard(url: failed.enclosureURL, file: file) }
             }
-            nowPlaying.updatePlaybackState(
-                positionMilliseconds: engine.positionMilliseconds,
-                speed: speed,
-                playing: false
-            )
         }
     }
 
-    // MARK: - Transport flags (written only on change: every write
-    // re-renders each screen observing the flag)
+    private func capturePosition() {
+        guard !isItemLoading, !isBuffering, engine.positionMilliseconds > 0 else { return }
+        trustedPosition = engine.positionMilliseconds
+    }
+
+    private func updateDuration(_ duration: Int64?) {
+        if let duration, duration > 0, duration != mediaSession?.durationMilliseconds {
+            mediaSession?.durationMilliseconds = duration
+        }
+    }
 
     private func setPlaying(_ playing: Bool) {
         if isPlaying != playing { isPlaying = playing }
@@ -528,6 +606,10 @@ public final class PlaybackService {
     /// K11 four-condition gate + K24 2 s persistence in the same place
     /// (08 §4.3).
     private func handleTick(position: Int64, buffered: Int64, duration: Int64?) {
+        guard canPersistProgress else { return }
+        updateDuration(duration)
+        guard position > 0 || trustedPosition == 0 else { return }
+        if isAudible { trustedPosition = position }
         nowPlaying.updatePlaybackState(
             positionMilliseconds: position,
             speed: speed,
@@ -535,11 +617,11 @@ public final class PlaybackService {
         )
 
         // K11: while paused/loading/at zero the progress UI must not move.
-        if isAudible && !isLoading && position != 0 && buffered != 0 {
+        if isAudible && !isLoading && position != 0 && (buffered != 0 || mediaSession?.sourceKind != .remote) {
             let next = PositionData(
                 positionMilliseconds: position,
                 bufferedMilliseconds: buffered,
-                durationMilliseconds: duration ?? 0
+                durationMilliseconds: duration ?? mediaSession?.durationMilliseconds ?? positionData.durationMilliseconds
             )
             if next != positionData { positionData = next }
         }
@@ -553,8 +635,6 @@ public final class PlaybackService {
 
     /// Completed → removeTop → next (K3).
     private func handleCompleted() async {
-        // Dart: no current playlist → nothing to do (the player stays in
-        // its completed state).
         guard currentPlaylistId != nil else { return }
         guard let url = queue.first?.enclosureUrl else { return }
         // Only the head that is actually playing can complete; anything else
@@ -562,9 +642,12 @@ public final class PlaybackService {
         guard currentEpisode?.enclosureUrl == url else { return }
         let stopHere = shouldStopAtEpisodeEnd?() ?? false
 
+        let generation = playbackGeneration
         queue.removeFirst()
         try? await store.removeEpisode(enclosureURL: url)
+        guard generation == playbackGeneration else { return }
         await cache.remove(url: url)
+        guard generation == playbackGeneration else { return }
         cacheStates[url] = nil
         onEpisodeRemoved?(url)
 
@@ -637,33 +720,42 @@ public final class PlaybackService {
     }
 
     private func clearPlaybackState() async {
+        beginPlaybackSelection()
         currentEpisode = nil
         positionData = .zero
         currentPlaylistId = nil
         queue = []
-        loadedEnclosureURL = nil
         clearPlaybackError()
         resetLoading()
         setPlaying(false)
         engine.unload()
         nowPlaying.clear()
+        let generation = playbackGeneration
+        await cache.selectPlayback(url: nil)
+        guard generation == playbackGeneration else { return }
         try? await store.clearPointer()
+        guard generation == playbackGeneration else { return }
         await session.deactivate()
     }
 
     // MARK: - Progress persistence (K24)
 
+    private var canPersistProgress: Bool {
+        engine.hasItem && mediaSession != nil && mediaSession?.enclosureURL == currentEpisode?.enclosureUrl
+    }
+
     private func saveProgressNow() {
-        guard engine.hasItem, currentEpisode?.enclosureUrl != nil else { return }
-        persistProgress(positionMilliseconds: engine.positionMilliseconds,
+        guard canPersistProgress else { return }
+        capturePosition()
+        persistProgress(positionMilliseconds: trustedPosition,
                         at: nowMilliseconds())
     }
 
     private func persistProgress(positionMilliseconds: Int64, at now: Int64) {
-        guard let url = currentEpisode?.enclosureUrl else { return }
+        guard canPersistProgress, let url = currentEpisode?.enclosureUrl else { return }
         lastProgressPersistAt = now
-        if !queue.isEmpty {
-            queue[0].playedDuration = positionMilliseconds
+        if let index = queue.firstIndex(where: { $0.enclosureUrl == url }) {
+            queue[index].playedDuration = positionMilliseconds
         }
         currentEpisode?.playedDuration = positionMilliseconds
         // The progress DISPLAY only ever moves through the K11-filtered
@@ -775,10 +867,37 @@ public final class DatabasePlaybackStore: PlaybackStore {
 // MARK: - Cache abstraction
 
 public protocol EpisodeCaching: Actor {
+    func playbackSource(for url: String) async -> PlaybackAudioSource
+    func cancelAutomatic(url: String, producerID: UUID) async
+    func selectPlayback(url: String?) async
+    func discard(url: String, file: CachedAudioFile) async
+    func automaticDownload(url: String, onProgress: @escaping @Sendable (Double?) -> Void) async -> Task<URL, Error>
     func cachedFile(for url: String) async -> URL?
+    func cachedAudioFile(for url: String) async -> CachedAudioFile?
     @discardableResult
     func startDownload(url: String, onProgress: @escaping @Sendable (Double?) -> Void) async -> Task<URL, Error>
     func remove(url: String) async
+}
+
+extension EpisodeCaching {
+    public func playbackSource(for url: String) async -> PlaybackAudioSource {
+        if let cached = await cachedAudioFile(for: url) { return .file(cached) }
+        guard let remote = URL(string: url) else { return .invalid }
+        return .direct(remote)
+    }
+    public func cancelAutomatic(url: String, producerID: UUID) async {}
+    public func selectPlayback(url: String?) async {}
+    public func discard(url: String, file: CachedAudioFile) async {
+        if await cachedAudioFile(for: url) == file { await remove(url: url) }
+    }
+    public func automaticDownload(url: String, onProgress: @escaping @Sendable (Double?) -> Void) async -> Task<URL, Error> {
+        await startDownload(url: url, onProgress: onProgress)
+    }
+
+    public func cachedAudioFile(for url: String) async -> CachedAudioFile? {
+        guard let file = await cachedFile(for: url) else { return nil }
+        return CachedAudioFile(url: file)
+    }
 }
 
 extension EpisodeCacheStore: EpisodeCaching {}

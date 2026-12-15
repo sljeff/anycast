@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import AnycastKit
@@ -317,6 +318,36 @@ struct V2ContractTests {
         let exhausted = try await makeClient().createTranscriptV2(enclosureURL: "https://cdn.example/a.m4a")
         #expect(exhausted.error?.isQuotaExceededFree == true)
         #expect(exhausted.error?.toErrorSignal() == .errorMessage("Insufficient transcription quota"))
+    }
+
+    @Test func alignmentUsesAuthenticatedRevisionAndVerifiesBytes() async throws {
+        let revision = String(repeating: "a", count: 64)
+        let payload = V2AudioAlignmentPayload(version: 1, algorithm: "pcm-subband-32-v1", transcriptRevision: revision,
+            sampleRate: 16000, windowSamples: 16384, hopSamples: 4000, frameCount: 16,
+            framesBase64: Data(count: 64).base64EncodedString())
+        let body = try JSONEncoder().encode(payload)
+        StreamProtocol.reset { _ in .response(status: 200, headers: [:], chunks: [body]) }
+        let client = makeClient()
+        let result = try await client.fetchTranscriptAlignment(episodeKey: revision, revision: revision)
+        #expect(result == payload)
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer initial-token")
+        #expect(request.url?.query == "fields=alignment&revision=" + revision)
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let valid = V2AudioAlignmentDescriptor(version: 1, algorithm: payload.algorithm,
+            transcriptRevision: revision, sha256: digest, byteLength: body.count)
+        let verified = try await client.fetchTranscriptAlignment(episodeKey: revision, revision: revision, descriptor: valid)
+        #expect(verified == payload)
+        let truncated = V2AudioAlignmentDescriptor(version: 1, algorithm: payload.algorithm,
+            transcriptRevision: revision, sha256: digest, byteLength: body.count - 1)
+        await #expect(throws: APIClient.APIError.invalidJSON) {
+            try await client.fetchTranscriptAlignment(episodeKey: revision, revision: revision, descriptor: truncated)
+        }
+        let bad = V2AudioAlignmentDescriptor(version: 1, algorithm: payload.algorithm,
+            transcriptRevision: revision, sha256: revision, byteLength: body.count)
+        await #expect(throws: APIClient.APIError.invalidJSON) {
+            try await client.fetchTranscriptAlignment(episodeKey: revision, revision: revision, descriptor: bad)
+        }
     }
 
     @Test("GET /api/v2/transcripts/{key} supports fields=status, fields=full with ETag, and 304")

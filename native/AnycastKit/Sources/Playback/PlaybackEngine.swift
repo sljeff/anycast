@@ -35,6 +35,8 @@ public protocol PlaybackEngine: AnyObject {
     /// (loading failures surface through events, K6).
     func load(url: URL, initialPositionMilliseconds: Int64)
 
+    func load(progressive: ProgressiveAudioHandle, initialPositionMilliseconds: Int64)
+
     func playImmediately()
 
     func pause()
@@ -71,4 +73,10 @@ public enum PlaybackEngineEvent: Sendable {
     /// Load or playback failure (K6: the old app had zero error handling —
     /// an error toast + manual retry replace silent buffering).
     case failed(String)
+}
+
+public extension PlaybackEngine {
+    func load(progressive: ProgressiveAudioHandle, initialPositionMilliseconds: Int64) {
+        events?(.failed("Progressive playback is unavailable"))
+    }
 }

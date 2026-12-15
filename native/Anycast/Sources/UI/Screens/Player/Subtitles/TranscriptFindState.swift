@@ -24,6 +24,12 @@ struct TranscriptFindState: Equatable {
     private(set) var display = TranscriptDisplayPreferences()
     private(set) var matches: [TranscriptFindMatch] = []
     private(set) var selectedMatchIndex: Int = 0
+    private struct MatchKey: Equatable {
+        let startMilliseconds: Int
+        let text: String
+    }
+
+    private var matchedKeys: [MatchKey] = []
 
     /// True once the query meets the script threshold (CJK ≥ 1, Latin ≥ 2).
     var isActive: Bool {
@@ -73,7 +79,8 @@ struct TranscriptFindState: Equatable {
         }
 
         let wasActive = isActive
-        let previousLine = selectedLineIndex
+        let previousKey = matchedKeys.indices.contains(selectedMatchIndex) ? matchedKeys[selectedMatchIndex] : nil
+        matchedKeys.removeAll(keepingCapacity: true)
 
         self.query = normalized
         self.display = display
@@ -84,7 +91,7 @@ struct TranscriptFindState: Equatable {
             return
         }
 
-        for (index, line) in lines.enumerated() {
+        for (index, line) in lines.enumerated() where !line.isUntranscribedGap {
             guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 continue
             }
@@ -92,6 +99,7 @@ struct TranscriptFindState: Equatable {
                 .contains { TextSearch.contains(normalized, in: $0) }
             guard matched else { continue }
             matches.append(TranscriptFindMatch(lineIndex: index))
+            matchedKeys.append(MatchKey(startMilliseconds: line.startMilliseconds, text: line.text))
         }
 
         guard !matches.isEmpty else {
@@ -101,8 +109,8 @@ struct TranscriptFindState: Equatable {
 
         if let anchor = preferredLineIndex {
             selectedMatchIndex = matches.firstIndex(where: { $0.lineIndex >= anchor }) ?? 0
-        } else if wasActive, let previousLine,
-                  let kept = matches.firstIndex(where: { $0.lineIndex == previousLine }) {
+        } else if wasActive, let previousKey,
+                  let kept = matchedKeys.firstIndex(of: previousKey) {
             selectedMatchIndex = kept
         } else {
             selectedMatchIndex = 0
