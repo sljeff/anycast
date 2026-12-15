@@ -1,3 +1,4 @@
+import AnycastKit
 import UIKit
 
 /// The lyrics renderer (self-drawn widget #1, docs/migration/07 §2.5):
@@ -78,6 +79,14 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     private var followedBeforeSelection = false
 
     private(set) var lines: [LyricLine] = []
+    private var transcriptLines: [LyricLine] = []
+    private var renderedIndices: [Int] = []
+    private var gapRows: [Int: Int] = [:]
+
+    private func activeRow(at milliseconds: Int) -> Int {
+        guard !renderedIndices.isEmpty else { return 0 }
+        return renderedIndices[LyricDocument.activeLineIndex(lines: transcriptLines, positionMilliseconds: milliseconds)]
+    }
     /// Start times of the lines the user kept as moments; each gets the
     /// leading bar.
     var keptStarts: Set<Int> = [] {
@@ -89,7 +98,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// A blank spacer line shares its stamp with the next line, so only
     /// lines with text carry the mark.
     private func isKept(_ line: LyricLine) -> Bool {
-        keptStarts.contains(line.startMilliseconds)
+        !line.isUntranscribedGap && keptStarts.contains(line.startMilliseconds)
             && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -113,7 +122,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
 
     /// The text of the active line (empty for spacer lines).
     var activeLineText: String? {
-        guard lines.indices.contains(activeIndex) else { return nil }
+        guard lines.indices.contains(activeIndex), !lines[activeIndex].isUntranscribedGap else { return nil }
         let text = lines[activeIndex].text.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
     }
@@ -194,6 +203,11 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
                 highlight: self.findState.highlight(forLine: indexPath.item, line: line),
                 traits: self.traitCollection
             )
+            if line.isUntranscribedGap {
+                cell.onActivate = nil
+                cell.accessibilityCustomActions = nil
+                return
+            }
             cell.onActivate = { [weak self] in self?.onTapLine?(indexPath.item) }
             cell.accessibilityCustomActions = self.lineActionsProvider?(indexPath.item) ?? []
         }
@@ -237,18 +251,36 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         positionMilliseconds: Int = 0,
         findState: TranscriptFindState? = nil
     ) {
-        // Keep the user's selection across no-op reloads, async V2 word-payload
-        // hydration, or translation arrival on the same line; only clear when
-        // the document actually changed out from under the selected row.
+        let newIndices = lines.indices.filter { !lines[$0].isUntranscribedGap }
+        func remapped(_ index: Int) -> Int? {
+            guard self.lines.indices.contains(index), !self.lines[index].isUntranscribedGap else { return nil }
+            let original = self.lines[index]
+            if let ordinal = renderedIndices.firstIndex(of: index), newIndices.indices.contains(ordinal) {
+                let candidate = newIndices[ordinal]
+                if lines[candidate].startMilliseconds == original.startMilliseconds, lines[candidate].text == original.text {
+                    return candidate
+                }
+            }
+            return newIndices.first { lines[$0].startMilliseconds == original.startMilliseconds && lines[$0].text == original.text }
+        }
+        var viewport: (index: Int, offset: CGFloat)?
+        if !isFollowing, renderedIndices != newIndices {
+            for item in collectionView.indexPathsForVisibleItems.sorted() {
+                if let next = remapped(item.item), let frame = layout.layoutAttributesForItem(at: item)?.frame {
+                    viewport = (next, collectionView.contentOffset.y - frame.minY)
+                    break
+                }
+            }
+        }
         if let selected = selectedIndex {
-            let previous = self.lines.indices.contains(selected) ? self.lines[selected] : nil
-            let replacement = lines.indices.contains(selected) ? lines[selected] : nil
-            let sameLine = previous != nil && replacement != nil
-                && previous?.startMilliseconds == replacement?.startMilliseconds
-                && previous?.text == replacement?.text
-            if !sameLine {
+            if let next = remapped(selected) {
+                selectedIndex = next
+            } else {
                 clearSelection(animated: false, scrollToNow: false)
             }
+        }
+        if let pending = pendingScroll, let next = remapped(pending.line) {
+            pendingScroll = (next, pending.animated)
         }
         if let findState {
             self.findState = findState
@@ -256,7 +288,13 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             self.findState.clear()
         }
         self.lines = lines
-        activeIndex = LyricDocument.activeLineIndex(lines: lines, positionMilliseconds: positionMilliseconds)
+        renderedIndices = newIndices
+        transcriptLines = renderedIndices.count == lines.count ? lines : renderedIndices.map { lines[$0] }
+        gapRows.removeAll(keepingCapacity: true)
+        for (index, line) in lines.enumerated() {
+            if let gap = line.gapIndex { gapRows[gap] = index }
+        }
+        activeIndex = activeRow(at: positionMilliseconds)
         activeSpoken = spokenCount(positionMilliseconds: positionMilliseconds)
         pendingJump = nil
         layout.invalidateLayout()
@@ -270,6 +308,9 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
                 pendingScroll = nil
                 scrollToLineImmediate(pending.line, animated: pending.animated)
             }
+        } else if let viewport,
+                  let frame = layout.layoutAttributesForItem(at: IndexPath(item: viewport.index, section: 0))?.frame {
+            applyOffset(frame.minY + viewport.offset, animated: false)
         } else {
             let clamped = min(max(collectionView.contentOffset.y, 0), maxOffset)
             collectionView.setContentOffset(CGPoint(x: 0, y: clamped), animated: false)
@@ -315,7 +356,21 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// four-condition progress filter lives in the playback service (K11);
     /// this only renders what arrives.
     func setProgress(positionMilliseconds: Int) {
-        let index = LyricDocument.activeLineIndex(lines: lines, positionMilliseconds: positionMilliseconds)
+        setProgress(mapping: .transcript(milliseconds: positionMilliseconds))
+    }
+
+    func setProgress(mapping: AudioTimeMap.PlaybackMapping, immediately: Bool = false) {
+        let index: Int, positionMilliseconds: Int
+        switch mapping {
+        case .transcript(let milliseconds):
+            positionMilliseconds = milliseconds
+            index = activeRow(at: milliseconds)
+        case .untranscribedGap(let gap):
+            guard let row = gapRows[gap] else { return }
+            index = row
+            positionMilliseconds = lines[row].startMilliseconds
+        }
+        if immediately { pendingJump = nil }
         if let pendingJump {
             // A tap just moved the highlight; the seek lands a moment
             // later, and ticks that still report the old line must not
@@ -346,6 +401,15 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.layoutIfNeeded()
         if isFollowing {
             scrollToActiveLine(animated: true)
+        }
+    }
+
+    func jump(to mapping: AudioTimeMap.PlaybackMapping) {
+        switch mapping {
+        case .transcript(let milliseconds):
+            jump(toLine: activeRow(at: milliseconds), scrollsToAnchor: isFollowing)
+        case .untranscribedGap(let gap):
+            if let row = gapRows[gap] { jump(toLine: row, scrollsToAnchor: isFollowing) }
         }
     }
 
@@ -421,6 +485,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
         let index = indexPath.item
+        guard lines.indices.contains(index), !lines[index].isUntranscribedGap else { return }
         guard selectedIndex != nil else {
             onTapLine?(index)
             return
@@ -436,7 +501,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     // MARK: - Selection
 
     private func isSelectable(_ index: Int) -> Bool {
-        lines.indices.contains(index)
+        lines.indices.contains(index) && !lines[index].isUntranscribedGap
             && !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -469,7 +534,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// Selects `index`: the first selection fades the frame in and pauses
     /// following; a later one moves the frame (no overshoot).
     func select(_ index: Int) {
-        guard let rect = selectionRect(for: index) else { return }
+        guard isSelectable(index), let rect = selectionRect(for: index) else { return }
         let wasSelected = selectedIndex != nil
         selectedIndex = index
         if !wasSelected {
@@ -622,9 +687,8 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     private func spokenCount(positionMilliseconds: Int) -> Int {
         guard lines.indices.contains(activeIndex) else { return 0 }
         let line = lines[activeIndex]
-        let nextStart = lines.indices.contains(activeIndex + 1)
-            ? lines[activeIndex + 1].startMilliseconds
-            : nil
+        guard !line.isUntranscribedGap else { return 0 }
+        let nextStart = lines[(activeIndex + 1)...].first { !$0.isUntranscribedGap }?.startMilliseconds
         return LyricDocument.spokenCharacterCount(
             for: line,
             positionMilliseconds: positionMilliseconds,
@@ -738,7 +802,22 @@ final class LyricLineCell: UICollectionViewCell {
         highlight: TranscriptLineHighlight? = nil,
         traits: UITraitCollection?
     ) {
-        keptBar.isHidden = !isKept
+        keptBar.isHidden = !isKept || line.isUntranscribedGap
+        if line.isUntranscribedGap {
+            let dots = LyricsTextStyling.attributedText(for: line, state: isActive ? .active(spokenCharacters: 3) : .upcoming, traits: traits)
+            if label.text == line.text, !UIAccessibility.isReduceMotionEnabled {
+                UIView.transition(with: label, duration: Motion.quick, options: .transitionCrossDissolve) {
+                    self.label.attributedText = dots
+                }
+            } else {
+                label.attributedText = dots
+            }
+            accessibilityLabel = "Untranscribed audio"
+            accessibilityHint = nil
+            accessibilityValue = nil
+            accessibilityTraits = isActive ? [.staticText, .selected] : .staticText
+            return
+        }
         label.attributedText = LyricsTextStyling.attributedText(
             for: line, state: state, display: display, highlight: highlight, traits: traits
         )

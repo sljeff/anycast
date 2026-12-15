@@ -243,6 +243,48 @@ public struct V2TranscriptParagraph: Codable, Equatable, Sendable {
     }
 }
 
+public struct V2AudioAlignmentDescriptor: Codable, Equatable, Sendable {
+    public let version: Int
+    public let algorithm: String
+    public let transcriptRevision: String
+    public let sha256: String
+    public let byteLength: Int
+
+    enum CodingKeys: String, CodingKey {
+        case version, algorithm, sha256
+        case transcriptRevision = "transcript_revision"
+        case byteLength = "byte_length"
+    }
+
+    func isValid(for revision: String?) -> Bool {
+        version == 1 && algorithm == SubbandFingerprint.algorithm && transcriptRevision == revision
+            && (1...1_200_000).contains(byteLength) && [transcriptRevision, sha256].allSatisfy { digest in
+                digest.utf8.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+    }
+}
+
+public struct V2AudioAlignmentPayload: Codable, Equatable, Sendable {
+    public let version: Int
+    public let algorithm: String
+    public let transcriptRevision: String
+    public let sampleRate: Int
+    public let windowSamples: Int
+    public let hopSamples: Int
+    public let frameCount: Int
+    public let framesBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case version, algorithm
+        case transcriptRevision = "transcript_revision"
+        case sampleRate = "sample_rate"
+        case windowSamples = "window_samples"
+        case hopSamples = "hop_samples"
+        case frameCount = "frame_count"
+        case framesBase64 = "frames_base64"
+    }
+}
+
 public struct V2TranscriptPayload: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let engine: String
@@ -255,7 +297,12 @@ public struct V2TranscriptPayload: Codable, Equatable, Sendable {
     public let paragraphs: [V2TranscriptParagraph]?
     public let segments: [V2TranscriptSegment]
 
+    public let transcriptRevision: String?
+    public let audioAlignment: V2AudioAlignmentDescriptor?
+
     enum CodingKeys: String, CodingKey {
+        case transcriptRevision = "transcript_revision"
+        case audioAlignment = "audio_alignment"
         case engine, granularity, language, duration, paragraphs, segments
         case schemaVersion = "schema_version"
         case modelRevision = "model_revision"
@@ -273,7 +320,9 @@ public struct V2TranscriptPayload: Codable, Equatable, Sendable {
         detectedLanguage: String,
         duration: Double,
         paragraphs: [V2TranscriptParagraph]? = nil,
-        segments: [V2TranscriptSegment]
+        segments: [V2TranscriptSegment],
+        transcriptRevision: String? = nil,
+        audioAlignment: V2AudioAlignmentDescriptor? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.engine = engine
@@ -285,6 +334,26 @@ public struct V2TranscriptPayload: Codable, Equatable, Sendable {
         self.duration = duration
         self.paragraphs = paragraphs
         self.segments = segments
+        self.transcriptRevision = transcriptRevision
+        self.audioAlignment = audioAlignment?.isValid(for: transcriptRevision) == true ? audioAlignment : nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            schemaVersion: values.decode(Int.self, forKey: .schemaVersion),
+            engine: values.decode(String.self, forKey: .engine),
+            modelRevision: values.decodeIfPresent(String.self, forKey: .modelRevision),
+            granularity: values.decode(V2TranscriptGranularity.self, forKey: .granularity),
+            transcriptMode: values.decodeIfPresent(String.self, forKey: .transcriptMode),
+            language: values.decodeIfPresent(String.self, forKey: .language),
+            detectedLanguage: values.decode(String.self, forKey: .detectedLanguage),
+            duration: values.decode(Double.self, forKey: .duration),
+            paragraphs: values.decodeIfPresent([V2TranscriptParagraph].self, forKey: .paragraphs),
+            segments: values.decode([V2TranscriptSegment].self, forKey: .segments),
+            transcriptRevision: try? values.decode(String.self, forKey: .transcriptRevision),
+            audioAlignment: try? values.decode(V2AudioAlignmentDescriptor.self, forKey: .audioAlignment)
+        )
     }
 
     /// Stripped line-level segments written into the SQLite `subtitle` TEXT
@@ -1143,6 +1212,27 @@ extension APIClient {
             )
         }
         return try Self.decodeTranscriptResponse(response)
+    }
+
+    public func fetchTranscriptAlignment(
+        episodeKey: String, revision: String, descriptor: V2AudioAlignmentDescriptor? = nil
+    ) async throws -> V2AudioAlignmentPayload {
+        var components = URLComponents(
+            url: v2Host.appendingPathComponent("api/v2/transcripts/\(episodeKey)"), resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "fields", value: "alignment"), URLQueryItem(name: "revision", value: revision)]
+        guard let url = components?.url else { throw APIError.invalidRequestURL }
+        let response = try await authorizedV2Send(url: url, method: .GET, extraHeaders: [:], timeout: 30, maxAttempts: 2)
+        guard response.status == 200 else { throw Self.decodeV2Error(from: response) }
+        guard response.body.count <= 1_200_000 else { throw APIError.invalidJSON }
+        if let descriptor {
+            guard descriptor.isValid(for: revision), response.body.count == descriptor.byteLength,
+                  SHA256.hash(data: response.body).map({ String(format: "%02x", $0) }).joined() == descriptor.sha256
+            else { throw APIError.invalidJSON }
+        }
+        let payload = try JSONDecoder().decode(V2AudioAlignmentPayload.self, from: response.body)
+        guard payload.transcriptRevision == revision else { throw APIError.invalidJSON }
+        return payload
     }
 
     private static func decodeTranscriptResponse(_ response: HTTPClient.Response) throws -> V2TranscriptResponse {

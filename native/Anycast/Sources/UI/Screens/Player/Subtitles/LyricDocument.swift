@@ -18,6 +18,8 @@ struct LyricLine: Equatable {
     let endMilliseconds: Int?
     let text: String
     let translation: String?
+    let isUntranscribedGap: Bool
+    let gapIndex: Int?
     let words: [LyricWord]?
 
     init(
@@ -25,13 +27,17 @@ struct LyricLine: Equatable {
         endMilliseconds: Int? = nil,
         text: String,
         translation: String?,
-        words: [LyricWord]? = nil
+        words: [LyricWord]? = nil,
+        isUntranscribedGap: Bool = false,
+        gapIndex: Int? = nil
     ) {
         self.startMilliseconds = startMilliseconds
         self.endMilliseconds = endMilliseconds
         self.text = text
         self.translation = translation
         self.words = words
+        self.isUntranscribedGap = isUntranscribedGap
+        self.gapIndex = gapIndex
     }
 }
 
@@ -50,6 +56,53 @@ struct LyricLine: Equatable {
 /// - the main LRC's bare `[end]` spacer lines stay in the model as
 ///   empty-text lines (the Dart render keeps them as blank rows).
 enum LyricDocument {
+
+    static func insertingUntranscribedGaps(into lines: [LyricLine], timeMap: AudioTimeMap) -> [LyricLine] {
+        guard !lines.isEmpty, !timeMap.isIdentity else { return lines }
+        let transcriptEndMs = lines.reduce(0) { max($0, max($1.startMilliseconds, $1.endMilliseconds ?? $1.startMilliseconds)) }
+        let excluded = timeMap.transcriptOnlyRanges(transcriptEndMs: transcriptEndMs)
+        let visible: [LyricLine]
+        if excluded.isEmpty {
+            visible = lines
+        } else {
+            var filtered: [LyricLine] = []
+            var pendingSpacer: LyricLine?
+            for line in lines {
+                if line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !filtered.isEmpty,
+                       timeMap.includesTranscriptLine(startMs: line.startMilliseconds, endMs: line.endMilliseconds, excluding: excluded) {
+                        pendingSpacer = line
+                    }
+                    continue
+                }
+                guard timeMap.includesTranscriptLine(startMs: line.startMilliseconds, endMs: line.endMilliseconds, excluding: excluded) else {
+                    pendingSpacer = nil
+                    continue
+                }
+                if let spacer = pendingSpacer {
+                    filtered.append(spacer)
+                    pendingSpacer = nil
+                }
+                filtered.append(line)
+            }
+            visible = filtered.isEmpty ? lines : filtered
+        }
+        guard !timeMap.gaps.isEmpty else { return visible }
+        var rendered: [LyricLine] = []
+        var cursor = 0
+        for gap in timeMap.gaps {
+            while cursor < visible.count, gap.placement != .leading {
+                let line = visible[cursor]
+                if gap.placement == .between, !line.text.isEmpty, line.startMilliseconds >= gap.transcriptAnchorMs { break }
+                rendered.append(line)
+                cursor += 1
+            }
+            rendered.append(LyricLine(startMilliseconds: gap.transcriptAnchorMs, text: "···", translation: nil,
+                                      isUntranscribedGap: true, gapIndex: gap.id))
+        }
+        rendered.append(contentsOf: visible[cursor...])
+        return rendered
+    }
 
     static func parse(mainLRC: String, translationLRC: String?) -> [LyricLine] {
         let translationMap = extractTranslationMap(translationLRC)
@@ -286,7 +339,7 @@ enum LyricDocument {
         var firstSpoken: Int?
         var lastAtOrBefore: Int?
         for (index, line) in lines.enumerated() {
-            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !line.isUntranscribedGap, !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 continue
             }
             if firstSpoken == nil {
@@ -312,6 +365,7 @@ enum LyricDocument {
         display: TranscriptDisplayPreferences = TranscriptDisplayPreferences()
     ) -> String {
         let rendered = lines.compactMap { line -> String? in
+            guard !line.isUntranscribedGap else { return nil }
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return nil }
             guard line.hasTranslationText, let translation = line.translation else {
