@@ -779,25 +779,55 @@ final class ListeningViewController: UIViewController {
     }
 
     private func makeLoadingState() -> UIView {
-        let container = UIStackView()
-        container.axis = .vertical
-        container.alignment = .center
-        container.spacing = Spacing.md
-        let spinner = UIActivityIndicatorView(style: .medium)
-        spinner.startAnimating()
-        let label = UILabel()
-        label.text = "Loading…"
-        label.font = TypographyV2.meta.font()
-        label.textColor = Theme.onSurfaceVariant
-        label.adjustsFontForContentSizeCategory = true
-        container.addArrangedSubview(spinner)
-        container.addArrangedSubview(label)
-        container.isLayoutMarginsRelativeArrangement = true
-        container.layoutMargins = UIEdgeInsets(
-            top: Spacing.xl, left: 0, bottom: Spacing.xl, right: 0
-        )
-        container.accessibilityIdentifier = "listening-loading"
-        return container
+        let card = makeCardView(identifier: "listening-loading", accessibilityLabel: "Loading")
+        card.isAccessibilityElement = true
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = Spacing.md
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let kicker = UILabel()
+        kicker.text = "Loading"
+        kicker.font = TypographyV2.meta.font()
+        kicker.textColor = .clear
+        kicker.adjustsFontForContentSizeCategory = true
+
+        let headline = UILabel()
+        headline.text = "0.0 hrs"
+        headline.font = TypographyV2.displayLarge.font()
+        headline.textColor = .clear
+        headline.adjustsFontForContentSizeCategory = true
+
+        let subtitle = UILabel()
+        subtitle.text = "Loading listening statistics"
+        subtitle.font = TypographyV2.body.font()
+        subtitle.textColor = .clear
+        subtitle.adjustsFontForContentSizeCategory = true
+
+        let chartPlaceholder = UIView()
+        chartPlaceholder.translatesAutoresizingMaskIntoConstraints = false
+        chartPlaceholder.layer.cornerRadius = Radius.sm
+        chartPlaceholder.heightAnchor.constraint(equalToConstant: 88).isActive = true
+
+        stack.addArrangedSubview(kicker)
+        stack.addArrangedSubview(headline)
+        stack.addArrangedSubview(subtitle)
+        stack.addArrangedSubview(chartPlaceholder)
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: Spacing.cardInner),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -Spacing.cardInner),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: Spacing.cardInner),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -Spacing.cardInner),
+        ])
+        let overlay = card.installSkeletonOverlay()
+        overlay.shapes = [
+            .lines(kicker, [0.32]),
+            .lines(headline, [0.48]),
+            .lines(subtitle, [0.68]),
+            .cover(chartPlaceholder),
+        ]
+        return card
     }
 
     // MARK: - Cards

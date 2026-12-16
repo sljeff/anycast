@@ -169,12 +169,12 @@ enum ListeningSummaryShareCardRenderer {
             return CardStyle(
                 backgroundTop: colors.top,
                 backgroundBottom: colors.bottom,
-                primaryText: UIColor(white: 0.96, alpha: 1),
-                secondaryText: UIColor(white: 0.95, alpha: 0.72),
-                accent: UIColor(red: 0.86, green: 0.70, blue: 0.40, alpha: 1),
-                placeholder: UIColor(white: 1, alpha: 0.10),
-                divider: UIColor(white: 1, alpha: 0.16),
-                track: UIColor(white: 1, alpha: 0.14)
+                primaryText: UIColor(white: 0.96, alpha: 1), // preflight:allow fixed export card palette
+                secondaryText: UIColor(white: 0.95, alpha: 0.72), // preflight:allow fixed export card palette
+                accent: UIColor(red: 0.86, green: 0.70, blue: 0.40, alpha: 1), // preflight:allow fixed export card palette
+                placeholder: UIColor(white: 1, alpha: 0.10), // preflight:allow fixed export card palette
+                divider: UIColor(white: 1, alpha: 0.16), // preflight:allow fixed export card palette
+                track: UIColor(white: 1, alpha: 0.14) // preflight:allow fixed export card palette
             )
         case .paper:
             return CardStyle(

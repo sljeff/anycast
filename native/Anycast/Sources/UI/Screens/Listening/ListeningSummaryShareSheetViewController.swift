@@ -392,14 +392,14 @@ final class ListeningSummaryShareSheetViewController: UIViewController {
             }
             switch template {
             case .cover:
-                configuration.baseBackgroundColor = UIColor(red: 0.16, green: 0.17, blue: 0.20, alpha: 1)
+                configuration.baseBackgroundColor = UIColor(red: 0.16, green: 0.17, blue: 0.20, alpha: 1) // preflight:allow fixed export template swatch
                 configuration.baseForegroundColor = .white
             case .paper:
-                configuration.baseBackgroundColor = UIColor(red: 0.957, green: 0.941, blue: 0.906, alpha: 1)
-                configuration.baseForegroundColor = UIColor(red: 0.12, green: 0.11, blue: 0.09, alpha: 1)
+                configuration.baseBackgroundColor = UIColor(red: 0.957, green: 0.941, blue: 0.906, alpha: 1) // preflight:allow fixed export template swatch
+                configuration.baseForegroundColor = UIColor(red: 0.12, green: 0.11, blue: 0.09, alpha: 1) // preflight:allow fixed export template swatch
             case .ink:
-                configuration.baseBackgroundColor = UIColor(red: 0.067, green: 0.067, blue: 0.063, alpha: 1)
-                configuration.baseForegroundColor = UIColor(white: 0.95, alpha: 1)
+                configuration.baseBackgroundColor = UIColor(red: 0.067, green: 0.067, blue: 0.063, alpha: 1) // preflight:allow fixed export template swatch
+                configuration.baseForegroundColor = UIColor(white: 0.95, alpha: 1) // preflight:allow fixed export template swatch
             }
             button.configuration = configuration
             button.layer.cornerRadius = 12

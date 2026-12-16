@@ -494,13 +494,13 @@ enum QuoteShareCardRenderer {
             return CardStyle(
                 backgroundTop: top,
                 backgroundBottom: bottom,
-                primaryText: UIColor(white: 0.96, alpha: 1),
-                secondaryText: UIColor(white: 0.95, alpha: 0.72),
-                accent: UIColor(red: 0.86, green: 0.70, blue: 0.40, alpha: 1),
-                badgeBackground: UIColor(white: 1, alpha: 0.14),
-                badgeText: UIColor(white: 0.96, alpha: 1),
-                noteBackground: UIColor(white: 1, alpha: 0.10),
-                artworkPlaceholder: UIColor(white: 1, alpha: 0.10)
+                primaryText: UIColor(white: 0.96, alpha: 1), // preflight:allow fixed export card palette
+                secondaryText: UIColor(white: 0.95, alpha: 0.72), // preflight:allow fixed export card palette
+                accent: UIColor(red: 0.86, green: 0.70, blue: 0.40, alpha: 1), // preflight:allow fixed export card palette
+                badgeBackground: UIColor(white: 1, alpha: 0.14), // preflight:allow fixed export card palette
+                badgeText: UIColor(white: 0.96, alpha: 1), // preflight:allow fixed export card palette
+                noteBackground: UIColor(white: 1, alpha: 0.10), // preflight:allow fixed export card palette
+                artworkPlaceholder: UIColor(white: 1, alpha: 0.10) // preflight:allow fixed export card palette
             )
         case .paper:
             return CardStyle(
