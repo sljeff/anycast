@@ -81,10 +81,15 @@ final class LibrarySheetViewController: UIViewController {
         case showsTitle, shows, momentsTitle, moments, recentTitle, recent, empty
     }
 
+    nonisolated struct MomentItem: Hashable, Sendable {
+        let ownerScope: String
+        let id: UUID
+    }
+
     nonisolated enum Item: Hashable, Sendable {
         case title(String)
         case show(Int)
-        case moment(UUID)
+        case moment(MomentItem)
         case recent(String)
         case allHistory
         /// How to get a first Moment; the only row while Moments is empty.
@@ -98,10 +103,12 @@ final class LibrarySheetViewController: UIViewController {
 
     private let context: UIContext
     private let database: AppDatabase
-    private let momentStore: MomentStore
+    private let momentRepository: MomentRepository
+    private let momentWriteQueue: MomentsWriteQueue
     private let shows: [SubscriptionRow]
     private(set) var moments: [Moment] = []
     private(set) var recent: [HistoryEpisodeRow] = []
+    private var displayedOwnerScope: String = ""
 
     private let titleLabel = UILabel()
     private let collectionView: UICollectionView
@@ -112,6 +119,7 @@ final class LibrarySheetViewController: UIViewController {
     private var safeAreaBottom: CGFloat?
     private var contentHeight: CGFloat?
     private nonisolated(unsafe) var momentsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var uidObserverToken: UUID?
 
     static func present(
         from presenter: UIViewController,
@@ -124,18 +132,32 @@ final class LibrarySheetViewController: UIViewController {
         presenter.present(sheet, animated: true)
     }
 
-    /// `database` and `momentStore` default to the context's and the app's;
-    /// tests inject their own.
+    /// `database` and `momentRepository` default to the context's; tests
+    /// inject their own.
     init(
         context: UIContext,
         shows: [SubscriptionRow],
         database: AppDatabase? = nil,
-        momentStore: MomentStore = .shared
+        momentRepository: MomentRepository? = nil,
+        momentWriteQueue: MomentsWriteQueue? = nil
     ) {
         self.context = context
         self.shows = shows
-        self.database = database ?? context.database
-        self.momentStore = momentStore
+        let resolvedDatabase = database ?? context.database
+        self.database = resolvedDatabase
+        let resolvedRepository = momentRepository ?? resolvedDatabase.momentRepository()
+        self.momentRepository = resolvedRepository
+        if let momentWriteQueue {
+            self.momentWriteQueue = momentWriteQueue
+        } else if momentRepository != nil || database != nil {
+            self.momentWriteQueue = MomentsWriteQueue(
+                repository: resolvedRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        } else {
+            self.momentWriteQueue = context.momentsWriteQueue
+        }
         // The provider needs the finished data source; `self` is not usable
         // before `super.init`, so it reaches the sections through a box.
         let box = SectionBox()
@@ -168,6 +190,11 @@ final class LibrarySheetViewController: UIViewController {
     deinit {
         if let momentsObserver {
             NotificationCenter.default.removeObserver(momentsObserver)
+        }
+        if let uidObserverToken {
+            MainActor.assumeIsolated {
+                context.auth.removeUIDObserver(uidObserverToken)
+            }
         }
     }
 
@@ -257,14 +284,23 @@ final class LibrarySheetViewController: UIViewController {
         ScrollEdgeChrome.attachBottomEdge(to: collectionView, in: view)
         view.bringSubviewToFront(titleLabel)
 
-        moments = momentStore.all
+        displayedOwnerScope = context.auth.currentUID ?? ""
+        moments = []
         applySnapshot()
         momentsObserver = NotificationCenter.default.addObserver(
-            forName: MomentStore.didChange, object: momentStore, queue: .main
+            forName: MomentRepository.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reloadMoments() }
+            Task { @MainActor [weak self] in
+                await self?.reloadMoments()
+            }
         }
-        Task { await reloadRecent() }
+        uidObserverToken = context.auth.addUIDObserver { [weak self] _ in
+            self?.ownerScopeDidChange()
+        }
+        Task { [weak self] in
+            await self?.reloadMoments()
+            await self?.reloadRecent()
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -297,9 +333,65 @@ final class LibrarySheetViewController: UIViewController {
 
     // MARK: - Data
 
-    private func reloadMoments() {
-        moments = momentStore.all
+    private func ownerScopeDidChange() {
+        displayedOwnerScope = context.auth.currentUID ?? ""
+        moments = []
         applySnapshot()
+        Task { [weak self] in
+            await self?.reloadMoments()
+        }
+    }
+
+    private func reloadMoments() async {
+        let scope = context.auth.currentUID ?? ""
+        let generation = context.auth.authGeneration
+        if scope != displayedOwnerScope {
+            displayedOwnerScope = scope
+            moments = []
+            applySnapshot()
+        }
+        guard context.momentsImportGate.isResolved else {
+            if scope == displayedOwnerScope {
+                moments = []
+                applySnapshot()
+            }
+            return
+        }
+        do {
+            let loaded = try await momentRepository.listActiveMoments(ownerScope: scope)
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == displayedOwnerScope
+            else { return }
+            moments = loaded
+        } catch {
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == displayedOwnerScope
+            else { return }
+            moments = []
+        }
+        applySnapshot()
+    }
+
+    private func deleteMoment(id: UUID, ownerScope: String) {
+        guard ownerScope == displayedOwnerScope else { return }
+        let task = momentWriteQueue.enqueue(ownerScope: ownerScope) { repo, scope in
+            try await repo.remove(id: id, ownerScope: scope)
+        }
+        Task { @MainActor [weak self] in
+            let result = await task.value
+            guard let self else { return }
+            if case .failure = result {
+                self.showToast("Couldn't delete this moment")
+            }
+            await self.reloadMoments()
+        }
+    }
+
+    private func showToast(_ message: String) {
+        guard let window = view.window else { return }
+        ToastPresenter.shared.show(message, in: window, duration: 2)
     }
 
     func reloadRecent() async {
@@ -325,7 +417,12 @@ final class LibrarySheetViewController: UIViewController {
             snapshot.appendSections([.momentsTitle, .moments])
             snapshot.appendItems([.title("Moments")], toSection: .momentsTitle)
             snapshot.appendItems(
-                moments.isEmpty ? [.momentsHint] : moments.map { Item.moment($0.id) }, toSection: .moments
+                moments.isEmpty
+                    ? [.momentsHint]
+                    : moments.map {
+                        Item.moment(MomentItem(ownerScope: displayedOwnerScope, id: $0.id))
+                    },
+                toSection: .moments
             )
         }
         if !recent.isEmpty {
@@ -335,10 +432,13 @@ final class LibrarySheetViewController: UIViewController {
                 recent.compactMap(\.enclosureUrl).map(Item.recent) + [.allHistory], toSection: .recent
             )
         }
-        // A replay keeps a row's key but changes its time: reconfigure.
+        // Same-key rows whose content changed (replayed history, same-ID
+        // moment updates from another device) still need a reconfigure.
         snapshot.reconfigureItems(snapshot.itemIdentifiers.filter {
-            if case .recent = $0 { return true }
-            return false
+            switch $0 {
+            case .recent, .moment: return true
+            default: return false
+            }
         })
         dataSource.apply(snapshot, animatingDifferences: false)
         // New rows change the content height without changing the view's
@@ -357,11 +457,17 @@ final class LibrarySheetViewController: UIViewController {
             let show = self.shows[index]
             cell.configure(title: show.title ?? "", imageURL: show.imageUrl)
         }
-        let momentCell = UICollectionView.CellRegistration<MomentRowCell, UUID> { [weak self] cell, _, id in
-            guard let self, let moment = self.moments.first(where: { $0.id == id }) else { return }
+        let momentCell = UICollectionView.CellRegistration<MomentRowCell, MomentItem> {
+            [weak self] cell, _, item in
+            guard let self,
+                  item.ownerScope == self.displayedOwnerScope,
+                  let moment = self.moments.first(where: { $0.id == item.id })
+            else { return }
             cell.configure(moment)
             cell.onPlay = { [weak self] in self?.play(moment) }
-            cell.onDelete = { [weak self] in self?.momentStore.remove(id: id) }
+            cell.onDelete = { [weak self] in
+                self?.deleteMoment(id: item.id, ownerScope: item.ownerScope)
+            }
         }
         let recentCell = UICollectionView.CellRegistration<HistoryRowCell, String> { [weak self] cell, _, url in
             guard let self, let episode = self.recent.first(where: { $0.enclosureUrl == url }) else { return }
@@ -396,8 +502,8 @@ final class LibrarySheetViewController: UIViewController {
                 return view.dequeueConfiguredReusableCell(using: titleCell, for: indexPath, item: title)
             case .show(let index):
                 return view.dequeueConfiguredReusableCell(using: showCell, for: indexPath, item: index)
-            case .moment(let id):
-                return view.dequeueConfiguredReusableCell(using: momentCell, for: indexPath, item: id)
+            case .moment(let item):
+                return view.dequeueConfiguredReusableCell(using: momentCell, for: indexPath, item: item)
             case .recent(let url):
                 return view.dequeueConfiguredReusableCell(using: recentCell, for: indexPath, item: url)
             case .allHistory:
@@ -511,11 +617,11 @@ final class LibrarySheetViewController: UIViewController {
     private func momentsSection(_ environment: NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection {
         var configuration = listConfiguration { _ in ShowsSheetLayout.plateInset }
         configuration.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
-            guard let self, case .moment(let id)? = self.dataSource.itemIdentifier(for: indexPath) else {
+            guard let self, case .moment(let item)? = self.dataSource.itemIdentifier(for: indexPath) else {
                 return nil
             }
             let delete = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, completion in
-                self?.momentStore.remove(id: id)
+                self?.deleteMoment(id: item.id, ownerScope: item.ownerScope)
                 completion(true)
             }
             delete.image = AppIcons.delete
@@ -608,8 +714,10 @@ extension LibrarySheetViewController: UICollectionViewDelegate {
             let show = shows[index]
             Haptics.tap()
             dismiss(animated: true) { [onSelect] in onSelect?(show) }
-        case .moment(let id)?:
-            guard let moment = moments.first(where: { $0.id == id }) else { return }
+        case .moment(let item)?:
+            guard item.ownerScope == displayedOwnerScope,
+                  let moment = moments.first(where: { $0.id == item.id })
+            else { return }
             play(moment)
         case .recent(let url)?:
             guard let episode = recent.first(where: { $0.enclosureUrl == url }) else { return }

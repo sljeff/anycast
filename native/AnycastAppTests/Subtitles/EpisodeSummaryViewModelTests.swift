@@ -418,12 +418,18 @@ struct EpisodeSummaryViewModelTests {
     // MARK: - Moments
 
     @Test("Keeping a quote persists a moment with the episode's metadata")
-    func keepMomentFromQuote() throws {
+    func keepMomentFromQuote() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("summary-moments-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = MomentStore(fileURL: directory.appendingPathComponent("moments.json"))
+        let database = try await AppDatabase.openAt(
+            directory.appendingPathComponent("moments.sqlite"), localeIdentifier: "en_US"
+        )
+        defer {
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let repository = database.momentRepository()
 
         let episode = EpisodeSummaryEpisode(
             enclosureURL: url,
@@ -435,7 +441,7 @@ struct EpisodeSummaryViewModelTests {
         )
         let quote = V2SummaryQuote(
             text: "The translated quote.",
-            originalText: "原文引用。",
+            originalText: "Original quote.",
             timestampSeconds: 61
         )
         let moment = try #require(EpisodeSummaryMomentFactory.moment(for: quote, episode: episode))
@@ -445,11 +451,16 @@ struct EpisodeSummaryViewModelTests {
         #expect(moment.showTitle == "Show title")
         #expect(moment.artworkURL == "https://example.test/art.jpg")
         #expect(moment.startMilliseconds == 61_000)
-        #expect(moment.text == "原文引用。", "the source-language line is the moment text")
+        #expect(moment.endMilliseconds == 61_000)
+        #expect(moment.text == "Original quote.", "the source-language line is the moment text")
         #expect(moment.translation == "The translated quote.")
+        #expect(moment.source == .summaryQuote)
 
-        #expect(store.add(moment) == .added)
-        #expect(store.contains(episode: url, start: 61_000))
+        #expect(try await repository.add(moment, ownerScope: "") == .added)
+        #expect(try await repository.contains(ownerScope: "", enclosureURL: url, startMilliseconds: 61_000))
+        let saved = try #require(try await repository.fetch(ownerScope: "", id: moment.canonicalID))
+        #expect(saved.source == "summary_quote")
+        #expect(saved.quoteText == "Original quote.")
 
         // Quotes without a timestamp cannot be replayed, so they offer none.
         #expect(EpisodeSummaryMomentFactory.moment(

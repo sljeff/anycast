@@ -107,6 +107,9 @@ public final class PlaybackService {
     }
 
     public private(set) var mediaSession: MediaSession?
+    /// Monotonic counter bumped by every new item selection and explicit
+    /// seek, so async position refinements can tell that the user moved on.
+    public private(set) var seekGeneration: UInt64 = 0
     private var playbackGeneration = UUID()
     private var engineItemID: UUID?
     private var attemptedRecovery = false
@@ -201,6 +204,7 @@ public final class PlaybackService {
     /// full path — pointer, history, load, activate, play.
     public func playByEpisode(_ episode: PlaylistEpisodeRow) async {
         guard let playlistId = episode.playlistId else { return }
+        seekGeneration &+= 1
         beginPlaybackSelection()
         wantsPlayback = true
         let generation = playbackGeneration
@@ -239,6 +243,7 @@ public final class PlaybackService {
 
     public func setByEpisode(_ episode: PlaylistEpisodeRow) async {
         guard let playlistId = episode.playlistId else { return }
+        seekGeneration &+= 1
         beginPlaybackSelection()
         currentPlaylistId = playlistId
         currentEpisode = episode
@@ -421,6 +426,7 @@ public final class PlaybackService {
 
     public func seek(_ positionMilliseconds: Int64) async {
         guard let episode = currentEpisode else { return }
+        seekGeneration &+= 1
         let target = max(0, positionMilliseconds)
         wantsPlayback = true
         if engine.hasItem, mediaSession?.enclosureURL == episode.enclosureUrl {
@@ -447,6 +453,7 @@ public final class PlaybackService {
 
     public func seekByRelative(_ deltaMilliseconds: Int64) {
         guard mediaSession != nil else { return }
+        seekGeneration &+= 1
         var target = engine.positionMilliseconds + deltaMilliseconds
         if target < 0 { target = 0 }
         if let duration = engine.durationMilliseconds, target > duration {
@@ -720,6 +727,7 @@ public final class PlaybackService {
     }
 
     private func clearPlaybackState() async {
+        seekGeneration &+= 1
         beginPlaybackSelection()
         currentEpisode = nil
         positionData = .zero

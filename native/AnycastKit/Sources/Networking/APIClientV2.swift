@@ -1016,6 +1016,89 @@ extension APIClient {
         return first
     }
 
+    /// UID-pinned variant of `authorizedV2Send`: credentials come only from
+    /// the single pinned provider closure, which captures the exact active
+    /// user object and re-verifies uid/session/generation after token fetches
+    /// for both the initial send and the 401 refresh retry.
+    func authorizedV2Send(
+        expectedUID: String,
+        expectedGeneration: UInt64,
+        url: URL,
+        method: HTTPClient.HTTPMethod = .GET,
+        body: Data? = nil,
+        extraHeaders: [String: String] = [:],
+        timeout: TimeInterval = 15,
+        maxAttempts: Int = 2
+    ) async throws -> HTTPClient.Response {
+        guard let pinnedTokenProvider else { throw APIError.uidMismatch }
+        guard let token = try await pinnedTokenProvider(
+            expectedUID, expectedGeneration, false
+        ) else {
+            return HTTPClient.Response(
+                status: 401,
+                body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
+            )
+        }
+
+        func makeRequest(token: String) -> HTTPClient.Request {
+            var headers = extraHeaders
+            headers["Authorization"] = "Bearer \(token)"
+            if body != nil {
+                headers["Content-Type"] = "application/json"
+            }
+            return HTTPClient.Request(
+                url: url,
+                method: method,
+                headers: headers,
+                body: body,
+                timeout: timeout
+            )
+        }
+
+        let first = try await client.send(makeRequest(token: token), maxAttempts: maxAttempts)
+        if first.status == 401 {
+            let refreshed: String?
+            do {
+                // The original immutable generation pins the refresh too, so
+                // an A→B→A switch between send and refresh cannot reuse a new
+                // A session for the old request.
+                refreshed = try await pinnedTokenProvider(
+                    expectedUID, expectedGeneration, true
+                )
+            } catch let error as APIError where error == .uidMismatch {
+                throw error
+            } catch {
+                return first
+            }
+            guard let refreshed, !refreshed.isEmpty else { return first }
+            return try await client.sendOnce(makeRequest(token: refreshed))
+        }
+        return first
+    }
+
+    /// Compatibility overload for callers that do not supply a captured
+    /// generation. New deletion/sync paths always pass the immutable value.
+    func authorizedV2Send(
+        expectedUID: String,
+        url: URL,
+        method: HTTPClient.HTTPMethod = .GET,
+        body: Data? = nil,
+        extraHeaders: [String: String] = [:],
+        timeout: TimeInterval = 15,
+        maxAttempts: Int = 2
+    ) async throws -> HTTPClient.Response {
+        try await authorizedV2Send(
+            expectedUID: expectedUID,
+            expectedGeneration: pinnedGenerationProvider?() ?? 0,
+            url: url,
+            method: method,
+            body: body,
+            extraHeaders: extraHeaders,
+            timeout: timeout,
+            maxAttempts: maxAttempts
+        )
+    }
+
     /// Authenticated V2 streaming request with 1x silent token refresh retry on 401.
     func authorizedV2Stream(
         url: URL,
@@ -1105,6 +1188,79 @@ extension APIClient {
         return url
     }
 
+    // MARK: - /api/v2/moments/sync
+
+    /// Maximum upserts carried by one sync request.
+    public static let momentSyncMaxUpserts = 40
+    /// Strict upper bound on the raw request body bytes.
+    public static let momentSyncMaxBodyBytes = 262_144
+
+    /// Encodes the exact wire body for a sync request. Optional fields are
+    /// emitted as explicit `null` values.
+    public static func encodeMomentSyncRequest(
+        cursor: Int,
+        upserts: [V2MomentUpsert]
+    ) throws -> Data {
+        try JSONEncoder().encode(V2MomentSyncRequest(cursor: cursor, upserts: upserts))
+    }
+
+    /// POST /api/v2/moments/sync — uploads one batch of local upserts and
+    /// pulls changes after `cursor`. The 40-upsert cap and raw body size limit
+    /// are enforced before a request is emitted; non-2xx responses surface as
+    /// `V2Error` (401, 409 ACCOUNT_DELETING, 413 PAYLOAD_TOO_LARGE, ...).
+    public func syncMomentsV2(
+        expectedUID: String,
+        expectedGeneration: UInt64,
+        cursor: Int,
+        upserts: [V2MomentUpsert]
+    ) async throws -> V2MomentSyncResponse {
+        guard cursor >= 0 else { throw APIError.invalidBatch }
+        guard upserts.count <= Self.momentSyncMaxUpserts else {
+            throw APIError.invalidBatch
+        }
+        let body = try Self.encodeMomentSyncRequest(cursor: cursor, upserts: upserts)
+        guard body.count <= Self.momentSyncMaxBodyBytes else {
+            throw V2Error(
+                status: 413,
+                code: "PAYLOAD_TOO_LARGE",
+                message: "Moment sync payload exceeds the maximum request size",
+                retryable: false
+            )
+        }
+        let url = v2Host.appendingPathComponent("api/v2/moments/sync")
+        let response = try await authorizedV2Send(
+            expectedUID: expectedUID,
+            expectedGeneration: expectedGeneration,
+            url: url,
+            method: .POST,
+            body: body,
+            timeout: 20,
+            maxAttempts: 2
+        )
+        guard response.is2xx else {
+            throw Self.decodeV2Error(from: response)
+        }
+        do {
+            return try JSONDecoder().decode(V2MomentSyncResponse.self, from: response.body)
+        } catch {
+            throw APIError.invalidJSON
+        }
+    }
+
+    /// Compatibility overload preserving the original public signature.
+    public func syncMomentsV2(
+        expectedUID: String,
+        cursor: Int,
+        upserts: [V2MomentUpsert]
+    ) async throws -> V2MomentSyncResponse {
+        try await syncMomentsV2(
+            expectedUID: expectedUID,
+            expectedGeneration: pinnedGenerationProvider?() ?? 0,
+            cursor: cursor,
+            upserts: upserts
+        )
+    }
+
     // MARK: - /api/v2/me
 
     /// GET /api/v2/me — returns the signed-in user's plan and V2 quota summary
@@ -1123,7 +1279,7 @@ extension APIClient {
         }
     }
 
-    /// DELETE /api/v2/me — deletes Firebase, RevenueCat, and D1 user data
+    /// DELETE /api/v2/me — deletes the signed-in user's account data
     /// (recording remote compensation if needed).
     public func deleteMeV2() async throws -> V2DeleteResult {
         let url = v2Host.appendingPathComponent("api/v2/me")
@@ -1138,11 +1294,44 @@ extension APIClient {
         return .deleted(cleanupStatus: dto.cleanupStatus)
     }
 
+    /// DELETE /api/v2/me pinned to the captured account UID and immutable
+    /// auth generation. Both the initial request and a 401 refresh validate
+    /// that exact generation.
+    public func deleteMeV2(
+        expectedUID: String,
+        expectedGeneration: UInt64
+    ) async throws -> V2DeleteResult {
+        let url = v2Host.appendingPathComponent("api/v2/me")
+        let response = try await authorizedV2Send(
+            expectedUID: expectedUID,
+            expectedGeneration: expectedGeneration,
+            url: url,
+            method: .DELETE,
+            timeout: 15,
+            maxAttempts: 1
+        )
+        guard response.is2xx else {
+            return .error(Self.decodeV2Error(from: response))
+        }
+        guard let dto = try? JSONDecoder().decode(V2DeleteResponseDTO.self, from: response.body),
+              dto.deleted else {
+            throw APIError.invalidJSON
+        }
+        return .deleted(cleanupStatus: dto.cleanupStatus)
+    }
+
+    public func deleteMeV2(expectedUID: String) async throws -> V2DeleteResult {
+        try await deleteMeV2(
+            expectedUID: expectedUID,
+            expectedGeneration: pinnedGenerationProvider?() ?? 0
+        )
+    }
+
     // MARK: - /api/v2/transcripts
 
     /// POST /api/v2/transcripts — idempotently unlocks an episode for the user
     /// and returns either the cached transcript (`succeeded` + `data`) or a
-    /// queued/processing Modal job handle with `poll_after_ms`.
+    /// queued/processing job handle with `poll_after_ms`.
     public func createTranscriptV2(
         enclosureURL: String,
         languageHint: String? = nil,

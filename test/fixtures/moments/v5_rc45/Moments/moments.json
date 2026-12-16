@@ -1,0 +1,29 @@
+{
+  "version" : 1,
+  "moments" : [
+    {
+      "id" : "A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D",
+      "enclosureURL" : "https://example.test/rc45-ep.mp3",
+      "rssFeedURL" : "https://example.test/rc45-feed.xml",
+      "episodeTitle" : "RC45 Episode",
+      "showTitle" : "RC45 Show",
+      "artworkURL" : "https://example.test/cover.jpg",
+      "startMilliseconds" : 42000,
+      "text" : "A sentence kept in the legacy JSON file.",
+      "translation" : "A sentence translated from the legacy file.",
+      "createdAt" : 1700000000123
+    },
+    {
+      "id" : "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+      "enclosureURL" : "https://example.test/rc45-second.mp3",
+      "rssFeedURL" : null,
+      "episodeTitle" : "Second Episode",
+      "showTitle" : "RC45 Show",
+      "artworkURL" : null,
+      "startMilliseconds" : 1000,
+      "text" : "Second legacy moment without translation.",
+      "translation" : null,
+      "createdAt" : 1700000000999
+    }
+  ]
+}

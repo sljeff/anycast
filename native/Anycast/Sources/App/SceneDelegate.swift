@@ -59,6 +59,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// Foreground: resume the pollers with one immediate round — covering
     /// whatever the background window skipped (08 §4.1).
     func sceneDidBecomeActive(_ scene: UIScene) {
-        (UIApplication.shared.delegate as? AppDelegate)?.environment.playback?.setSceneActive(true)
+        let environment = (UIApplication.shared.delegate as? AppDelegate)?.environment
+        environment?.playback?.setSceneActive(true)
+        environment?.momentsSync?.applicationDidBecomeActive()
     }
 }

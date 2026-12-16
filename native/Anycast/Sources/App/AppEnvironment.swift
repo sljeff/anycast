@@ -29,6 +29,8 @@ final class AppEnvironment {
     /// DAG finished) still gets it exactly once.
     private(set) var uiContext: UIContext?
 
+    var momentsSync: MomentsSyncController? { startup.momentsSync }
+
     /// The shell installs through this callback (SceneDelegate wires it to
     /// RootViewController.install). Called once, with the UIContext.
     var onShellReady: (@MainActor (UIContext) -> Void)? {
@@ -80,6 +82,7 @@ final class AppEnvironment {
     /// local state and the playback stack exists (constructor injection
     /// from here down; screens never see a half-built context).
     private func installUIContext(database: AppDatabase, stack: PlaybackStack) {
+        let authSnapshot = auth.requestSnapshot
         let context = UIContext(
             database: database,
             api: APIClient(
@@ -91,7 +94,9 @@ final class AppEnvironment {
                 },
                 forceRefreshTokenProvider: {
                     try await AuthController.currentToken(forcingRefresh: true)
-                }
+                },
+                pinnedTokenProvider: auth.makePinnedTokenProvider(),
+                pinnedGenerationProvider: { authSnapshot.current().generation }
             ),
             paths: paths,
             playback: stack.playback,
@@ -101,7 +106,9 @@ final class AppEnvironment {
             translations: stack.translations,
             settingsBox: stack.settingsBox,
             auth: auth,
-            purchases: purchases
+            purchases: purchases,
+            momentsSync: startup.momentsSync,
+            momentsImportGate: startup.momentsImportGate
         )
         context.loginPrompt.context = context
         ShareHandoffCoordinator.register(on: context)

@@ -1,8 +1,29 @@
 import Foundation
+import AnycastKit
 import FirebaseAuth
 import FirebaseCore
 import GoogleSignIn
 import AuthenticationServices
+
+/// Thread-safe UID/generation snapshot for async UID-pinned work.
+nonisolated final class AuthSessionSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var uid: String?
+    private var generation: UInt64 = 0
+
+    func update(uid: String?, generation: UInt64) {
+        lock.lock()
+        self.uid = uid
+        self.generation = generation
+        lock.unlock()
+    }
+
+    func current() -> (uid: String?, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (uid, generation)
+    }
+}
 
 /// Firebase Auth wrapper. Behavior contract (docs/migration/02 §2):
 /// - Google: GIDSignIn with the Firebase `CLIENT_ID` (the Flutter app never
@@ -19,12 +40,22 @@ final class AuthController {
 
     private(set) var currentUID: String?
 
+    /// Monotonically increases whenever the active UID changes. Async work
+    /// captures it before a request and refuses to commit results observed
+    /// under a stale account.
+    private(set) var authGeneration: UInt64 = 0
+
+    /// Thread-safe mirror used by async UID-pinned claim/credential providers.
+    let requestSnapshot = AuthSessionSnapshot()
+
     /// Keeps the sheet's delegate alive for the duration of one sign-in.
     private var appleCoordinator: AppleAuthorizationCoordinator?
 
-    /// The startup DAG's UID-change handler (set once, from
-    /// `StartupSequence`); the Firebase listener below invokes it.
-    private var uidObserver: (@MainActor (String?) -> Void)?
+    /// Multi-observer fan-out for UID changes (RevenueCat binding, Moments
+    /// sync, and any other observer register independently).
+    private var uidObservers: [UUID: @MainActor (String?) -> Void] = [:]
+    private var legacyUIDObserverToken: UUID?
+    private var firebaseStateListenerRegistered = false
 
     /// M3 global 401 signal (docs/migration/03 §10.1): any API consumer
     /// that receives `.loginRequired` (401, or 403 with code==2) calls
@@ -52,7 +83,8 @@ final class AuthController {
         }
         isFirebaseConfigured = true
         Self.markConfiguredForTokenRequests()
-        currentUID = Auth.auth().currentUser?.uid
+        setCurrentUID(Auth.auth().currentUser?.uid)
+        ensureFirebaseStateListener()
     }
 
     // Thread-safe mirror of `isFirebaseConfigured` for @Sendable call
@@ -63,6 +95,7 @@ final class AuthController {
     nonisolated static func markConfiguredForTokenRequests() {
         configuredForTokenRequests = true
     }
+
 
     /// Token for @Sendable contexts — captures nothing, hops nothing: safe
     /// to reference directly from any closure.
@@ -75,25 +108,128 @@ final class AuthController {
         return try await user.getIDToken(forcingRefresh: forcingRefresh)
     }
 
+    /// One captured Firebase Auth user: the exact object whose token is
+    /// fetched, plus its fixed uid and identity for post-await validation.
+    nonisolated struct PinnedRequestUser: @unchecked Sendable {
+        let uid: String
+        let identity: AnyObject
+        let token: @Sendable (Bool) async throws -> String
+    }
+
+    /// Builds a UID-pinned credential provider. Each call captures the active
+    /// user object, verifies its uid, fetches the token from that exact user,
+    /// and re-verifies both the session snapshot/generation and the still-active
+    /// user identity after the await (even when token fetch throws).
+    nonisolated static func makePinnedTokenProvider(
+        snapshot: AuthSessionSnapshot,
+        currentUser: @escaping @Sendable () -> PinnedRequestUser?
+    ) -> APIClient.PinnedTokenProvider {
+        { expectedUID, expectedGeneration, forceRefresh in
+            guard !expectedUID.isEmpty else { throw APIClient.APIError.uidMismatch }
+            let before = snapshot.current()
+            guard before.uid == expectedUID,
+                  before.generation == expectedGeneration,
+                  let user = currentUser(),
+                  user.uid == expectedUID
+            else { throw APIClient.APIError.uidMismatch }
+
+            func verifyStillCurrent() throws {
+                let after = snapshot.current()
+                guard after.uid == expectedUID,
+                      after.generation == expectedGeneration,
+                      let active = currentUser(),
+                      active.uid == expectedUID,
+                      active.identity === user.identity
+                else { throw APIClient.APIError.uidMismatch }
+            }
+
+            let token: String
+            do {
+                token = try await user.token(forceRefresh)
+            } catch {
+                try verifyStillCurrent()
+                throw error
+            }
+            try verifyStillCurrent()
+            return token
+        }
+    }
+
+    /// Production provider capturing the live Firebase `User` object and
+    /// fetching its ID token (forcing refresh only on the 401 retry).
+    nonisolated static func makeLivePinnedTokenProvider(
+        snapshot: AuthSessionSnapshot
+    ) -> APIClient.PinnedTokenProvider {
+        makePinnedTokenProvider(snapshot: snapshot) {
+            guard configuredForTokenRequests else { return nil }
+            guard let user = Auth.auth().currentUser else { return nil }
+            let box = FirebaseUserBox(user: user)
+            return PinnedRequestUser(uid: user.uid, identity: user) { forceRefresh in
+                try await box.user.getIDToken(forcingRefresh: forceRefresh)
+            }
+        }
+    }
+
+    func makePinnedTokenProvider() -> APIClient.PinnedTokenProvider {
+        Self.makeLivePinnedTokenProvider(snapshot: requestSnapshot)
+    }
+
     /// The Flutter line's `authStateChanges` equivalent (lib/states/user.dart):
-    /// fires immediately with the current user and again on every change.
-    /// Late-restored or post-startup sessions re-bind RevenueCat through this
-    /// path instead of silently staying anonymous for the whole session.
+    /// fires again on every UID change. Multiple independent observers can
+    /// register; each receives its own token so it can be removed.
+    @discardableResult
+    func addUIDObserver(_ handler: @escaping @MainActor (String?) -> Void) -> UUID {
+        let token = UUID()
+        uidObservers[token] = handler
+        ensureFirebaseStateListener()
+        return token
+    }
+
+    func removeUIDObserver(_ token: UUID) {
+        uidObservers.removeValue(forKey: token)
+    }
+
+    /// Compatibility single-slot registration used by existing callers.
     func setUIDObserver(_ handler: @escaping @MainActor (String?) -> Void) {
-        uidObserver = handler
-        guard isFirebaseConfigured else { return }
+        if let legacyUIDObserverToken {
+            removeUIDObserver(legacyUIDObserverToken)
+        }
+        legacyUIDObserverToken = addUIDObserver(handler)
+        if isFirebaseConfigured, currentUID != nil {
+            handler(currentUID)
+        }
+    }
+
+    /// Unified UID transition: updates the active UID, bumps `authGeneration`
+    /// only when the UID actually changes, and notifies every observer.
+    func setCurrentUID(_ uid: String?) {
+        let changed = uid != currentUID
+        if changed {
+            currentUID = uid
+            authGeneration &+= 1
+        }
+        requestSnapshot.update(uid: currentUID, generation: authGeneration)
+        guard changed else { return }
+        let observers = Array(uidObservers.values)
+        for observer in observers {
+            observer(uid)
+        }
+    }
+
+    private func ensureFirebaseStateListener() {
+        guard isFirebaseConfigured, !firebaseStateListenerRegistered else { return }
+        firebaseStateListenerRegistered = true
         Auth.auth().addStateDidChangeListener { [weak self] _, user in
             let uid = user?.uid
             Task { @MainActor [weak self] in
-                self?.currentUID = uid
-                self?.uidObserver?(uid)
+                self?.setCurrentUID(uid)
             }
         }
     }
 
     func restoreUser() {
         guard isFirebaseConfigured else { return }
-        currentUID = Auth.auth().currentUser?.uid
+        setCurrentUID(Auth.auth().currentUser?.uid)
     }
 
     func token() async throws -> String? {
@@ -125,14 +261,14 @@ final class AuthController {
             accessToken: result.user.accessToken.tokenString
         )
         _ = try await Auth.auth().signIn(with: credential)
-        currentUID = Auth.auth().currentUser?.uid
+        setCurrentUID(Auth.auth().currentUser?.uid)
         LastSignInProviderStore.standard.record(.google)
     }
 
     func signInWithEmail(email: String, password: String) async throws {
         guard isFirebaseConfigured else { throw AuthError.firebaseNotConfigured }
         _ = try await Auth.auth().signIn(withEmail: email, password: password)
-        currentUID = Auth.auth().currentUser?.uid
+        setCurrentUID(Auth.auth().currentUser?.uid)
         LastSignInProviderStore.standard.record(.email)
     }
 
@@ -170,7 +306,7 @@ final class AuthController {
             withIDToken: idToken, rawNonce: nil, fullName: credential.fullName
         )
         _ = try await Auth.auth().signIn(with: oauthCredential)
-        currentUID = Auth.auth().currentUser?.uid
+        setCurrentUID(Auth.auth().currentUser?.uid)
         LastSignInProviderStore.standard.record(.apple)
     }
 
@@ -185,7 +321,39 @@ final class AuthController {
             try? Auth.auth().signOut()
         }
         GIDSignIn.sharedInstance.signOut()
-        currentUID = nil
+        setCurrentUID(nil)
+    }
+
+    /// Guarded sign-out used after confirmed account deletion: never signs
+    /// out a different UID or a newer session that replaced the captured one
+    /// while the deletion/cleanup was in flight. Local sign-out failures are
+    /// propagated so callers do not report deletion success early.
+    @discardableResult
+    func signOut(
+        purchases: RevenueCatController,
+        ifSessionMatches expectedUID: String,
+        generation expectedGeneration: UInt64
+    ) async throws -> Bool {
+        guard currentUID == expectedUID, authGeneration == expectedGeneration else {
+            return false
+        }
+        if isFirebaseConfigured, Auth.auth().currentUser?.uid != expectedUID {
+            return false
+        }
+        TranscriptAllowanceCache.shared.invalidate()
+        await purchases.logOut()
+        guard currentUID == expectedUID, authGeneration == expectedGeneration else {
+            return false
+        }
+        if isFirebaseConfigured {
+            guard Auth.auth().currentUser?.uid == expectedUID else {
+                return false
+            }
+            try Auth.auth().signOut()
+        }
+        GIDSignIn.sharedInstance.signOut()
+        setCurrentUID(nil)
+        return true
     }
 
     enum AuthError: Error, LocalizedError {
@@ -203,6 +371,11 @@ final class AuthController {
             }
         }
     }
+}
+
+nonisolated private final class FirebaseUserBox: @unchecked Sendable {
+    let user: FirebaseAuth.User
+    init(user: FirebaseAuth.User) { self.user = user }
 }
 
 /// Bridges the imperative ASAuthorizationController delegate into async.

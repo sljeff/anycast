@@ -9,7 +9,8 @@ import Testing
 struct L0DatabaseTests {
 
     private func sandboxURL(_ bucket: String) throws -> URL {
-        try RepoAssets.sandboxedCopy(ofFixtureDirectory: "db/\(bucket)")
+        let relativePath = bucket.hasPrefix("moments/") ? bucket : "db/\(bucket)"
+        return try RepoAssets.sandboxedCopy(ofFixtureDirectory: relativePath)
     }
 
     private func openSandbox(_ bucket: String) async throws -> (AppDatabase, URL) {
@@ -189,8 +190,9 @@ struct L0DatabaseTests {
         let freshSnapshot = try await schemaSnapshot(fresh)
 
         // Every released schema users can still carry: v3 (early 1.0.0,
-        // before build 26) and v4 (1.0.0+26 through 1.2.1+38).
-        for bucket in ["db_v3", "db_light"] {
+        // before build 26), v4 (1.0.0+26 through 1.2.1+38), v5
+        // (rc-2.0.0+45) and v6 (the pre-v7 transcript metadata shape).
+        for bucket in ["db_v3", "db_light", "moments/v5_rc45", "moments/v6"] {
             let (database, sandbox) = try await openSandbox(bucket)
             defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
             let snapshot = try await schemaSnapshot(database)
@@ -206,7 +208,131 @@ struct L0DatabaseTests {
                 Issue.record("\(bucket): schema differs from a fresh install —\n\(detail.joined(separator: "\n"))")
             }
             #expect(snapshot == freshSnapshot, "\(bucket) must match a fresh install's schema")
+
+            // Seed parity: default playlist, player pointer, and settings row
+            // must equal the fresh install's defaults too.
+            let upgradedPlaylists = try await database.playlistRepository().listPlaylists()
+            let freshPlaylists = try await fresh.playlistRepository().listPlaylists()
+            #expect(upgradedPlaylists == freshPlaylists, "\(bucket): default playlist seed parity")
+            let upgradedPointer = try await database.playerRepository().loadPointer()
+            let freshPointer = try await fresh.playerRepository().loadPointer()
+            #expect(upgradedPointer == freshPointer, "\(bucket): player seed parity")
+            let upgradedSettings = try await database.settingsRepository().load()
+            let freshSettings = try await fresh.settingsRepository().load()
+            #expect(upgradedSettings == freshSettings, "\(bucket): settings seed parity")
         }
+    }
+
+    @Test("Direct v5 (rc-2.0.0+45) and v6 fixtures upgrade to v7 preserving unrelated rows")
+    func v5AndV6DirectUpgradePreservesRows() async throws {
+        for bucket in ["moments/v5_rc45", "moments/v6"] {
+            let (database, sandbox) = try await openSandbox(bucket)
+            defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
+
+            let version = try await database.queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+            #expect(version == Schema.version, "\(bucket): migrated to latest")
+
+            let subscriptions = try await database.subscriptionRepository().listAll()
+            #expect(subscriptions.count == 1, "\(bucket): subscription row preserved")
+            #expect(subscriptions.first?.title == (bucket.hasSuffix("v6") ? "V6 Show" : "RC45 Show"))
+
+            let queue = try await database.playlistRepository().listEpisodes(playlistId: 1)
+            #expect(queue.count == 1, "\(bucket): queue row preserved")
+            #expect(queue.first?.playedDuration == (bucket.hasSuffix("v6") ? 9000 : 12000))
+
+            let history = try await database.historyRepository().listAll()
+            #expect(history.count == 1, "\(bucket): history row preserved")
+            #expect(history.first?.lastPlayedAt == (bucket.hasSuffix("v6") ? 1_700_000_001_600 : 1_700_000_000_600))
+
+            let enclosure = bucket.hasSuffix("v6")
+                ? "https://example.test/v6-ep.mp3"
+                : "https://example.test/rc45-ep.mp3"
+            let subtitle = try await database.subtitleRepository().get(byEnclosureURL: enclosure)
+            #expect(subtitle != nil, "\(bucket): subtitle row preserved")
+            if bucket.hasSuffix("v6") {
+                #expect(subtitle?.engine == "engine-v2")
+                #expect(subtitle?.granularity == "line")
+            } else {
+                #expect(subtitle?.engine == nil)
+                #expect(subtitle?.granularity == nil)
+                #expect(subtitle?.payloadVersion == 1)
+            }
+            #expect(try await database.translationRepository().get(byEnclosureURL: enclosure, language: "zh") != nil)
+
+            // v7 tables and both indexes are present and empty after a direct upgrade.
+            let shape = try await database.queue.read { db in
+                (
+                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM moment") ?? -1,
+                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM syncState") ?? -1,
+                    try String.fetchAll(
+                        db,
+                        sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('moment_owner_enclosure_deleted_idx', 'moment_owner_pending_idx') ORDER BY name"
+                    )
+                )
+            }
+            #expect(shape.0 == 0 && shape.1 == 0)
+            #expect(shape.2 == ["moment_owner_enclosure_deleted_idx", "moment_owner_pending_idx"])
+
+            // Reopen is idempotent: no re-migration, rows unchanged.
+            let url = sandbox.appendingPathComponent("anycast.db")
+            try database.queue.close()
+            let reopened = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+            let reopenedHistory = try await reopened.historyRepository().listAll()
+            #expect(reopenedHistory.map(\.enclosureUrl) == history.map(\.enclosureUrl))
+            let reopenedVersion = try await reopened.queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+            #expect(reopenedVersion == Schema.version)
+            try reopened.queue.close()
+        }
+    }
+
+    @Test("A forced migration failure at v7 rolls back the whole upgrade and keeps the old file untouched")
+    func migration7ForcedFailureRollsBack() async throws {
+        let sandbox = try sandboxURL("moments/v5_rc45")
+        let url = sandbox.appendingPathComponent("anycast.db")
+
+        // Conflict with the v7 `moment` table so creating its index fails
+        // after the v5 -> v6 ALTERs have already run in the same transaction.
+        let setup = try DatabaseQueue(path: url.path)
+        try await setup.write { db in
+            try db.execute(sql: "CREATE TABLE moment (id TEXT PRIMARY KEY)")
+            try db.execute(sql: "INSERT INTO moment (id) VALUES ('sentinel')")
+        }
+        try setup.close()
+
+        await #expect(throws: (any Error).self) {
+            _ = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        }
+
+        let check = try DatabaseQueue(path: url.path)
+        defer { try? check.close() }
+        let state = try await check.read { db -> (Int, [String], [String], Bool, String?) in
+            let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            let subtitleColumns = try String.fetchAll(
+                db, sql: "SELECT name FROM pragma_table_info('subtitle') ORDER BY cid"
+            )
+            let tables = try String.fetchAll(
+                db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+            let sentinel = try Bool.fetchOne(
+                db, sql: "SELECT EXISTS(SELECT 1 FROM moment WHERE id = 'sentinel')"
+            ) ?? false
+            let subscriptionTitle = try String.fetchOne(
+                db, sql: "SELECT title FROM subscription WHERE id = 7"
+            )
+            return (version, subtitleColumns, tables, sentinel, subscriptionTitle)
+        }
+        #expect(state.0 == 5, "version stays at 5 after rollback")
+        #expect(!state.1.contains("engine"), "v6 subtitle columns rolled back with v7")
+        #expect(!state.1.contains("granularity"))
+        #expect(!state.2.contains("syncState"), "v7 tables are not partially created")
+        #expect(state.3, "pre-existing row is untouched")
+        #expect(state.4 == "RC45 Show", "unrelated rows survive")
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: sandbox.path)
+        #expect(!siblings.contains { $0.contains("corrupt") }, "not quarantined or recreated")
     }
 
     /// sqlite_master shape as a comparable dictionary: per table, the

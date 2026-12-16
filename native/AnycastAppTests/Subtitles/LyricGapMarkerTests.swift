@@ -224,8 +224,8 @@ extension LyricGapMarkerTests {
         await subtitles.start()
         await playback.setByEpisode(episode("first"))
         let controller = SubtitlesPageViewController(context: context)
-        let moments = directory.appending(path: "moments.json")
-        controller.momentStore = MomentStore(fileURL: moments)
+        controller.momentRepository = database.momentRepository()
+        let ownerScope = context.auth.currentUID ?? ""
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = controller
@@ -242,9 +242,19 @@ extension LyricGapMarkerTests {
         controller.demoTapLine(target)
         try await waitFor { abs(engine.positionMilliseconds - 22000) <= 500 }
         controller.toggleMoment(at: target)
-        let saved = MomentStore(fileURL: moments)
-        #expect(saved.contains(episode: enclosure + "first", start: 12000))
-        #expect(!saved.contains(episode: enclosure + "first", start: Int(engine.positionMilliseconds)))
+        for _ in 0..<100 {
+            if try await database.momentRepository().contains(
+                ownerScope: ownerScope, enclosureURL: enclosure + "first", startMilliseconds: 12000
+            ) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(try await database.momentRepository().contains(
+            ownerScope: ownerScope, enclosureURL: enclosure + "first", startMilliseconds: 12000
+        ))
+        #expect(!(try await database.momentRepository().contains(
+            ownerScope: ownerScope, enclosureURL: enclosure + "first",
+            startMilliseconds: Int(engine.positionMilliseconds)
+        )))
         let undo = try #require(undoButton(controller.view))
         undo.sendActions(for: .touchUpInside)
         try await waitFor { engine.positionMilliseconds == 18000 }

@@ -24,19 +24,36 @@ public struct APIClient: Sendable {
     /// Optional forced-refresh token provider used by V2 endpoints to retry
     /// once on HTTP 401 before surfacing `.loginRequired`.
     public let forceRefreshTokenProvider: (@Sendable () async throws -> String?)?
+    /// UID-pinned credential provider. It must capture the exact active user
+    /// object, verify `user.uid == expectedUID`, fetch the token from that
+    /// object, and re-verify session/generation after the await for both the
+    /// initial send and any 401 forced refresh.
+    public typealias PinnedTokenProvider = @Sendable (
+        _ expectedUID: String,
+        _ expectedGeneration: UInt64,
+        _ forceRefresh: Bool
+    ) async throws -> String?
+    public let pinnedTokenProvider: PinnedTokenProvider?
+    /// Optional live generation source used only by legacy overloads that do
+    /// not carry an explicit immutable generation.
+    public let pinnedGenerationProvider: (@Sendable () -> UInt64)?
 
     public init(
         host: URL = URL(string: "https://anycast.website")!,
         v2Host: URL = URL(string: "https://api.anycast.website")!,
         client: HTTPClient,
         tokenProvider: @escaping @Sendable () async throws -> String?,
-        forceRefreshTokenProvider: (@Sendable () async throws -> String?)? = nil
+        forceRefreshTokenProvider: (@Sendable () async throws -> String?)? = nil,
+        pinnedTokenProvider: PinnedTokenProvider? = nil,
+        pinnedGenerationProvider: (@Sendable () -> UInt64)? = nil
     ) {
         self.host = host
         self.v2Host = v2Host
         self.client = client
         self.tokenProvider = tokenProvider
         self.forceRefreshTokenProvider = forceRefreshTokenProvider
+        self.pinnedTokenProvider = pinnedTokenProvider
+        self.pinnedGenerationProvider = pinnedGenerationProvider
     }
 
     // MARK: - Error model
@@ -56,6 +73,10 @@ public struct APIClient: Sendable {
         case network
         /// The host/path/query could not form a valid URL.
         case invalidRequestURL
+        /// A UID-pinned request observed a different active account (or none).
+        case uidMismatch
+        /// A moments sync batch exceeded the 40-upsert protocol limit.
+        case invalidBatch
     }
 
     // MARK: - Core plumbing
