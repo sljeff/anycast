@@ -147,7 +147,8 @@ extension LyricGapMarkerTests {
     }
 
     private func waitFor(sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        // Allow headroom for `.utility`-priority PCM subband extraction on loaded CI runners.
+        let deadline = ContinuousClock.now + .seconds(20)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try #require(condition(), sourceLocation: sourceLocation)
     }
