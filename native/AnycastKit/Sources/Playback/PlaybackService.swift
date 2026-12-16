@@ -87,6 +87,11 @@ public final class PlaybackService {
     private let cache: any EpisodeCaching
     private let store: any PlaybackStore
     private let nowMilliseconds: @Sendable () -> Int64
+    private let nowMonotonic: @Sendable () -> TimeInterval
+    private var snapshotObservers: [UUID: @MainActor (PlaybackSnapshot) -> Void] = [:]
+    private var snapshotSequence: UInt64 = 0
+    /// Newest ordered transition snapshot, useful for diagnostics/tests.
+    public private(set) var lastSnapshot: PlaybackSnapshot?
     private var settings: AppSettings
 
     public var onEpisodeRemoved: ((String) -> Void)?
@@ -118,6 +123,10 @@ public final class PlaybackService {
     private var downloadRequests: [String: UUID] = [:]
 
     private var lastProgressPersistAt: Int64 = 0
+    /// Set when a new selection starts while playing: the next successful
+    /// resume must announce audibleBegan for the new media item even though
+    /// the play-intent boolean stayed true across the switch.
+    private var pendingReplayAudibleEmission = false
 
     /// The engine is attaching an item (until ready or failed).
     @ObservationIgnored private var isItemLoading = false
@@ -154,8 +163,10 @@ public final class PlaybackService {
         session: AudioSessionController,
         nowPlaying: NowPlayingController,
         nowMilliseconds: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-        bufferingGrace: Duration = .milliseconds(400)
+        bufferingGrace: Duration = .milliseconds(400),
+        nowMonotonic: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
+        self.nowMonotonic = nowMonotonic
         self.bufferingGrace = bufferingGrace
         self.engine = engine
         self.cache = cache
@@ -167,6 +178,114 @@ public final class PlaybackService {
         self.speed = Float(settings.speed)
     }
 
+    // MARK: - Ordered playback transition snapshots
+
+    @discardableResult
+    public func addSnapshotObserver(
+        _ handler: @escaping @MainActor (PlaybackSnapshot) -> Void
+    ) -> UUID {
+        let token = UUID()
+        snapshotObservers[token] = handler
+        return token
+    }
+
+    public func removeSnapshotObserver(_ token: UUID) {
+        snapshotObservers.removeValue(forKey: token)
+    }
+
+    /// Convenience single-slot observer; equivalent to adding one observer.
+    public var onSnapshot: (@MainActor (PlaybackSnapshot) -> Void)? {
+        didSet {
+            if let token = singleSnapshotObserverToken {
+                removeSnapshotObserver(token)
+                singleSnapshotObserverToken = nil
+            }
+            if let onSnapshot {
+                let token = addSnapshotObserver(onSnapshot)
+                singleSnapshotObserverToken = token
+            }
+        }
+    }
+    private var singleSnapshotObserverToken: UUID?
+
+    private static func sameEpisode(_ lhs: PlaylistEpisodeRow?, _ rhs: PlaylistEpisodeRow?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.enclosureUrl == rhs.enclosureUrl
+                && lhs.title == rhs.title
+                && lhs.channelTitle == rhs.channelTitle
+                && lhs.rssFeedUrl == rhs.rssFeedUrl
+                && lhs.imageUrl == rhs.imageUrl
+                && lhs.duration == rhs.duration
+        default:
+            return false
+        }
+    }
+
+    private func currentSnapshotPosition() -> Int64 {
+        if engine.hasItem, engine.positionMilliseconds > 0 {
+            return engine.positionMilliseconds
+        }
+        if trustedPosition > 0 { return trustedPosition }
+        return currentEpisode?.playedDuration ?? 0
+    }
+
+    private func emitSnapshot(
+        _ reason: PlaybackSnapshot.Reason,
+        previousEpisode: PlaylistEpisodeRow?,
+        currentEpisode: PlaylistEpisodeRow?,
+        isAudible: Bool? = nil,
+        positionMilliseconds: Int64? = nil,
+        mediaSessionID: UUID? = nil,
+        useCurrentMediaSession: Bool = true
+    ) {
+        snapshotSequence &+= 1
+        let snapshot = PlaybackSnapshot(
+            sequence: snapshotSequence,
+            reason: reason,
+            previousEpisode: previousEpisode.map(PlaybackEpisodeSnapshot.init(episode:)),
+            currentEpisode: currentEpisode.map(PlaybackEpisodeSnapshot.init(episode:)),
+            mediaSessionID: useCurrentMediaSession ? mediaSession?.id : mediaSessionID,
+            monotonicUptime: nowMonotonic(),
+            positionMilliseconds: positionMilliseconds ?? currentSnapshotPosition(),
+            speed: speed,
+            isAudible: isAudible ?? self.isAudible
+        )
+        lastSnapshot = snapshot
+        for observer in snapshotObservers.values {
+            observer(snapshot)
+        }
+    }
+
+    /// Emits episodeChanged synchronously BEFORE mutating currentEpisode.
+    private func assignCurrentEpisode(_ next: PlaylistEpisodeRow?) {
+        let previous = currentEpisode
+        guard !Self.sameEpisode(previous, next) else {
+            currentEpisode = next
+            return
+        }
+        emitSnapshot(
+            .episodeChanged,
+            previousEpisode: previous,
+            currentEpisode: next,
+            isAudible: false,
+            positionMilliseconds: next?.playedDuration ?? 0
+        )
+        currentEpisode = next
+    }
+
+    private func notifyAudibilityChange(wasAudible: Bool, lossReason: PlaybackSnapshot.Reason) {
+        let nowAudible = isAudible
+        if !wasAudible && nowAudible {
+            pendingReplayAudibleEmission = false
+            emitSnapshot(.audibleBegan, previousEpisode: currentEpisode, currentEpisode: currentEpisode)
+        } else if wasAudible && !nowAudible {
+            emitSnapshot(lossReason, previousEpisode: currentEpisode, currentEpisode: currentEpisode)
+        }
+    }
+
     public func flushStoreWrites() async {
         while let task = storeWrites.popLast() {
             await task.value
@@ -175,6 +294,20 @@ public final class PlaybackService {
     }
 
     private func beginPlaybackSelection() {
+        pendingReplayAudibleEmission = false
+        if isPlaying {
+            pendingReplayAudibleEmission = true
+            if currentEpisode != nil {
+                // Close any active logical listening interval synchronously
+                // before detaching the old media session and changing episode.
+                emitSnapshot(
+                    .buffering,
+                    previousEpisode: currentEpisode,
+                    currentEpisode: currentEpisode,
+                    isAudible: false
+                )
+            }
+        }
         playbackGeneration = UUID()
         engineItemID = nil
         engine.events = nil
@@ -193,7 +326,7 @@ public final class PlaybackService {
         currentPlaylistId = playlistId
         queue = (try? await store.episodes(playlistId: playlistId)) ?? []
         if let head = queue.first {
-            currentEpisode = head
+            assignCurrentEpisode(head)
             initProgress()
         }
     }
@@ -209,7 +342,7 @@ public final class PlaybackService {
         wantsPlayback = true
         let generation = playbackGeneration
         currentPlaylistId = playlistId
-        currentEpisode = episode
+        assignCurrentEpisode(episode)
         initProgress()
         if queue.first?.enclosureUrl != episode.enclosureUrl {
             let rows = (try? await store.episodes(playlistId: playlistId)) ?? []
@@ -239,6 +372,19 @@ public final class PlaybackService {
         // As in play(): the tapped card's glyph flips without waiting for
         // the engine's status hop.
         setPlaying(true)
+        if pendingReplayAudibleEmission, isAudible {
+            pendingReplayAudibleEmission = false
+            let alreadyAnnounced = lastSnapshot?.reason == .audibleBegan
+                && lastSnapshot?.currentEpisode?.enclosureURL == currentEpisode?.enclosureUrl
+            if !alreadyAnnounced {
+                emitSnapshot(
+                    .audibleBegan,
+                    previousEpisode: currentEpisode,
+                    currentEpisode: currentEpisode,
+                    isAudible: true
+                )
+            }
+        }
     }
 
     public func setByEpisode(_ episode: PlaylistEpisodeRow) async {
@@ -246,7 +392,7 @@ public final class PlaybackService {
         seekGeneration &+= 1
         beginPlaybackSelection()
         currentPlaylistId = playlistId
-        currentEpisode = episode
+        assignCurrentEpisode(episode)
         initProgress()
         trackStoreWrite { try await self.store.savePointer(playlistId: playlistId) }
         await setByEpisodeInner(episode)
@@ -443,7 +589,7 @@ public final class PlaybackService {
             let generation = playbackGeneration
             var updated = episode
             updated.playedDuration = target
-            currentEpisode = updated
+            assignCurrentEpisode(updated)
             applyOptimisticSeekPosition(target)
             await setByEpisodeInner(updated)
             guard generation == playbackGeneration else { return }
@@ -481,6 +627,11 @@ public final class PlaybackService {
     }
 
     public func applicationDidEnterBackground() {
+        emitSnapshot(
+            .backgrounded,
+            previousEpisode: currentEpisode,
+            currentEpisode: currentEpisode
+        )
         saveProgressNow()
     }
 
@@ -497,10 +648,18 @@ public final class PlaybackService {
     }
 
     public func setSpeed(_ value: Float) {
+        let changed = speed != value
         speed = value
         settings.speed = Double(value)
         engine.setDesiredSpeed(value)
         nowPlaying.updateSpeed(value)
+        if changed {
+            emitSnapshot(
+                .speedChanged,
+                previousEpisode: currentEpisode,
+                currentEpisode: currentEpisode
+            )
+        }
         trackStoreWrite { try await self.store.persistSpeed(Double(value)) }
     }
 
@@ -524,15 +683,27 @@ public final class PlaybackService {
                 playing: playing
             )
         case let .loadingChanged(loading):
+            let wasAudible = isAudible
             if !loading { updateDuration(engine.durationMilliseconds) }
             isItemLoading = loading
             updateLoading()
+            notifyAudibilityChange(wasAudible: wasAudible, lossReason: .buffering)
         case let .bufferingChanged(buffering):
+            let wasAudible = isAudible
             isBuffering = buffering
             updateLoading()
+            notifyAudibilityChange(wasAudible: wasAudible, lossReason: .buffering)
         case let .positionTick(position, buffered, duration):
             handleTick(position: position, buffered: buffered, duration: duration)
         case .completed:
+            // Synchronously announce completion before the asynchronous
+            // queue-head removal below can mutate the current episode.
+            emitSnapshot(
+                .completed,
+                previousEpisode: currentEpisode,
+                currentEpisode: currentEpisode,
+                isAudible: false
+            )
             // Tracked like a store write so `flushStoreWrites` (tests,
             // graceful quit) can await the fire-and-forget completion.
             let identifier = mediaSession?.id
@@ -573,7 +744,22 @@ public final class PlaybackService {
     }
 
     private func setPlaying(_ playing: Bool) {
-        if isPlaying != playing { isPlaying = playing }
+        guard isPlaying != playing else { return }
+        let wasAudible = isAudible
+        isPlaying = playing
+        let nowAudible = isAudible
+        if !wasAudible && nowAudible {
+            pendingReplayAudibleEmission = false
+            emitSnapshot(.audibleBegan, previousEpisode: currentEpisode, currentEpisode: currentEpisode)
+        } else if wasAudible && !nowAudible {
+            emitSnapshot(
+                playing ? .buffering : .paused,
+                previousEpisode: currentEpisode,
+                currentEpisode: currentEpisode
+            )
+        } else if !playing {
+            emitSnapshot(.paused, previousEpisode: currentEpisode, currentEpisode: currentEpisode)
+        }
     }
 
     private func setLoading(_ loading: Bool) {
@@ -729,7 +915,7 @@ public final class PlaybackService {
     private func clearPlaybackState() async {
         seekGeneration &+= 1
         beginPlaybackSelection()
-        currentEpisode = nil
+        assignCurrentEpisode(nil)
         positionData = .zero
         currentPlaylistId = nil
         queue = []

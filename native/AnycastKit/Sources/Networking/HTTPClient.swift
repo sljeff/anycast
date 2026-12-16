@@ -99,27 +99,40 @@ public final class HTTPClient: Sendable {
 
     /// Executes with the retry contract. `maxAttempts` = TOTAL attempts
     /// (Dart `retry(maxAttempts:)`), so 2 means one retry.
+    ///
+    /// `prepareAttempt` runs before EVERY attempt (including retries after
+    /// backoff), letting UID/generation-pinned callers re-validate the
+    /// session and rebuild their authorized request before it is sent. An
+    /// error thrown there aborts immediately and is never retried.
     public func send(
         _ request: Request,
-        maxAttempts: Int = 2
+        maxAttempts: Int = 2,
+        prepareAttempt: (@Sendable (_ attempt: Int) async throws -> Request)? = nil
     ) async throws -> Response {
         var lastError: Error = ClientError.network(
             URLError(.notConnectedToInternet)
         )
-        for attempt in 1...max(1, maxAttempts) {
+        let totalAttempts = max(1, maxAttempts)
+        for attempt in 1...totalAttempts {
+            let attemptRequest: Request
+            if let prepareAttempt {
+                attemptRequest = try await prepareAttempt(attempt)
+            } else {
+                attemptRequest = request
+            }
             do {
-                return try await sendOnce(request)
+                return try await sendOnce(attemptRequest)
             } catch let error as ClientError {
                 if case .cancelled = error {
                     throw error // cancellation — never retried
                 }
                 lastError = error // transport failure — retryable
-                if attempt < maxAttempts {
+                if attempt < totalAttempts {
                     try? await Task.sleep(for: .milliseconds(Self.retryDelay))
                 }
             } catch {
                 lastError = error
-                if attempt < maxAttempts {
+                if attempt < totalAttempts {
                     try? await Task.sleep(for: .milliseconds(Self.retryDelay))
                 }
             }

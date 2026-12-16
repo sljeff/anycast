@@ -80,6 +80,8 @@ final class UIContext {
     let palette: PaletteService
     /// App-level Moments sync coordinator, when the composition root built it.
     let momentsSync: MomentsSyncController?
+    /// App-level listening session collector/sync coordinator.
+    let listeningSync: ListeningSyncController?
 
     // Navigation.
     let tabs: TabNavigation
@@ -104,7 +106,8 @@ final class UIContext {
         auth: AuthController,
         purchases: RevenueCatController,
         momentsSync: MomentsSyncController? = nil,
-        momentsImportGate: MomentsImportGate? = nil
+        momentsImportGate: MomentsImportGate? = nil,
+        listeningSync: ListeningSyncController? = nil
     ) {
         self.database = database
         let repository = database.momentRepository()
@@ -135,6 +138,7 @@ final class UIContext {
         self.auth = auth
         self.purchases = purchases
         self.momentsSync = momentsSync
+        self.listeningSync = listeningSync
         self.palette = PaletteService.shared
         self.tabs = TabNavigation()
         self.loginPrompt = LoginPromptCoordinator()

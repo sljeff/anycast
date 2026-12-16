@@ -49,6 +49,20 @@ final class PaletteService {
         return value
     }
 
+    /// Computes the dominant color from already-downsampled image bytes (for
+    /// example a 512 px quote-card artwork decode), masking the quantizer off
+    /// the main actor and sharing the same URL-keyed cache as network loads.
+    func dominantRGB(fromArtworkData data: Data, cacheKey: String) async -> UInt32 {
+        if let cached = colorCache[cacheKey] {
+            return cached
+        }
+        let rgb = await Task.detached(priority: .userInitiated) {
+            Palette.dominantColor(imageData: data) ?? Self.fallbackRGB
+        }.value
+        store(rgb: rgb, urlString: cacheKey)
+        return rgb
+    }
+
     private func store(rgb: UInt32, urlString: String) {
         colorCache[urlString] = rgb
         if colorCache.count > 256 {

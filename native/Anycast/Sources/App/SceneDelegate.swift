@@ -62,5 +62,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let environment = (UIApplication.shared.delegate as? AppDelegate)?.environment
         environment?.playback?.setSceneActive(true)
         environment?.momentsSync?.applicationDidBecomeActive()
+        environment?.listeningSync?.applicationDidBecomeActive()
     }
 }

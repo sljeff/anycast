@@ -17,6 +17,7 @@ struct SettingsPageModelTests {
         let tail: [[SettingsPageModel.Row]] = [
             [.targetLanguage],
             [.maxFeedEpisodes, .maxHistoryEpisodes, .cacheLimit, .clearCache],
+            [.listening, .listeningStatistics, .clearListeningData],
             [.country, .importSubscriptions, .exportSubscriptions],
             [.contactEmail, .privacyPolicy, .termsOfUse],
         ]
@@ -27,8 +28,8 @@ struct SettingsPageModelTests {
         ] {
             let sections = SettingsPageModel.sections(tier: tier)
             #expect(sections.map(\.rows) == [identity] + tail, "\(tier)")
-            #expect(sections.map(\.header) == [nil, "Transcripts", "Keep on this iPhone", "Shows", "Help"])
-            #expect(sections.map(\.footer) == [nil, nil, .keep, .shows, .version])
+            #expect(sections.map(\.header) == [nil, "Transcripts", "Keep on this iPhone", "Listening", "Shows", "Help"])
+            #expect(sections.map(\.footer) == [nil, nil, .keep, nil, .shows, .version])
         }
         #expect(SettingsPageModel.identifier(for: .plusUpgrade) == "settings-row-plusUpgrade")
     }
@@ -64,6 +65,9 @@ struct SettingsPageModelTests {
             .cacheLimit: "Played audio",
             .country: "Charts from",
             .clearCache: "Clear played audio",
+            .listening: "Listening",
+            .listeningStatistics: "Listening Statistics",
+            .clearListeningData: "Clear Listening Data",
             .importSubscriptions: "Import subscriptions",
             .exportSubscriptions: "Export subscriptions",
             .contactEmail: "Send Feedback",

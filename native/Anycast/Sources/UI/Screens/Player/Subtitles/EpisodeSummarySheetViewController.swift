@@ -27,6 +27,7 @@ final class EpisodeSummarySheetViewController: UIViewController {
     private let viewModel: EpisodeSummaryViewModel
     private let momentRepository: MomentRepository
     private let momentWriteQueue: MomentsWriteQueue
+    private var loadedMomentsSession: MomentsWriteSession?
     private var moments: [Moment] = []
     private var momentsOwnerScope: String = ""
     private var uidObserverToken: UUID?
@@ -58,23 +59,40 @@ final class EpisodeSummarySheetViewController: UIViewController {
         context: UIContext,
         episode: EpisodeSummaryEpisode,
         momentRepository: MomentRepository? = nil,
+        momentWriteQueue: MomentsWriteQueue? = nil,
         viewModel: EpisodeSummaryViewModel? = nil,
         onJumpToMilliseconds: ((Int) -> Void)? = nil,
         onSignIn: (() -> Void)? = nil
     ) {
         self.context = context
         self.episode = episode
-        let resolvedRepository = momentRepository ?? context.momentRepository
-        self.momentRepository = resolvedRepository
-        if momentRepository != nil {
-            self.momentWriteQueue = MomentsWriteQueue(
-                repository: resolvedRepository,
-                auth: context.auth,
-                importGate: context.momentsImportGate
-            )
+        let resolvedRepository: MomentRepository
+        let resolvedQueue: MomentsWriteQueue
+        if let momentWriteQueue {
+            resolvedQueue = momentWriteQueue
+            if let momentRepository,
+               momentRepository.database === momentWriteQueue.repository.database {
+                resolvedRepository = momentRepository
+            } else {
+                resolvedRepository = momentWriteQueue.repository
+            }
+        } else if let momentRepository {
+            resolvedRepository = momentRepository
+            if momentRepository.database === context.momentRepository.database {
+                resolvedQueue = context.momentsWriteQueue
+            } else {
+                resolvedQueue = MomentsWriteQueue(
+                    repository: momentRepository,
+                    auth: context.auth,
+                    importGate: context.momentsImportGate
+                )
+            }
         } else {
-            self.momentWriteQueue = context.momentsWriteQueue
+            resolvedRepository = context.momentRepository
+            resolvedQueue = context.momentsWriteQueue
         }
+        self.momentRepository = resolvedRepository
+        self.momentWriteQueue = resolvedQueue
         self.onJumpToMilliseconds = onJumpToMilliseconds
         self.onSignIn = onSignIn
 
@@ -320,14 +338,14 @@ final class EpisodeSummarySheetViewController: UIViewController {
             for (index, quote) in payload.quotes.enumerated() {
                 if index > 0 { rows.append(makeDivider()) }
                 let row = SummaryQuoteRow(quote: quote)
-                if let seconds = quote.timestampSeconds {
-                    row.isKept = moments.contains {
-                        $0.enclosureURL == episode.enclosureURL
-                            && $0.startMilliseconds == seconds * 1_000
-                    }
-                }
+                let canToggle = isMomentsSessionReady
+                row.isKeepEnabled = canToggle
+                row.isKept = canToggle && EpisodeSummaryMomentFactory.existingMoment(
+                    for: quote, episode: episode, in: moments
+                ) != nil
                 row.onJump = { [weak self] seconds in self?.jump(toSeconds: seconds) }
                 row.onKeep = { [weak self] in self?.toggleMoment(quote) }
+                row.onShare = { [weak self] in self?.shareQuote(quote) }
                 quoteRows.append((quote, row))
                 rows.append(row)
             }
@@ -521,14 +539,13 @@ final class EpisodeSummarySheetViewController: UIViewController {
             showToast("Couldn't keep this moment")
             return
         }
-        let kept = moments.contains {
-            $0.enclosureURL == moment.enclosureURL && $0.startMilliseconds == moment.startMilliseconds
+        guard let session = loadedMomentsSession, isMomentsSessionReady else {
+            return
         }
-        if kept {
-            let task = momentWriteQueue.remove(
-                episode: moment.enclosureURL,
-                startMilliseconds: moment.startMilliseconds
-            )
+        if let existing = EpisodeSummaryMomentFactory.existingMoment(
+            for: quote, episode: episode, in: moments
+        ) {
+            let task = momentWriteQueue.remove(id: existing.id, session: session)
             Task { @MainActor [weak self] in
                 let result = await task.value
                 guard let self else { return }
@@ -541,13 +558,20 @@ final class EpisodeSummarySheetViewController: UIViewController {
                 await self.reloadMoments()
             }
         } else {
-            let task = momentWriteQueue.add(moment)
+            let task = momentWriteQueue.add(moment, session: session)
             Task { @MainActor [weak self] in
                 let result = await task.value
                 guard let self else { return }
                 switch result {
                 case .success(let addResult):
-                    self.showToast(addResult == .failed ? "Couldn't keep this moment" : "Moment kept")
+                    switch addResult {
+                    case .added:
+                        self.showToast("Moment kept")
+                    case .duplicate:
+                        self.showToast("Moment already kept")
+                    case .failed:
+                        self.showToast("Couldn't keep this moment")
+                    }
                 case .failure:
                     self.showToast("Couldn't keep this moment")
                 }
@@ -556,10 +580,20 @@ final class EpisodeSummarySheetViewController: UIViewController {
         }
     }
 
+    private var isMomentsSessionReady: Bool {
+        guard let session = loadedMomentsSession else { return false }
+        let current = momentWriteQueue.currentSession()
+        return session == current
+            && session.ownerScope == (context.auth.currentUID ?? "")
+            && session.generation == context.auth.authGeneration
+            && momentWriteQueue.isCurrent(session)
+    }
+
     private func invalidateMomentsForOwnerChange() {
         let scope = context.auth.currentUID ?? ""
         momentsOwnerScope = scope
         moments = []
+        loadedMomentsSession = nil
         refreshMomentState()
         Task { [weak self] in
             await self?.reloadMoments()
@@ -569,12 +603,21 @@ final class EpisodeSummarySheetViewController: UIViewController {
     private func reloadMoments() async {
         let scope = context.auth.currentUID ?? ""
         let generation = context.auth.authGeneration
-        if scope != momentsOwnerScope {
+        let session = MomentsWriteSession(ownerScope: scope, generation: generation)
+        if scope != momentsOwnerScope || loadedMomentsSession != session {
             momentsOwnerScope = scope
+            loadedMomentsSession = nil
             moments = []
             refreshMomentState()
         }
-        guard context.momentsImportGate.isResolved else { return }
+        guard context.momentsImportGate.isResolved else {
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == momentsOwnerScope
+            else { return }
+            refreshMomentState()
+            return
+        }
         do {
             let loaded = try await momentRepository.listActiveMoments(ownerScope: scope)
             guard scope == (context.auth.currentUID ?? ""),
@@ -582,26 +625,58 @@ final class EpisodeSummarySheetViewController: UIViewController {
                   scope == momentsOwnerScope
             else { return }
             moments = loaded
+            loadedMomentsSession = session
         } catch {
             guard scope == (context.auth.currentUID ?? ""),
                   generation == context.auth.authGeneration,
                   scope == momentsOwnerScope
             else { return }
             moments = []
+            loadedMomentsSession = session
         }
         refreshMomentState()
     }
 
     private func refreshMomentState() {
+        let canToggle = isMomentsSessionReady
         for (quote, row) in quoteRows {
-            guard let seconds = quote.timestampSeconds else { continue }
-            row.isKept = moments.contains {
-                $0.enclosureURL == episode.enclosureURL && $0.startMilliseconds == seconds * 1_000
-            }
+            row.isKeepEnabled = canToggle
+            row.isKept = canToggle && EpisodeSummaryMomentFactory.existingMoment(
+                for: quote, episode: episode, in: moments
+            ) != nil
         }
     }
 
     // MARK: - Actions
+
+    private func shareQuote(_ quote: V2SummaryQuote) {
+        let target = quote.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let original = quote.originalText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasOriginal = !original.isEmpty && original != target
+        let lines = QuoteShareCardModel.lines(
+            original: hasOriginal ? original : target,
+            translation: hasOriginal ? target : nil
+        )
+        guard !lines.isEmpty else { return }
+        let start = quote.timestampSeconds.map { max(0, $0) * 1_000 }
+        let model = QuoteShareCardModel(
+            showTitle: episode.showTitle,
+            episodeTitle: episode.title,
+            artworkURL: episode.artworkURL,
+            lines: lines,
+            note: nil,
+            includeNote: false,
+            languageMode: hasOriginal ? .bilingual : .original,
+            startMilliseconds: start,
+            endMilliseconds: start,
+            rssFeedURL: episode.rssFeedURL,
+            enclosureURL: episode.enclosureURL,
+            resolvedShortLink: nil,
+            template: .cover
+        )
+        let sheet = QuoteShareSheetViewController(context: context, model: model)
+        topMostPresented().present(sheet, animated: true)
+    }
 
     /// Chapter and timestamp taps close the sheet first so the transcript's
     /// jump (and its Undo) are in view, the same handoff the chat citations use.
@@ -772,6 +847,7 @@ private final class SummaryQuoteRow: UIView {
 
     var onJump: ((Int) -> Void)?
     var onKeep: (() -> Void)?
+    var onShare: (() -> Void)?
 
     var isKept = false {
         didSet {
@@ -780,8 +856,16 @@ private final class SummaryQuoteRow: UIView {
         }
     }
 
+    var isKeepEnabled = true {
+        didSet {
+            guard isKeepEnabled != oldValue else { return }
+            renderKeepButton()
+        }
+    }
+
     private let quote: V2SummaryQuote
     private let keepButton = UIButton(type: .system)
+    private let shareButton = UIButton(type: .system)
 
     init(quote: V2SummaryQuote) {
         self.quote = quote
@@ -806,6 +890,24 @@ private final class SummaryQuoteRow: UIView {
             views.append(originalLabel)
         }
 
+        var shareConfig = UIButton.Configuration.plain()
+        shareConfig.title = "Share"
+        shareConfig.image = AppIcons.share
+        shareConfig.imagePadding = 5
+        shareConfig.baseForegroundColor = Theme.playerText
+        shareConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)
+        shareConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = TypographyV2.meta.font()
+            return outgoing
+        }
+        shareButton.configuration = shareConfig
+        shareButton.accessibilityLabel = "Share"
+        shareButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
+        shareButton.addAction(
+            UIAction { [weak self] _ in self?.onShare?() }, for: .touchUpInside
+        )
+
         if let seconds = quote.timestampSeconds {
             let badge = SummaryTimestampBadge.make(seconds: seconds) { [weak self] value in
                 self?.onJump?(value)
@@ -815,9 +917,14 @@ private final class SummaryQuoteRow: UIView {
             )
             keepButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
             renderKeepButton()
-            let holder = UIStackView(arrangedSubviews: [badge, keepButton, UIView()])
+            let holder = UIStackView(arrangedSubviews: [badge, keepButton, shareButton, UIView()])
             holder.axis = .horizontal
-            holder.spacing = Spacing.md
+            holder.spacing = Spacing.row
+            holder.alignment = .center
+            views.append(holder)
+        } else {
+            let holder = UIStackView(arrangedSubviews: [shareButton, UIView()])
+            holder.axis = .horizontal
             holder.alignment = .center
             views.append(holder)
         }
@@ -861,5 +968,7 @@ private final class SummaryQuoteRow: UIView {
         }
         keepButton.configuration = configuration
         keepButton.accessibilityLabel = isKept ? "Moment kept" : "Keep this moment"
+        keepButton.isEnabled = isKeepEnabled
+        keepButton.alpha = isKeepEnabled ? 1 : 0.4
     }
 }

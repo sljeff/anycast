@@ -131,7 +131,7 @@ struct V2ContractTests {
         // return the server value and never assemble the short link itself.
         StreamProtocol.reset { _ in
             shareResponse(
-                #"{"key":"ignored","url":"https://share.example/opaque-token","target_url":"https://anycast.website/player?rssfeedurl=a&enclosureurl=b"}"#
+                #"{"key":"ignored","url":"https://anycast-share.com/opaque-token","target_url":"https://anycast.website/player?rssfeedurl=a&enclosureurl=b"}"#
             )
         }
 
@@ -139,7 +139,7 @@ struct V2ContractTests {
             rssFeedURL: "https://example.com/feed.xml",
             enclosureURL: "https://cdn.example.com/ep1.mp3"
         )
-        #expect(share?.absoluteString == "https://share.example/opaque-token")
+        #expect(share?.absoluteString == "https://anycast-share.com/opaque-token")
 
         let request = try #require(StreamProtocol.requests().first)
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
@@ -148,6 +148,59 @@ struct V2ContractTests {
         #expect(payload["type"] as? String == "episode")
         #expect(payload["rss_feed_url"] as? String == "https://example.com/feed.xml")
         #expect(payload["enclosure_url"] as? String == "https://cdn.example.com/ep1.mp3")
+    }
+
+    @Test("POST /api/v2/shares episode share: two-argument callers omit start_s")
+    func createEpisodeShareV2TwoArgumentCompatibility() async throws {
+        StreamProtocol.reset { _ in
+            shareResponse(
+                #"{"key":"k","url":"https://anycast-share.com/k","target_url":"x"}"#
+            )
+        }
+        let share = await makeClient(token: nil).createEpisodeShareV2(
+            rssFeedURL: "https://example.com/feed.xml",
+            enclosureURL: "https://cdn.example.com/ep1.mp3"
+        )
+        #expect(share?.absoluteString == "https://anycast-share.com/k")
+        let payload = sentBody(try #require(StreamProtocol.requests().first))
+        #expect(Set(payload.keys) == ["type", "rss_feed_url", "enclosure_url"])
+        #expect(payload["start_s"] == nil)
+    }
+
+    @Test("POST /api/v2/shares episode share: start_s emitted only within 1...86400")
+    func createEpisodeShareV2StartSecondsEncoding() async throws {
+        let client = makeClient(token: nil)
+
+        for value in [1, 731, 86400] {
+            StreamProtocol.reset { _ in
+                shareResponse(
+                    #"{"key":"k","url":"https://anycast-share.com/k","target_url":"x"}"#
+                )
+            }
+            _ = await client.createEpisodeShareV2(
+                rssFeedURL: "https://example.com/feed.xml",
+                enclosureURL: "https://cdn.example.com/ep1.mp3",
+                startSeconds: value
+            )
+            let payload = sentBody(try #require(StreamProtocol.requests().first))
+            #expect((payload["start_s"] as? Int) == value, "valid start \(value) must be encoded as Int")
+            #expect(payload["note"] == nil)
+        }
+
+        for value in [nil, 0, -1, -60, 86401, 100_000] as [Int?] {
+            StreamProtocol.reset { _ in
+                shareResponse(
+                    #"{"key":"k","url":"https://anycast-share.com/k","target_url":"x"}"#
+                )
+            }
+            _ = await client.createEpisodeShareV2(
+                rssFeedURL: "https://example.com/feed.xml",
+                enclosureURL: "https://cdn.example.com/ep1.mp3",
+                startSeconds: value
+            )
+            let payload = sentBody(try #require(StreamProtocol.requests().first))
+            #expect(payload["start_s"] == nil, "start \(String(describing: value)) must be omitted")
+        }
     }
 
     @Test("Share failures degrade to nil: non-2xx, malformed JSON, missing/empty/invalid url")
@@ -162,6 +215,10 @@ struct V2ContractTests {
             ("empty url", shareResponse(#"{"key":"k","url":"   ","target_url":"x"}"#)),
             ("relative url", shareResponse(#"{"key":"k","url":"/k","target_url":"x"}"#)),
             ("non-http url", shareResponse(#"{"key":"k","url":"ftp://anycast-share.com/k","target_url":"x"}"#)),
+            ("wrong destination host", shareResponse(#"{"key":"k","url":"https://evil.example/k","target_url":"x"}"#)),
+            ("raw feed destination", shareResponse(#"{"key":"k","url":"https://example.com/feed.xml?token=secret","target_url":"x"}"#)),
+            ("approved host with credentials", shareResponse(#"{"key":"k","url":"https://user:pass@anycast-share.com/k","target_url":"x"}"#)),
+            ("suffix lookalike host", shareResponse(#"{"key":"k","url":"https://notanycast-share.com/k","target_url":"x"}"#)),
         ]
 
         for (label, failure) in failures {
@@ -176,6 +233,54 @@ struct V2ContractTests {
             // HTTP statuses and body problems are never retried.
             #expect(StreamProtocol.requests().count == 2, "\(label): one attempt per share")
         }
+    }
+
+    @Test("Private, credentialed, tokenized, or local URLs never reach the share transport")
+    func sharePrivacyGateSkipsTransport() async throws {
+        let blockedPairs: [(String, String)] = [
+            ("https://example.com/feed.xml?token=secret", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml?ToKeN=secret", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml?AuTh=secret", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml", "https://cdn.example.com/a.mp3?accessToken=secret"),
+            ("https://example.com/feed.xml", "https://cdn.example.com/a.mp3?apiKey=secret"),
+            ("https://example.com/feed.xml", "https://cdn.example.com/a.mp3?SeCrEt=secret"),
+            ("https://example.com/feed.xml", "https://cdn.example.com/a.mp3?ApI_kEy=secret"),
+            ("https://user:pass@example.com/feed.xml", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml", "https://192.168.1.5/a.mp3"),
+            ("https://localhost/feed.xml", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml", "https://[::127.0.0.1]/a.mp3"),
+            ("https://example.com/feed.xml", "ftp://cdn.example.com/a.mp3"),
+            ("", "https://cdn.example.com/a.mp3"),
+            ("https://example.com/feed.xml", ""),
+        ]
+        let client = makeClient(token: nil)
+        for (rss, enclosure) in blockedPairs {
+            StreamProtocol.reset { _ in
+                shareResponse(
+                    #"{"key":"k","url":"https://anycast-share.com/k","target_url":"x"}"#
+                )
+            }
+            let result = await client.createEpisodeShareV2(
+                rssFeedURL: rss, enclosureURL: enclosure
+            )
+            #expect(result == nil, "blocked pair must degrade to nil")
+            #expect(
+                StreamProtocol.requests().isEmpty,
+                "blocked pair must not emit POST /api/v2/shares: \(rss) / \(enclosure)"
+            )
+        }
+
+        // Channel shares use the same privacy gate for the feed URL.
+        StreamProtocol.reset { _ in
+            shareResponse(
+                #"{"key":"k","url":"https://anycast-share.com/k","target_url":"x"}"#
+            )
+        }
+        let channel = await client.createChannelShareV2(
+            rssFeedURL: "https://example.com/feed.xml?feedToken=secret"
+        )
+        #expect(channel == nil)
+        #expect(StreamProtocol.requests().isEmpty)
     }
 
     @Test("Share transports retry twice (3 attempts, 3 s each) and still degrade to nil")
@@ -973,5 +1078,402 @@ struct V2ContractTests {
         response = try await makeClient().getSummaryV2(episodeKey: key, language: "zh")
         #expect(response.status == "failed")
         #expect(response.error?.code == "FORBIDDEN")
+    }
+
+    // MARK: - /api/v2/listening
+
+    private func listeningPayload(
+        id: UUID = UUID(),
+        deviceId: String = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        enclosure: String = "https://cdn.example/listening-ep.mp3",
+        completed: Int = 1
+    ) -> ListeningSessionWirePayload {
+        let started: Int64 = 1_770_000_000_000
+        let projection = ListeningSessionRow.localProjection(
+            startedAtMs: started, timezoneOffsetMinutes: 480
+        )
+        return ListeningSessionWirePayload(
+            id: id.uuidString.lowercased(),
+            deviceId: deviceId,
+            enclosureUrl: enclosure,
+            episodeKey: ListeningSessionRow.episodeKey(forEnclosureURL: enclosure),
+            rssFeedUrl: nil,
+            showTitle: "Show",
+            episodeTitle: "Episode",
+            artworkUrl: nil,
+            startedAtMs: started,
+            endedAtMs: started + 60_000,
+            timezoneOffsetMinutes: 480,
+            localDay: projection.localDay,
+            localHour: projection.localHour,
+            audibleSeconds: 60,
+            playbackRate: 1.0,
+            startPositionSeconds: 0,
+            endPositionSeconds: 60,
+            episodeDurationSeconds: 120,
+            completed: completed,
+            createdAtMs: started
+        )
+    }
+
+    private func makePinnedClient(
+        token: String = "uid-token",
+        generation: UInt64 = 1
+    ) -> APIClient {
+        APIClient(
+            client: HTTPClient(protocolClasses: [StreamProtocol.self]),
+            tokenProvider: { token },
+            forceRefreshTokenProvider: { token },
+            pinnedTokenProvider: { expectedUID, expectedGeneration, _ in
+                guard !expectedUID.isEmpty, expectedGeneration == generation else {
+                    throw APIClient.APIError.uidMismatch
+                }
+                return token
+            },
+            pinnedGenerationProvider: { generation }
+        )
+    }
+
+    @Test("listening sync request omits bootstrap expected_clear_generation and enforces wire validation")
+    func listeningSyncRequestEncoding() throws {
+        // Bootstrap pull: expected_clear_generation omitted.
+        let bootstrap = try APIClient.encodeListeningSyncRequest(
+            cursor: nil, expectedClearGeneration: nil, sessions: []
+        )
+        let bootstrapJSON = try #require(
+            JSONSerialization.jsonObject(with: bootstrap) as? [String: Any]
+        )
+        #expect(bootstrapJSON["expected_clear_generation"] == nil)
+        #expect(bootstrapJSON["sessions"] is [Any])
+        #expect(bootstrapJSON["cursor"] == nil)
+
+        // Non-empty sessions require expected_clear_generation.
+        let payload = listeningPayload()
+        #expect(throws: APIClient.APIError.invalidBatch) {
+            _ = try APIClient.encodeListeningSyncRequest(
+                cursor: 0, expectedClearGeneration: nil, sessions: [payload]
+            )
+        }
+
+        let body = try APIClient.encodeListeningSyncRequest(
+            cursor: 5, expectedClearGeneration: 3, sessions: [payload]
+        )
+        let json = try #require(
+            JSONSerialization.jsonObject(with: body) as? [String: Any]
+        )
+        #expect(json["cursor"] as? Int == 5)
+        #expect(json["expected_clear_generation"] as? Int == 3)
+        let session = try #require((json["sessions"] as? [[String: Any]])?.first)
+        #expect(session["id"] as? String == payload.id)
+        #expect(session["device_id"] as? String == payload.deviceId)
+        #expect(session["enclosure_url"] as? String == payload.enclosureUrl)
+        #expect(session["episode_key"] as? String == payload.episodeKey)
+        #expect(session["rss_feed_url"] is NSNull)
+        #expect(session["artwork_url"] is NSNull)
+        #expect(session["episode_duration_s"] as? Int == 120)
+        #expect(session["playback_rate"] as? Double == 1.0)
+        #expect(session["start_position_s"] as? Int == 0)
+        #expect(session["end_position_s"] as? Int == 60)
+        #expect(session["completed"] as? Int == 1)
+        #expect(session["local_day"] as? String == payload.localDay)
+        #expect(session["local_hour"] as? Int == payload.localHour)
+        #expect(session["timezone_offset_minutes"] as? Int == 480)
+        #expect(session["started_at_ms"] is NSNumber)
+        #expect(session["ended_at_ms"] is NSNumber)
+        #expect(session["created_at_ms"] is NSNumber)
+        #expect(session["createdAtMs"] == nil, "camelCase keys are never emitted")
+
+        // Per-field validation.
+        let badUUID = ListeningSessionWirePayload(
+            id: "NOT-A-UUID", deviceId: payload.deviceId, enclosureUrl: payload.enclosureUrl,
+            episodeKey: payload.episodeKey, rssFeedUrl: nil, showTitle: "Show",
+            episodeTitle: "Episode", artworkUrl: nil, startedAtMs: payload.startedAtMs,
+            endedAtMs: payload.endedAtMs, timezoneOffsetMinutes: 480,
+            localDay: payload.localDay, localHour: payload.localHour,
+            audibleSeconds: 60, playbackRate: 1.0, startPositionSeconds: 0,
+            endPositionSeconds: 60, episodeDurationSeconds: 120, completed: 1,
+            createdAtMs: payload.createdAtMs
+        )
+        #expect(throws: APIClient.APIError.invalidBatch) {
+            _ = try APIClient.encodeListeningSyncRequest(
+                cursor: 0, expectedClearGeneration: 1, sessions: [badUUID]
+            )
+        }
+        let badCompleted = ListeningSessionWirePayload(
+            id: payload.id, deviceId: payload.deviceId, enclosureUrl: payload.enclosureUrl,
+            episodeKey: payload.episodeKey, rssFeedUrl: nil, showTitle: "Show",
+            episodeTitle: "Episode", artworkUrl: nil, startedAtMs: payload.startedAtMs,
+            endedAtMs: payload.endedAtMs, timezoneOffsetMinutes: 480,
+            localDay: payload.localDay, localHour: payload.localHour,
+            audibleSeconds: 60, playbackRate: 1.0, startPositionSeconds: 0,
+            endPositionSeconds: 60, episodeDurationSeconds: 120, completed: 2,
+            createdAtMs: payload.createdAtMs
+        )
+        #expect(throws: APIClient.APIError.invalidBatch) {
+            _ = try APIClient.encodeListeningSyncRequest(
+                cursor: 0, expectedClearGeneration: 1, sessions: [badCompleted]
+            )
+        }
+        let badDay = ListeningSessionWirePayload(
+            id: payload.id, deviceId: payload.deviceId, enclosureUrl: payload.enclosureUrl,
+            episodeKey: payload.episodeKey, rssFeedUrl: nil, showTitle: "Show",
+            episodeTitle: "Episode", artworkUrl: nil, startedAtMs: payload.startedAtMs,
+            endedAtMs: payload.endedAtMs, timezoneOffsetMinutes: 480,
+            localDay: "2020-01-01", localHour: payload.localHour,
+            audibleSeconds: 60, playbackRate: 1.0, startPositionSeconds: 0,
+            endPositionSeconds: 60, episodeDurationSeconds: 120, completed: 1,
+            createdAtMs: payload.createdAtMs
+        )
+        #expect(throws: APIClient.APIError.invalidBatch) {
+            _ = try APIClient.encodeListeningSyncRequest(
+                cursor: 0, expectedClearGeneration: 1, sessions: [badDay]
+            )
+        }
+
+        // Count cap 100.
+        let overCap = Array(repeating: payload, count: 101)
+        #expect(throws: APIClient.APIError.invalidBatch) {
+            _ = try APIClient.encodeListeningSyncRequest(
+                cursor: 0, expectedClearGeneration: 1, sessions: overCap
+            )
+        }
+        let atCap = try APIClient.encodeListeningSyncRequest(
+            cursor: 0, expectedClearGeneration: 1, sessions: Array(repeating: payload, count: 100)
+        )
+        #expect(atCap.count <= APIClient.listeningSyncMaxBodyBytes)
+    }
+
+    @Test("POST /api/v2/listening/sync sends pinned requests, decodes acks/pages, and rejects oversized bodies")
+    func syncListeningV2Contract() async throws {
+        let payload = listeningPayload()
+        let wireSession = ListeningSessionWireRow(
+            id: payload.id, deviceId: payload.deviceId, enclosureUrl: payload.enclosureUrl,
+            episodeKey: payload.episodeKey, rssFeedUrl: nil, showTitle: payload.showTitle,
+            episodeTitle: payload.episodeTitle, artworkUrl: nil,
+            startedAtMs: payload.startedAtMs, endedAtMs: payload.endedAtMs,
+            timezoneOffsetMinutes: payload.timezoneOffsetMinutes,
+            localDay: payload.localDay, localHour: payload.localHour,
+            audibleSeconds: payload.audibleSeconds, playbackRate: payload.playbackRate,
+            startPositionSeconds: payload.startPositionSeconds,
+            endPositionSeconds: payload.endPositionSeconds,
+            episodeDurationSeconds: payload.episodeDurationSeconds,
+            completed: payload.completed, createdAtMs: payload.createdAtMs,
+            serverSeq: 77
+        )
+        let responseBody = try JSONEncoder().encode(ListeningSessionSyncResponse(
+            resetRequired: false,
+            clearGeneration: 3,
+            serverTimeMs: 1_770_000_500_000,
+            acks: [
+                ListeningSessionSyncAck(id: payload.id, status: .inserted, serverSeq: 77),
+                ListeningSessionSyncAck(
+                    id: UUID().uuidString.lowercased(), status: .rejected,
+                    code: "INVALID", message: "nope"
+                ),
+            ],
+            nextCursor: 12,
+            hasMore: true,
+            sessions: [wireSession]
+        ))
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [responseBody]
+            )
+        }
+        let client = makePinnedClient()
+        let response = try await client.syncListeningV2(
+            expectedUID: "uid-a", expectedGeneration: 1,
+            cursor: 4, expectedClearGeneration: 3, sessions: [payload]
+        )
+        #expect(response.resetRequired == false)
+        #expect(response.clearGeneration == 3)
+        #expect(response.serverTimeMs == 1_770_000_500_000)
+        #expect(response.acks.map(\.status) == [.inserted, .rejected])
+        #expect(response.acks.first?.serverSeq == 77)
+        #expect(response.nextCursor == 12)
+        #expect(response.hasMore)
+        #expect(response.sessions.first?.serverSeq == 77)
+        #expect(response.sessions.first?.id == payload.id)
+
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/listening/sync")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer uid-token")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let sent = try #require(
+            JSONSerialization.jsonObject(with: L2ContractTests.ReplayProtocol.body(of: request)) as? [String: Any]
+        )
+        #expect(sent["cursor"] as? Int == 4)
+        #expect(sent["expected_clear_generation"] as? Int == 3)
+        #expect((sent["sessions"] as? [[String: Any]])?.count == 1)
+
+        // Bootstrap request omits expected_clear_generation on the wire.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: [:],
+                chunks: [Data("""
+                {"reset_required":false,"clear_generation":2,"server_time_ms":10,
+                 "acks":[],"next_cursor":0,"has_more":false,"sessions":[]}
+                """.utf8)]
+            )
+        }
+        _ = try await client.syncListeningV2(
+            expectedUID: "uid-a", expectedGeneration: 1,
+            cursor: nil, expectedClearGeneration: nil, sessions: []
+        )
+        let bootstrapRequest = try #require(StreamProtocol.requests().first)
+        let bootstrapSent = try #require(
+            JSONSerialization.jsonObject(with: L2ContractTests.ReplayProtocol.body(of: bootstrapRequest)) as? [String: Any]
+        )
+        #expect(bootstrapSent["expected_clear_generation"] == nil)
+        #expect(bootstrapSent["sessions"] is [Any])
+
+        // 409 ACCOUNT_DELETING surfaces clearly without transport retry.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 409,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"ACCOUNT_DELETING","message":"Account is being deleted","retryable":false}}"#.utf8)]
+            )
+        }
+        do {
+            _ = try await client.syncListeningV2(
+                expectedUID: "uid-a", expectedGeneration: 1,
+                cursor: 0, expectedClearGeneration: 2, sessions: [payload]
+            )
+            Issue.record("expected V2Error")
+        } catch let error as V2Error {
+            #expect(error.status == 409)
+            #expect(error.code == "ACCOUNT_DELETING")
+            #expect(error.retryable == false)
+        }
+        #expect(StreamProtocol.requests().count == 1)
+
+        // Body over 256 KiB is rejected before emitting a request.
+        let longSuffix = String(repeating: "x", count: 1_900)
+        let largeEnclosure = "https://example.test/\(longSuffix)"
+        let largeURL = "https://example.test/\(String(repeating: "y", count: 1_800))"
+        let largePayload = ListeningSessionWirePayload(
+            id: payload.id, deviceId: payload.deviceId, enclosureUrl: largeEnclosure,
+            episodeKey: ListeningSessionRow.episodeKey(forEnclosureURL: largeEnclosure),
+            rssFeedUrl: largeURL, showTitle: String(repeating: "S", count: 400),
+            episodeTitle: String(repeating: "E", count: 900), artworkUrl: largeURL,
+            startedAtMs: payload.startedAtMs, endedAtMs: payload.endedAtMs,
+            timezoneOffsetMinutes: payload.timezoneOffsetMinutes,
+            localDay: payload.localDay, localHour: payload.localHour,
+            audibleSeconds: payload.audibleSeconds, playbackRate: payload.playbackRate,
+            startPositionSeconds: payload.startPositionSeconds,
+            endPositionSeconds: payload.endPositionSeconds,
+            episodeDurationSeconds: payload.episodeDurationSeconds,
+            completed: payload.completed, createdAtMs: payload.createdAtMs
+        )
+        let oversized = Array(repeating: largePayload, count: 60)
+        StreamProtocol.reset { _ in
+            .response(status: 200, headers: [:], chunks: [Data("{}".utf8)])
+        }
+        do {
+            _ = try await client.syncListeningV2(
+                expectedUID: "uid-a", expectedGeneration: 1,
+                cursor: 0, expectedClearGeneration: 1, sessions: oversized
+            )
+            Issue.record("expected PAYLOAD_TOO_LARGE")
+        } catch let error as V2Error {
+            #expect(error.status == 413)
+            #expect(error.code == "PAYLOAD_TOO_LARGE")
+        }
+        #expect(StreamProtocol.requests().isEmpty)
+    }
+
+    @Test("DELETE /api/v2/listening/data sends Idempotency-Key, decodes clear result, and rejects invalid keys")
+    func clearListeningDataV2Contract() async throws {
+        let key = UUID().uuidString.lowercased()
+        StreamProtocol.reset { _ in
+            .response(
+                status: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [Data(#"{"deleted":true,"clear_generation":7,"deleted_count":4}"#.utf8)]
+            )
+        }
+        let client = makePinnedClient()
+        let result = try await client.clearListeningDataV2(
+            expectedUID: "uid-a", expectedGeneration: 1, idempotencyKey: key
+        )
+        #expect(result == ListeningSessionClearResponse(
+            deleted: true, clearGeneration: 7, deletedCount: 4
+        ))
+        let request = try #require(StreamProtocol.requests().first)
+        #expect(request.url?.absoluteString == "https://api.anycast.website/api/v2/listening/data")
+        #expect(request.httpMethod == "DELETE")
+        #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == key)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer uid-token")
+
+        // 409 ACCOUNT_DELETING handled as a V2 error.
+        StreamProtocol.reset { _ in
+            .response(
+                status: 409,
+                headers: [:],
+                chunks: [Data(#"{"error":{"code":"ACCOUNT_DELETING","message":"Being deleted","retryable":false}}"#.utf8)]
+            )
+        }
+        do {
+            _ = try await client.clearListeningDataV2(
+                expectedUID: "uid-a", expectedGeneration: 1, idempotencyKey: key
+            )
+            Issue.record("expected ACCOUNT_DELETING")
+        } catch let error as V2Error {
+            #expect(error.code == "ACCOUNT_DELETING")
+        }
+
+        // Invalid idempotency keys never leave the device.
+        StreamProtocol.reset { _ in
+            .response(status: 200, headers: [:], chunks: [Data("{}".utf8)])
+        }
+        for bad in ["", String(repeating: "a", count: 129), "line\nbreak"] {
+            await #expect(throws: APIClient.APIError.invalidBatch) {
+                _ = try await client.clearListeningDataV2(
+                    expectedUID: "uid-a", expectedGeneration: 1, idempotencyKey: bad
+                )
+            }
+        }
+        #expect(StreamProtocol.requests().isEmpty)
+    }
+
+    @Test("Pinned transport retries re-validate UID and authGeneration before every retry attempt")
+    func pinnedTransportRetryRevalidatesGeneration() async throws {
+        let tokenCalls = L2ContractTests.Locked(0)
+        let payload = listeningPayload()
+        let api = APIClient(
+            client: HTTPClient(protocolClasses: [StreamProtocol.self]),
+            tokenProvider: { "token" },
+            pinnedTokenProvider: { _, _, _ in
+                let call = tokenCalls.with { value -> Int in
+                    value += 1
+                    return value
+                }
+                if call == 1 { return "token-1" }
+                throw APIClient.APIError.uidMismatch
+            },
+            pinnedGenerationProvider: { 1 }
+        )
+        let attempts = L2ContractTests.Locked(0)
+        StreamProtocol.reset { _ in
+            attempts.with { $0 += 1 }
+            return .failure(.timedOut)
+        }
+        do {
+            _ = try await api.syncListeningV2(
+                expectedUID: "uid-a", expectedGeneration: 1,
+                cursor: 0, expectedClearGeneration: 1, sessions: [payload]
+            )
+            Issue.record("expected uidMismatch during retry validation")
+        } catch let error as APIClient.APIError {
+            #expect(error == .uidMismatch)
+        }
+        #expect(attempts.with { $0 } == 1, "no second transport attempt after generation mismatch")
+        #expect(tokenCalls.with { $0 } == 2, "pinned provider re-validated before retry")
+        #expect(StreamProtocol.requests().count == 1)
     }
 }

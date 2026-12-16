@@ -4,8 +4,8 @@ import GRDB
 /// Opens and owns the inherited `Documents/anycast.db`.
 ///
 /// Responsibilities (docs/migration/00 M1, 05 §2):
-/// - **Schema read-back validation**: `user_version` must be 7 (or migrate
-///   from a supported older version) with the 11 expected tables.
+/// - **Schema read-back validation**: `user_version` must be 8 (or migrate
+///   from a supported older version) with the expected tables.
 /// - **Write-back compatibility**: same schema, rollback journal — never WAL
 ///   (a `DatabaseQueue` keeps the journal mode it finds; it does not enable
 ///   WAL) — so a Flutter build rolled back onto our writes keeps working
@@ -120,6 +120,7 @@ public final class AppDatabase: Sendable {
         // rows (e.g. player after clear()) are read-side values, not errors.
         try await queue.write { db in
             try insertDefaultRows(in: db, localeIdentifier: localeIdentifier)
+            try recoverListeningDrafts(in: db)
         }
 
         return queue
@@ -152,6 +153,27 @@ public final class AppDatabase: Sendable {
 
     private static func setVersion(_ db: Database, to version: Int) throws {
         try db.execute(sql: "PRAGMA user_version = \(version)")
+    }
+
+    /// Launch crash recovery for listening drafts: finalize leftovers at
+    /// their last persisted progress (never adding app downtime) and discard
+    /// sub-5-second logical blips. Idempotent; runs on every open.
+    private static func recoverListeningDrafts(in db: Database) throws {
+        let tableExists = try Bool.fetchOne(
+            db,
+            sql: "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listeningSession')"
+        ) ?? false
+        guard tableExists else { return }
+        try db.execute(
+            sql: "DELETE FROM listeningSession WHERE state = 'draft' AND audibleSeconds < 5"
+        )
+        try db.execute(
+            sql: """
+            UPDATE listeningSession
+            SET state = 'finalized', syncedAtMs = NULL, syncRejected = 0
+            WHERE state = 'draft' AND audibleSeconds >= 5
+            """
+        )
     }
 
     // MARK: - K25 quarantine
@@ -214,6 +236,9 @@ public final class AppDatabase: Sendable {
     }
     public func translationRepository() -> TranslationRepository { TranslationRepository(database: self) }
     public func momentRepository() -> MomentRepository { MomentRepository(database: self) }
+    public func listeningSessionRepository() -> ListeningSessionRepository {
+        ListeningSessionRepository(database: self)
+    }
 }
 
 // MARK: - Errors

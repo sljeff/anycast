@@ -113,20 +113,23 @@ struct TranscriptSelectionTests {
         let lyrics = controller.demoLyricsView
         let text = lyrics.lines.indices.filter { !lyrics.lines[$0].text.trimmingCharacters(in: .whitespaces).isEmpty }
         let (a, b, c) = (text[text.count - 2], text[text.count - 1], text[text.count - 2])
-        #expect(lyrics.selectedIndex == nil)
+        #expect(lyrics.selectedRange == nil)
         lyrics.select(a)
+        #expect(lyrics.selectedRange == a...a)
         #expect(lyrics.selectedIndex == a)
         #expect(!lyrics.isFollowing, "selection pauses following")
         try await Task.sleep(for: .milliseconds(500))
 
         let collection = lyrics.collectionView
         collection.delegate?.collectionView?(collection, didSelectItemAt: IndexPath(item: b, section: 0))
-        #expect(lyrics.selectedIndex == b, "a tap moves the selection")
+        #expect(lyrics.selectedRange == a...b, "a tap expands the contiguous range across selectable lines")
         #expect(controller.demoCapsuleID != "undo-\(lyrics.lines[b].startMilliseconds)", "no seek while selected")
         try await Task.sleep(for: .milliseconds(600))
 
         collection.delegate?.collectionView?(collection, didSelectItemAt: IndexPath(item: b, section: 0))
-        #expect(lyrics.selectedIndex == nil, "tapping the selected line clears it")
+        #expect(lyrics.selectedRange == a...a, "tapping a boundary contracts the range by one selectable line")
+        collection.delegate?.collectionView?(collection, didSelectItemAt: IndexPath(item: a, section: 0))
+        #expect(lyrics.selectedRange == nil, "tapping the sole selected line clears it")
         #expect(lyrics.isFollowing, "clearing resumes following")
 
         lyrics.select(c)

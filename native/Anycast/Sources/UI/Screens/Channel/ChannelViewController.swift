@@ -707,9 +707,14 @@ final class ChannelViewController: UIViewController {
     /// Presents the system share panel at once with "title\nurl": the
     /// prefetched short link when it has arrived, otherwise the long URL.
     func shareTapped(_ sender: UIView) {
-        guard let viewModel, !shareInFlight, presentedViewController == nil,
-              let longURL = URL(string: ShareURL.channel(rssFeedURL: viewModel.rssFeedURL))
-        else { return }
+        guard let viewModel, !shareInFlight, presentedViewController == nil else { return }
+        let longURL: URL
+        if SharePrivacyFilter.isPublicShareableURL(viewModel.rssFeedURL),
+           let publicLongURL = URL(string: ShareURL.channel(rssFeedURL: viewModel.rssFeedURL)) {
+            longURL = publicLongURL
+        } else {
+            longURL = SharePrivacyFilter.fallbackURL
+        }
         let url = viewModel.shortShareURL ?? longURL
         let title = viewModel.channel.title ?? ""
         let text = "\(title)\n\(url.absoluteString)"

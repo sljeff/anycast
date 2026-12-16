@@ -1350,8 +1350,20 @@ final class DetailViewController: UIViewController {
         return components.url
     }
 
+    /// Public feeds keep the canonical player URL fallback; private or
+    /// tokenized feeds fall back to the generic Anycast site instead of
+    /// exposing the raw feed URL.
+    private var shareFallbackURL: URL {
+        guard SharePrivacyFilter.allowsPublicShare(
+            rssFeedURL: episode.rssFeedURL, enclosureURL: episode.enclosureURL
+        ),
+        let longURL = playerURL
+        else { return SharePrivacyFilter.fallbackURL }
+        return longURL
+    }
+
     private func shareTapped() {
-        guard let longURL = playerURL else { return }
+        let longURL = shareFallbackURL
         Task { [weak self] in
             guard let self else { return }
             let short = await self.shareLink?(self.episode.rssFeedURL, self.episode.enclosureURL)
@@ -1370,7 +1382,7 @@ final class DetailViewController: UIViewController {
 
     /// The same shortened player link as Share, straight to the pasteboard.
     private func copyLinkTapped() {
-        guard let longURL = playerURL else { return }
+        let longURL = shareFallbackURL
         Task { [weak self] in
             guard let self else { return }
             let short = await self.shareLink?(self.episode.rssFeedURL, self.episode.enclosureURL)

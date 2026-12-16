@@ -116,9 +116,17 @@ final class SubtitlesPageViewController: UIViewController {
     private let progressLoop = ObservationLoop()
     private var languageObserver: NSObjectProtocol?
     private var momentsObserver: NSObjectProtocol?
-    /// Where kept moments live; tests may inject their own repository.
+    private nonisolated(unsafe) var uidObserverToken: UUID?
+    private var activeShareController: UIActivityViewController?
+    private var activeShareSession: MomentsWriteSession?
+    private var activeMomentChooserAlert: UIAlertController?
+    /// Where kept moments live; inject the shared app `MomentsWriteQueue`
+    /// alongside a custom repository so writes serialize on one queue. Setting
+    /// only a custom repository re-pairs the queue so reads/writes never point
+    /// at different databases.
     var momentRepository: MomentRepository {
         didSet {
+            guard momentWriteQueue.repository.database !== momentRepository.database else { return }
             momentWriteQueue = MomentsWriteQueue(
                 repository: momentRepository,
                 auth: context.auth,
@@ -126,9 +134,10 @@ final class SubtitlesPageViewController: UIViewController {
             )
         }
     }
-    private var momentWriteQueue: MomentsWriteQueue
+    var momentWriteQueue: MomentsWriteQueue
     private var keptMoments: [Moment] = []
     private var keptMomentsScope: String = ""
+    private var keptMomentsSession: MomentsWriteSession
 
     #if DEBUG
     private var demoMode = false
@@ -138,11 +147,33 @@ final class SubtitlesPageViewController: UIViewController {
 
     init(
         context: UIContext,
-        displayStore: TranscriptDisplayPreferencesStore = TranscriptDisplayPreferencesStore()
+        displayStore: TranscriptDisplayPreferencesStore = TranscriptDisplayPreferencesStore(),
+        momentRepository: MomentRepository? = nil,
+        momentWriteQueue: MomentsWriteQueue? = nil
     ) {
         self.context = context
-        self.momentRepository = context.momentRepository
-        self.momentWriteQueue = context.momentsWriteQueue
+        let resolvedRepo = momentRepository ?? context.momentRepository
+        if let momentWriteQueue {
+            self.momentWriteQueue = momentWriteQueue
+            if let momentRepository, momentRepository.database === momentWriteQueue.repository.database {
+                self.momentRepository = momentRepository
+            } else {
+                self.momentRepository = momentWriteQueue.repository
+            }
+        } else {
+            self.momentRepository = resolvedRepo
+            if resolvedRepo.database === context.momentRepository.database {
+                self.momentWriteQueue = context.momentsWriteQueue
+            } else {
+                self.momentWriteQueue = MomentsWriteQueue(
+                    repository: resolvedRepo,
+                    auth: context.auth,
+                    importGate: context.momentsImportGate
+                )
+            }
+        }
+        self.keptMomentsSession = self.momentWriteQueue.currentSession()
+        self.keptMomentsScope = self.keptMomentsSession.ownerScope
         self.displayStore = displayStore
         self.display = displayStore.load()
         super.init(nibName: nil, bundle: nil)
@@ -214,31 +245,34 @@ final class SubtitlesPageViewController: UIViewController {
             if !isFollowing { self?.jumpUndo.clear() }
             self?.updateCapsule()
         }
-        lyricsView.onSelectionChanged = { [weak self] index in self?.selectionChanged(index) }
+        lyricsView.onSelectionChanged = { [weak self] range in self?.selectionChanged(range) }
+        lyricsView.onSelectionLimitReached = { [weak self] in
+            self?.showToast("Up to 8 lines can be selected")
+        }
         lyricsView.lineActionsProvider = { [weak self] index in self?.accessibilityActions(for: index) ?? [] }
         selectionStrip.onAsk = { [weak self] in
-            guard let self, let index = self.lyricsView.selectedIndex, let text = self.lineText(index) else { return }
+            guard let self, self.isSessionCurrent(self.keptMomentsSession),
+                  let text = self.selectedDisplayedText()
+            else { return }
             self.openChat(quote: text)
             self.lyricsView.clearSelection()
         }
         selectionStrip.onClear = { [weak self] in self?.lyricsView.clearSelection() }
         selectionStrip.onPlay = { [weak self] in
-            guard let self, let index = self.lyricsView.selectedIndex else { return }
-            self.jumpToLine(index)
+            guard let self, self.isSessionCurrent(self.keptMomentsSession),
+                  let first = self.selectedLineIndices().first
+            else { return }
+            self.jumpToLine(first)
             self.lyricsView.clearSelection()
         }
-        selectionStrip.onKeep = { [weak self] in
-            guard let self, let index = self.lyricsView.selectedIndex else { return }
-            self.toggleMoment(at: index)
-            self.refreshStripKept()
-        }
+        selectionStrip.onKeep = { [weak self] in self?.keepOrEditSelection() }
         selectionStrip.onCopy = { [weak self] in
-            guard let self, let index = self.lyricsView.selectedIndex else { return }
-            self.copyLine(index)
+            guard let self, self.isSessionCurrent(self.keptMomentsSession) else { return }
+            self.copySelection()
         }
         selectionStrip.onShare = { [weak self] in
-            guard let self, let index = self.lyricsView.selectedIndex else { return }
-            self.shareLine(index)
+            guard let self, self.isSessionCurrent(self.keptMomentsSession) else { return }
+            self.shareSelection()
         }
 
         stateLoop.track(
@@ -283,6 +317,9 @@ final class SubtitlesPageViewController: UIViewController {
             Task { @MainActor [weak self] in
                 await self?.reloadKeptMoments()
             }
+        }
+        uidObserverToken = context.auth.addUIDObserver { [weak self] _ in
+            self?.authUIDChanged()
         }
         Task { [weak self] in
             await self?.reloadKeptMoments()
@@ -368,6 +405,9 @@ final class SubtitlesPageViewController: UIViewController {
             }
             if let momentsObserver {
                 NotificationCenter.default.removeObserver(momentsObserver)
+            }
+            if let uidObserverToken {
+                context.auth.removeUIDObserver(uidObserverToken)
             }
         }
     }
@@ -1473,25 +1513,38 @@ final class SubtitlesPageViewController: UIViewController {
         updateCapsule()
     }
 
-    /// Marks the lines of this transcript that are kept as moments.
+    /// Marks the exact inclusive passage of every Moment on this transcript.
     private func syncKeptMarks() {
         let url = Self.trimmedURL(loadedURL)
-        guard !url.isEmpty else {
-            lyricsView.keptStarts = []
-            return
-        }
-        lyricsView.keptStarts = Set(
-            keptMoments
+        let ranges: [ClosedRange<Int>]
+        if url.isEmpty {
+            ranges = []
+        } else {
+            ranges = keptMoments
                 .filter { Self.trimmedURL($0.enclosureURL) == url }
-                .map(\.startMilliseconds)
-        )
+                .map { $0.startMilliseconds...max($0.startMilliseconds, $0.endMilliseconds) }
+        }
+        let rangesChanged = lyricsView.keptRanges != ranges
+        lyricsView.keptRanges = ranges
+        if !rangesChanged {
+            // Identities/sources can change while covered ranges stay equal.
+            lyricsView.reloadLineActions()
+        }
+    }
+
+    private func isSessionCurrent(_ session: MomentsWriteSession) -> Bool {
+        session == keptMomentsSession
+            && session == momentWriteQueue.currentSession()
+            && momentWriteQueue.isCurrent(session)
     }
 
     private func reloadKeptMoments() async {
         let scope = context.auth.currentUID ?? ""
         let generation = context.auth.authGeneration
-        if scope != keptMomentsScope {
+        let session = MomentsWriteSession(ownerScope: scope, generation: generation)
+        if scope != keptMomentsScope || session != keptMomentsSession {
             keptMomentsScope = scope
+            keptMomentsSession = session
             keptMoments = []
             syncKeptMarks()
             refreshStripKept()
@@ -1501,13 +1554,15 @@ final class SubtitlesPageViewController: UIViewController {
             let loaded = try await momentRepository.listActiveMoments(ownerScope: scope)
             guard scope == (context.auth.currentUID ?? ""),
                   generation == context.auth.authGeneration,
-                  scope == keptMomentsScope
+                  scope == keptMomentsScope,
+                  session == keptMomentsSession
             else { return }
             keptMoments = loaded
         } catch {
             guard scope == (context.auth.currentUID ?? ""),
                   generation == context.auth.authGeneration,
-                  scope == keptMomentsScope
+                  scope == keptMomentsScope,
+                  session == keptMomentsSession
             else { return }
             keptMoments = []
         }
@@ -1539,7 +1594,29 @@ final class SubtitlesPageViewController: UIViewController {
         return LyricDocument.parse(mainLRC: mainLRC, translationLRC: translationLRC)
     }
 
-    // MARK: - Line selection (long-press)
+    // MARK: - Line selection (contiguous range)
+
+    /// Selectable (non-gap, non-blank) rendered line indices inside `range`.
+    private func selectedLineIndices(in range: ClosedRange<Int>) -> [Int] {
+        LyricsSelectionMath.selectableIndices(in: range, lines: lyricsView.lines)
+    }
+
+    private func selectedLineIndices() -> [Int] {
+        guard let range = lyricsView.selectedRange else { return [] }
+        return selectedLineIndices(in: range)
+    }
+
+    private func bounds(for range: ClosedRange<Int>) -> (start: Int, end: Int, lineCount: Int)? {
+        let indices = selectedLineIndices(in: range)
+        guard let first = indices.first, let last = indices.last,
+              lyricsView.lines.indices.contains(first), lyricsView.lines.indices.contains(last)
+        else { return nil }
+        return (
+            lyricsView.lines[first].startMilliseconds,
+            lyricsView.lines[last].startMilliseconds,
+            indices.count
+        )
+    }
 
     /// The selected line's text as the active display mode shows it (with the
     /// original fallback), for copy, share and Ask AI.
@@ -1550,61 +1627,357 @@ final class SubtitlesPageViewController: UIViewController {
         return text.isEmpty ? nil : text
     }
 
+    /// Joined displayed text of the selected non-gap lines.
+    func selectedDisplayedText() -> String? {
+        let parts = selectedLineIndices().compactMap { lineText($0) }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// Joined source-language quote for a new Moment (gaps and blank spacers
+    /// skipped).
+    func selectedMomentText() -> String? {
+        let parts = selectedLineIndices().compactMap { index -> String? in
+            let text = lyricsView.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// Joined translation snapshot of the selected lines, when any selected
+    /// line carries a translation.
+    func selectedTranslationSnapshot() -> String? {
+        let parts = selectedLineIndices().compactMap { index -> String? in
+            let line = lyricsView.lines[index]
+            guard line.hasTranslationText, let translation = line.translation else { return nil }
+            let trimmed = translation.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
     /// The strip follows the selection: it rises in with the first line,
-    /// swaps its placeholder when the frame has moved, sinks out on clear.
-    private func selectionChanged(_ index: Int?) {
-        // "Back to now" steps aside while a line is selected.
-        UIView.animate(withDuration: 0.2) { self.capsule.alpha = index == nil ? 1 : 0 }
-        guard let index, let text = lineText(index) else {
+    /// updates its range summary pill and Keep/Edit label on every change,
+    /// and sinks out on clear.
+    private func selectionChanged(_ range: ClosedRange<Int>?) {
+        // "Back to now" steps aside while a passage is selected.
+        UIView.animate(withDuration: 0.2) { self.capsule.alpha = range == nil ? 1 : 0 }
+        guard let range, let bounds = bounds(for: range) else {
             selectionStrip.setShown(false)
             return
         }
-        selectionStrip.setLine(text, animated: selectionStrip.isShown)
+        selectionStrip.setSummary(
+            lineCount: bounds.lineCount,
+            startMilliseconds: bounds.start,
+            endMilliseconds: bounds.end,
+            animated: selectionStrip.isShown
+        )
         refreshStripKept()
         selectionStrip.setShown(true)
     }
 
     private func refreshStripKept() {
-        guard let index = lyricsView.selectedIndex, lyricsView.lines.indices.contains(index) else { return }
-        selectionStrip.setKept(isKept(index), enabled: momentSource() != nil)
+        guard let range = lyricsView.selectedRange, bounds(for: range) != nil else { return }
+        let existing = momentMatchingSelection()
+        selectionStrip.setKeep(
+            existing == nil ? .keep : .edit,
+            enabled: momentSource() != nil
+        )
     }
 
     private func isKept(_ index: Int) -> Bool {
-        guard lyricsView.lines.indices.contains(index), !lyricsView.lines[index].isUntranscribedGap, let url = loadedURL else { return false }
+        guard lyricsView.lines.indices.contains(index),
+              !lyricsView.lines[index].isUntranscribedGap,
+              let url = loadedURL
+        else { return false }
         let trimmed = Self.trimmedURL(url)
         let start = lyricsView.lines[index].startMilliseconds
         return keptMoments.contains {
-            Self.trimmedURL($0.enclosureURL) == trimmed && $0.startMilliseconds == start
+            Self.trimmedURL($0.enclosureURL) == trimmed
+                && $0.startMilliseconds <= start && start <= $0.endMilliseconds
         }
     }
 
-    private func copyLine(_ index: Int) {
-        guard let text = lineText(index) else { return }
+    static func isTranscriptMomentSource(_ source: AnycastKit.MomentSource) -> Bool {
+        source == .transcript || source == .migrated
+    }
+
+    /// Pure seam: transcript-line Moments matching the exact episode and
+    /// inclusive `[start, end]` bounds, excluding summary quotes.
+    static func transcriptMomentCandidates(
+        episodeURL: String,
+        startMilliseconds: Int,
+        endMilliseconds: Int,
+        in moments: [Moment]
+    ) -> [Moment] {
+        let url = trimmedURL(episodeURL)
+        return moments.filter {
+            Self.trimmedURL($0.enclosureURL) == url
+                && isTranscriptMomentSource($0.source)
+                && $0.startMilliseconds == startMilliseconds
+                && $0.endMilliseconds == endMilliseconds
+        }
+    }
+
+    /// Pure seam: transcript-line Moments covering a timestamp, excluding
+    /// summary quotes.
+    static func transcriptMomentsCovering(
+        episodeURL: String,
+        milliseconds: Int,
+        in moments: [Moment]
+    ) -> [Moment] {
+        let url = trimmedURL(episodeURL)
+        return moments.filter {
+            Self.trimmedURL($0.enclosureURL) == url
+                && isTranscriptMomentSource($0.source)
+                && $0.startMilliseconds <= milliseconds
+                && milliseconds <= $0.endMilliseconds
+        }
+    }
+
+    private func transcriptMomentsCoveringLine(at index: Int) -> [Moment] {
+        guard lyricsView.lines.indices.contains(index),
+              !lyricsView.lines[index].isUntranscribedGap,
+              let url = loadedURL
+        else { return [] }
+        return Self.transcriptMomentsCovering(
+            episodeURL: url,
+            milliseconds: lyricsView.lines[index].startMilliseconds,
+            in: keptMoments
+        )
+    }
+
+    /// The transcript-line Moment exactly matching a single line's timestamp,
+    /// used by the legacy single-line toggle and never summary quotes.
+    private func singleLineTranscriptMoment(at index: Int) -> Moment? {
+        guard lyricsView.lines.indices.contains(index),
+              !lyricsView.lines[index].isUntranscribedGap,
+              let url = loadedURL
+        else { return nil }
+        let start = lyricsView.lines[index].startMilliseconds
+        return Self.transcriptMomentCandidates(
+            episodeURL: url,
+            startMilliseconds: start,
+            endMilliseconds: start,
+            in: keptMoments
+        ).first
+    }
+
+    /// The active transcript Moment whose exact `[start, end]` bounds match
+    /// the current selection on the loaded episode in this owner scope.
+    private func momentMatchingSelection() -> Moment? {
+        guard let range = lyricsView.selectedRange,
+              let bounds = bounds(for: range),
+              let source = momentSource()
+        else { return nil }
+        return Self.transcriptMomentCandidates(
+            episodeURL: source.enclosureURL,
+            startMilliseconds: bounds.start,
+            endMilliseconds: bounds.end,
+            in: keptMoments
+        ).first
+    }
+
+    private func copySelection() {
+        guard let text = selectedDisplayedText() else { return }
         UIPasteboard.general.string = text
         showToast("Copied")
     }
 
-    private func shareLine(_ index: Int) {
-        guard let text = lineText(index) else { return }
-        let episodeTitle = context.playback.currentEpisode?.title ?? ""
-        let quote = episodeTitle.isEmpty ? "\"\(text)\"" : "\"\(text)\" — \(episodeTitle)"
-        let activity = UIActivityViewController(activityItems: [quote], applicationActivities: nil)
-        topMostPresented().present(activity, animated: true)
+    private func shareSelection() {
+        guard let range = lyricsView.selectedRange,
+              let bounds = bounds(for: range),
+              let source = momentSource()
+        else { return }
+        let lines = selectedLineIndices().compactMap { index -> QuoteShareCardLine? in
+            let line = lyricsView.lines[index]
+            let original = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let translation = line.hasTranslationText
+                ? line.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            guard !original.isEmpty || (translation?.isEmpty == false) else { return nil }
+            return QuoteShareCardLine(
+                original: original,
+                translation: (translation?.isEmpty == false) ? translation : nil
+            )
+        }
+        guard !lines.isEmpty else { return }
+        Haptics.tap()
+        let model = QuoteShareCardModel(
+            showTitle: source.showTitle,
+            episodeTitle: source.episodeTitle,
+            artworkURL: source.artworkURL,
+            lines: lines,
+            note: nil,
+            includeNote: false,
+            languageMode: QuoteShareCardLanguageMode(rawValue: display.mode.rawValue) ?? .original,
+            translationFirst: display.translationFirst,
+            startMilliseconds: bounds.start,
+            endMilliseconds: bounds.end,
+            rssFeedURL: source.rssFeedURL,
+            enclosureURL: source.enclosureURL,
+            resolvedShortLink: nil,
+            template: .cover
+        )
+        let sheet = QuoteShareSheetViewController(context: context, model: model)
+        topMostPresented().present(sheet, animated: true)
+    }
+
+    /// VoiceOver single-line Share action opens the same card sheet for the
+    /// line at `index`.
+    private func shareLine(at index: Int) {
+        guard let source = momentSource(),
+              lyricsView.lines.indices.contains(index),
+              let text = lineText(index)
+        else { return }
+        let line = lyricsView.lines[index]
+        let original = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let translation = line.hasTranslationText
+            ? line.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let cardLine = QuoteShareCardLine(
+            original: original.isEmpty ? text : original,
+            translation: (translation?.isEmpty == false) ? translation : nil
+        )
+        let start = line.startMilliseconds
+        let model = QuoteShareCardModel(
+            showTitle: source.showTitle,
+            episodeTitle: source.episodeTitle,
+            artworkURL: source.artworkURL,
+            lines: [cardLine],
+            languageMode: QuoteShareCardLanguageMode(rawValue: display.mode.rawValue) ?? .original,
+            translationFirst: display.translationFirst,
+            startMilliseconds: start,
+            endMilliseconds: start,
+            rssFeedURL: source.rssFeedURL,
+            enclosureURL: source.enclosureURL,
+            resolvedShortLink: nil,
+            template: .cover
+        )
+        let sheet = QuoteShareSheetViewController(context: context, model: model)
+        topMostPresented().present(sheet, animated: true)
+    }
+
+    private func authUIDChanged() {
+        if let activity = activeShareController {
+            activeShareController = nil
+            activeShareSession = nil
+            activity.dismiss(animated: false)
+        }
+        if let chooser = activeMomentChooserAlert {
+            activeMomentChooserAlert = nil
+            chooser.dismiss(animated: false)
+        }
+        let session = momentWriteQueue.currentSession()
+        keptMomentsSession = session
+        keptMomentsScope = session.ownerScope
+        keptMoments = []
+        syncKeptMarks()
+        lyricsView.reloadLineActions()
+        refreshStripKept()
+        Task { [weak self] in
+            await self?.reloadKeptMoments()
+        }
     }
 
     /// The old long-press menu's functions, for VoiceOver's actions rotor.
-    private func accessibilityActions(for index: Int) -> [UIAccessibilityCustomAction] {
+    func accessibilityActions(for index: Int) -> [UIAccessibilityCustomAction] {
         guard let text = lineText(index) else { return [] }
+        let session = keptMomentsSession
         func action(_ name: String, _ run: @escaping () -> Void) -> UIAccessibilityCustomAction {
-            UIAccessibilityCustomAction(name: name) { _ in run(); return true }
+            UIAccessibilityCustomAction(name: name) { [weak self] _ in
+                guard let self, self.isSessionCurrent(session) else { return false }
+                run()
+                return true
+            }
         }
-        return [
+        let covering = transcriptMomentsCoveringLine(at: index)
+        var actions: [UIAccessibilityCustomAction] = [
             action("Ask AI about this") { [weak self] in self?.openChat(quote: text) },
             action("Play from here") { [weak self] in self?.jumpToLine(index) },
-            action(isKept(index) ? "Remove moment" : "Keep moment") { [weak self] in self?.toggleMoment(at: index) },
-            action("Copy") { [weak self] in self?.copyLine(index) },
-            action("Share quote") { [weak self] in self?.shareLine(index) },
         ]
+        switch covering.count {
+        case 0:
+            actions.append(action("Keep moment") { [weak self] in
+                self?.toggleMoment(at: index, session: session)
+            })
+        case 1:
+            let existing = covering[0]
+            actions.append(action("Edit moment") { [weak self] in
+                self?.presentComposer(mode: .edit(existing), session: session)
+            })
+            actions.append(action("Remove moment") { [weak self] in
+                self?.removeMoment(
+                    id: existing.id,
+                    session: session,
+                    successToast: "Moment removed",
+                    failureToast: "Couldn't remove this moment"
+                )
+            })
+        default:
+            actions.append(action("Choose Moment (\(covering.count))") { [weak self] in
+                self?.presentMomentChooser(for: covering, session: session)
+            })
+        }
+        actions.append(action("Copy") { [weak self] in
+            guard let self else { return }
+            UIPasteboard.general.string = text
+            self.showToast("Copied")
+        })
+        actions.append(action("Share quote") { [weak self] in self?.shareLine(at: index) })
+        return actions
+    }
+
+    /// Multiple transcript Moments can cover a shared interior line. VoiceOver
+    /// opens this labeled UUID chooser instead of silently deleting the first.
+    func presentMomentChooser(
+        for moments: [Moment],
+        session: MomentsWriteSession? = nil
+    ) {
+        let session = session ?? momentWriteQueue.currentSession()
+        guard isSessionCurrent(session) else { return }
+        let alert = UIAlertController(
+            title: "Choose a Moment",
+            message: "Multiple Moments cover this line.",
+            preferredStyle: .actionSheet
+        )
+        for moment in moments {
+            let uuid = moment.id.uuidString.lowercased()
+            let raw = moment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = raw.count > 28 ? String(raw.prefix(28)) + "…" : raw
+            alert.addAction(UIAlertAction(
+                title: "Edit “\(preview)” · \(uuid)",
+                style: .default
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.activeMomentChooserAlert = nil
+                guard self.isSessionCurrent(session) else { return }
+                self.presentComposer(mode: .edit(moment), session: session)
+            })
+            alert.addAction(UIAlertAction(
+                title: "Delete “\(preview)” · \(uuid)",
+                style: .destructive
+            ) { [weak self] _ in
+                self?.activeMomentChooserAlert = nil
+                self?.removeMoment(
+                    id: moment.id,
+                    session: session,
+                    successToast: "Moment removed",
+                    failureToast: "Couldn't remove this moment"
+                )
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+            self?.activeMomentChooserAlert = nil
+        })
+        if let popover = alert.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(
+                x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        activeMomentChooserAlert = alert
+        topMostPresented().present(alert, animated: true)
     }
 
     // MARK: - Moments
@@ -1666,7 +2039,91 @@ final class SubtitlesPageViewController: UIViewController {
         return nil
     }
 
+    /// Presents the note composer for the unified selection: an exact-range
+    /// match opens that Moment by UUID for editing/deletion; any overlapping
+    /// range creates a new Moment with its own UUID.
+    private func keepOrEditSelection() {
+        let session = momentWriteQueue.currentSession()
+        guard isSessionCurrent(session) else { return }
+        guard let range = lyricsView.selectedRange,
+              let bounds = bounds(for: range),
+              let source = momentSource()
+        else { return }
+        Haptics.tap()
+        if let existing = momentMatchingSelection() {
+            presentComposer(mode: .edit(existing), session: session)
+            return
+        }
+        guard let text = selectedMomentText() else { return }
+        let draft = Moment(
+            enclosureURL: source.enclosureURL,
+            rssFeedURL: source.rssFeedURL,
+            episodeTitle: source.episodeTitle,
+            showTitle: source.showTitle,
+            artworkURL: source.artworkURL,
+            startMilliseconds: bounds.start,
+            endMilliseconds: bounds.end,
+            text: text,
+            translation: selectedTranslationSnapshot(),
+            source: .transcript
+        )
+        presentComposer(mode: .create(draft), session: session)
+    }
+
+    private func presentComposer(
+        mode: MomentNoteComposerSheetViewController.Mode,
+        session: MomentsWriteSession? = nil
+    ) {
+        let resolvedSession = session ?? momentWriteQueue.currentSession()
+        guard isSessionCurrent(resolvedSession) else { return }
+        let sheet = MomentNoteComposerSheetViewController(
+            context: context,
+            mode: mode,
+            writeQueue: momentWriteQueue,
+            session: resolvedSession,
+            onFinish: { [weak self] in
+                self?.lyricsView.clearSelection()
+                Task { [weak self] in await self?.reloadKeptMoments() }
+            }
+        )
+        topMostPresented().present(sheet, animated: true)
+    }
+
+    /// Removes one Moment strictly by UUID, reporting after commit.
+    private func removeMoment(
+        id: UUID,
+        session: MomentsWriteSession? = nil,
+        successToast: String,
+        failureToast: String
+    ) {
+        let resolvedSession = session ?? momentWriteQueue.currentSession()
+        guard isSessionCurrent(resolvedSession) else {
+            showToast(failureToast)
+            return
+        }
+        let task = momentWriteQueue.remove(id: id, session: resolvedSession)
+        Task { @MainActor [weak self] in
+            let result = await task.value
+            guard let self else { return }
+            switch result {
+            case .success(let removed):
+                self.showToast(removed ? successToast : failureToast)
+            case .failure:
+                self.showToast(failureToast)
+            }
+            await self.reloadKeptMoments()
+        }
+    }
+
+    /// Single-line compatibility entry used by legacy call sites and tests;
+    /// mutations still resolve the stored Moment's UUID and never delete by
+    /// start timestamp alone.
     func toggleMoment(at index: Int) {
+        toggleMoment(at: index, session: momentWriteQueue.currentSession())
+    }
+
+    private func toggleMoment(at index: Int, session: MomentsWriteSession) {
+        guard isSessionCurrent(session) else { return }
         guard lyricsView.lines.indices.contains(index), let source = momentSource() else { return }
         let line = lyricsView.lines[index]
         guard !line.isUntranscribedGap else { return }
@@ -1675,27 +2132,13 @@ final class SubtitlesPageViewController: UIViewController {
             showToast("Couldn't keep this moment")
             return
         }
-        let trimmedEpisode = Self.trimmedURL(source.enclosureURL)
-        let kept = keptMoments.contains {
-            Self.trimmedURL($0.enclosureURL) == trimmedEpisode
-                && $0.startMilliseconds == line.startMilliseconds
-        }
-        if kept {
-            let task = momentWriteQueue.remove(
-                episode: source.enclosureURL,
-                startMilliseconds: line.startMilliseconds
+        if let existing = singleLineTranscriptMoment(at: index) {
+            removeMoment(
+                id: existing.id,
+                session: session,
+                successToast: "Moment removed",
+                failureToast: "Couldn't remove this moment"
             )
-            Task { @MainActor [weak self] in
-                let result = await task.value
-                guard let self else { return }
-                switch result {
-                case .success(let removed):
-                    self.showToast(removed ? "Moment removed" : "Couldn't remove this moment")
-                case .failure:
-                    self.showToast("Couldn't remove this moment")
-                }
-                await self.reloadKeptMoments()
-            }
             return
         }
         let moment = Moment(
@@ -1705,18 +2148,25 @@ final class SubtitlesPageViewController: UIViewController {
             showTitle: source.showTitle,
             artworkURL: source.artworkURL,
             startMilliseconds: line.startMilliseconds,
-            endMilliseconds: line.endMilliseconds ?? line.startMilliseconds,
+            endMilliseconds: line.startMilliseconds,
             text: line.text.trimmingCharacters(in: .whitespacesAndNewlines),
             translation: line.translation,
             source: .transcript
         )
-        let task = momentWriteQueue.add(moment)
+        let task = momentWriteQueue.add(moment, session: session)
         Task { @MainActor [weak self] in
             let result = await task.value
             guard let self else { return }
             switch result {
             case .success(let addResult):
-                self.showToast(addResult == .failed ? "Couldn't keep this moment" : "Moment kept")
+                switch addResult {
+                case .added:
+                    self.showToast("Moment kept")
+                case .duplicate:
+                    self.showToast("Moment already kept")
+                case .failed:
+                    self.showToast("Couldn't keep this moment")
+                }
             case .failure:
                 self.showToast("Couldn't keep this moment")
             }
@@ -1848,6 +2298,7 @@ final class SubtitlesPageViewController: UIViewController {
             context: context,
             episode: episode,
             momentRepository: momentRepository,
+            momentWriteQueue: momentWriteQueue,
             onJumpToMilliseconds: { [weak self] milliseconds in
                 self?.handleSheetJump(toMilliseconds: milliseconds)
             }
@@ -1979,6 +2430,15 @@ final class SubtitlesPageViewController: UIViewController {
         }
 
         let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        activeShareController = activity
+        activeShareSession = momentWriteQueue.currentSession()
+        activity.completionWithItemsHandler = { [weak self, weak activity] _, _, _, _ in
+            Task { @MainActor in
+                guard let self, self.activeShareController === activity else { return }
+                self.activeShareController = nil
+                self.activeShareSession = nil
+            }
+        }
         topMostPresented().present(activity, animated: true)
     }
 

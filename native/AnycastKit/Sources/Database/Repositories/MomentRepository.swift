@@ -28,6 +28,21 @@ public struct MomentArchiveCleanupItem: Equatable, Sendable {
     }
 }
 
+/// One atomic read of upload-queue health for an owner scope, paired with the
+/// scope's local-mutation sequence so a concurrent local edit invalidates a
+/// stale "all clear" result.
+public struct MomentSyncSnapshot: Equatable, Sendable {
+    public let pendingCount: Int
+    public let rejectedCount: Int
+    public let localMutationSequence: Int64
+
+    public init(pendingCount: Int, rejectedCount: Int, localMutationSequence: Int64) {
+        self.pendingCount = pendingCount
+        self.rejectedCount = rejectedCount
+        self.localMutationSequence = localMutationSequence
+    }
+}
+
 /// Owner-scoped persistence for kept moments. Every read and write is keyed
 /// by `(ownerScope, id)`: the empty scope holds signed-out local rows and a
 /// signed-in scope holds that account's rows without ever mixing them.
@@ -38,7 +53,7 @@ public struct MomentRepository: Sendable {
     /// Device-level legacy marker kept in sync with the per-UID phase keys.
     public static let syncStateKeyPendingAccountDeletion = "pending_account_deletion_uid"
 
-    let database: AppDatabase
+    public let database: AppDatabase
     private let nowMilliseconds: @Sendable () -> Int64
 
     init(
@@ -148,26 +163,99 @@ public struct MomentRepository: Sendable {
         }
     }
 
+    /// Reads pending and rejected counts plus the local mutation sequence in
+    /// one database snapshot.
+    @concurrent
+    public func syncSnapshot(ownerScope: String) async throws -> MomentSyncSnapshot {
+        try await database.queue.read { db in
+            let counts = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT
+                  COALESCE(SUM(CASE WHEN dirty = 1 AND syncRejected = 0 THEN 1 ELSE 0 END), 0) AS pending,
+                  COALESCE(SUM(CASE WHEN syncRejected = 1 THEN 1 ELSE 0 END), 0) AS rejected
+                FROM moment
+                WHERE ownerScope = ?
+                """,
+                arguments: [ownerScope]
+            )
+            let pending = (counts?["pending"] as Int64?).map(Int.init) ?? 0
+            let rejected = (counts?["rejected"] as Int64?).map(Int.init) ?? 0
+            let sequence = try Self.localMutationSequence(db, ownerScope: ownerScope)
+            return MomentSyncSnapshot(
+                pendingCount: pending,
+                rejectedCount: rejected,
+                localMutationSequence: sequence
+            )
+        }
+    }
+
+    @concurrent
+    public func localMutationSequence(ownerScope: String) async throws -> Int64 {
+        try await database.queue.read { db in
+            try Self.localMutationSequence(db, ownerScope: ownerScope)
+        }
+    }
+
+    /// Rows preserved because the server rejected them, newest first.
+    @concurrent
+    public func listRejected(ownerScope: String) async throws -> [MomentRow] {
+        try await database.queue.read { db in
+            try MomentRow.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM moment
+                WHERE ownerScope = ? AND syncRejected = 1
+                ORDER BY updatedAt DESC, id ASC
+                """,
+                arguments: [ownerScope]
+            )
+        }
+    }
+
+    /// Normalized quote text used to identify duplicate summary quotes while
+    /// keeping distinct quotes that share the same second separate.
+    public static func normalizedQuoteText(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
     // MARK: - Local mutations (bump revision + updatedAt, mark dirty)
 
     @concurrent
     public func add(_ moment: Moment, ownerScope: String) async throws -> MomentAddResult {
         let canonicalID = moment.canonicalID
         let now = nowMilliseconds()
-        let inserted: Bool = try await database.queue.write { db in
+        let result: (inserted: Bool, sequence: Int64?) = try await database.queue.write { db in
             try Self.ensureWritable(db, ownerScope: ownerScope)
-            let duplicate = try Bool.fetchOne(
+            let candidates = try MomentRow.fetchAll(
                 db,
                 sql: """
-                SELECT EXISTS(
-                  SELECT 1 FROM moment
-                  WHERE ownerScope = ? AND enclosureUrl = ? AND startMilliseconds = ?
-                    AND deletedAt IS NULL
-                )
+                SELECT * FROM moment
+                WHERE ownerScope = ? AND enclosureUrl = ?
+                  AND startMilliseconds = ? AND endMilliseconds = ?
+                  AND source = ?
+                  AND deletedAt IS NULL
                 """,
-                arguments: [ownerScope, moment.enclosureURL, Int64(moment.startMilliseconds)]
-            ) ?? false
-            if duplicate { return false }
+                arguments: [
+                    ownerScope, moment.enclosureURL,
+                    Int64(moment.startMilliseconds), Int64(max(moment.startMilliseconds, moment.endMilliseconds)),
+                    moment.source.rawValue,
+                ]
+            )
+            let duplicate: Bool
+            if moment.source == .summaryQuote {
+                let normalized = Self.normalizedQuoteText(moment.text)
+                duplicate = candidates.contains {
+                    Self.normalizedQuoteText($0.quoteText) == normalized
+                }
+            } else {
+                duplicate = !candidates.isEmpty
+            }
+            if duplicate { return (false, nil) }
 
             let created = MomentRow.epochMilliseconds(moment.createdAt)
             let row = MomentRow(
@@ -193,13 +281,45 @@ public struct MomentRepository: Sendable {
                 syncedAt: nil
             )
             try row.insert(db)
-            return true
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: ownerScope)
+            return (true, sequence)
         }
-        if inserted {
-            postDidChange(ownerScope: ownerScope, localMutation: true)
+        if result.inserted {
+            postDidChange(ownerScope: ownerScope, localMutation: true, mutationSequence: result.sequence)
             return .added
         }
         return .duplicate
+    }
+
+    /// Resolves the active row that would make `moment` a duplicate in
+    /// `ownerScope`, if one exists.
+    @concurrent
+    public func findDuplicate(of moment: Moment, ownerScope: String) async throws -> MomentRow? {
+        try await database.queue.read { db in
+            let candidates = try MomentRow.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM moment
+                WHERE ownerScope = ? AND enclosureUrl = ?
+                  AND startMilliseconds = ? AND endMilliseconds = ?
+                  AND source = ?
+                  AND deletedAt IS NULL
+                ORDER BY createdAt DESC, id ASC
+                """,
+                arguments: [
+                    ownerScope, moment.enclosureURL,
+                    Int64(moment.startMilliseconds), Int64(max(moment.startMilliseconds, moment.endMilliseconds)),
+                    moment.source.rawValue,
+                ]
+            )
+            if moment.source == .summaryQuote {
+                let normalized = Self.normalizedQuoteText(moment.text)
+                return candidates.first {
+                    Self.normalizedQuoteText($0.quoteText) == normalized
+                }
+            }
+            return candidates.first
+        }
     }
 
     /// Replaces a row's editable content from `row`, bumping `localRevision`
@@ -209,7 +329,7 @@ public struct MomentRepository: Sendable {
     public func update(_ row: MomentRow) async throws -> MomentRow? {
         let canonical = Self.lookupID(row.id)
         let now = nowMilliseconds()
-        let result: (MomentRow, String)? = try await database.queue.write { db in
+        let result: (MomentRow, String, Int64)? = try await database.queue.write { db in
             try Self.ensureWritable(db, ownerScope: row.ownerScope)
             guard let existing = try MomentRow.fetchOne(
                 db, sql: "SELECT * FROM moment WHERE ownerScope = ? AND id = ?",
@@ -236,12 +356,57 @@ public struct MomentRepository: Sendable {
             updated.dirty = 1
             updated.syncRejected = 0
             try updated.update(db)
-            return (updated, updated.ownerScope)
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: updated.ownerScope)
+            return (updated, updated.ownerScope, sequence)
         }
         if let result {
-            postDidChange(ownerScope: result.1, localMutation: true)
+            postDidChange(ownerScope: result.1, localMutation: true, mutationSequence: result.2)
         }
         return result?.0
+    }
+
+    /// Updates only the personal note of one row, keyed by `(ownerScope, id)`.
+    /// Bumps the revision and marks the row dirty without touching its quote.
+    @concurrent
+    @discardableResult
+    public func updateNote(
+        ownerScope: String,
+        id: String,
+        note: String?
+    ) async throws -> MomentRow? {
+        let canonical = Self.lookupID(id)
+        let now = nowMilliseconds()
+        let result: (MomentRow, Int64)? = try await database.queue.write { db in
+            try Self.ensureWritable(db, ownerScope: ownerScope)
+            guard let existing = try MomentRow.fetchOne(
+                db,
+                sql: "SELECT * FROM moment WHERE ownerScope = ? AND id = ? AND deletedAt IS NULL",
+                arguments: [ownerScope, canonical]
+            ) else { return nil }
+            var row = existing
+            row.note = note
+            row.localRevision = existing.localRevision + 1
+            row.updatedAt = max(now, existing.updatedAt + 1)
+            row.dirty = 1
+            row.syncRejected = 0
+            try row.update(db)
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: ownerScope)
+            return (row, sequence)
+        }
+        if let result {
+            postDidChange(ownerScope: ownerScope, localMutation: true, mutationSequence: result.1)
+        }
+        return result?.0
+    }
+
+    @concurrent
+    @discardableResult
+    public func updateNote(
+        ownerScope: String,
+        id: UUID,
+        note: String?
+    ) async throws -> MomentRow? {
+        try await updateNote(ownerScope: ownerScope, id: id.uuidString.lowercased(), note: note)
     }
 
     /// Updates the user-editable text fields and bumps the revision.
@@ -256,7 +421,7 @@ public struct MomentRepository: Sendable {
     ) async throws -> MomentRow? {
         let canonical = Self.lookupID(id)
         let now = nowMilliseconds()
-        let updated: MomentRow? = try await database.queue.write { db in
+        let result: (MomentRow, Int64)? = try await database.queue.write { db in
             try Self.ensureWritable(db, ownerScope: ownerScope)
             guard let existing = try MomentRow.fetchOne(
                 db, sql: "SELECT * FROM moment WHERE ownerScope = ? AND id = ?",
@@ -271,12 +436,13 @@ public struct MomentRepository: Sendable {
             row.dirty = 1
             row.syncRejected = 0
             try row.update(db)
-            return row
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: ownerScope)
+            return (row, sequence)
         }
-        if updated != nil {
-            postDidChange(ownerScope: ownerScope, localMutation: true)
+        if let result {
+            postDidChange(ownerScope: ownerScope, localMutation: true, mutationSequence: result.1)
         }
-        return updated
+        return result?.0
     }
 
     /// Soft-deletes one row (tombstone), preserving it for sync.
@@ -285,12 +451,12 @@ public struct MomentRepository: Sendable {
     public func softDelete(ownerScope: String, id: String) async throws -> Bool {
         let canonical = Self.lookupID(id)
         let now = nowMilliseconds()
-        let changed: Bool = try await database.queue.write { db in
+        let result: (changed: Bool, sequence: Int64?) = try await database.queue.write { db in
             try Self.ensureWritable(db, ownerScope: ownerScope)
             guard let existing = try MomentRow.fetchOne(
                 db, sql: "SELECT * FROM moment WHERE ownerScope = ? AND id = ?",
                 arguments: [ownerScope, canonical]
-            ), existing.deletedAt == nil else { return false }
+            ), existing.deletedAt == nil else { return (false, nil) }
             var row = existing
             row.deletedAt = now
             row.localRevision = existing.localRevision + 1
@@ -298,12 +464,13 @@ public struct MomentRepository: Sendable {
             row.dirty = 1
             row.syncRejected = 0
             try row.update(db)
-            return true
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: ownerScope)
+            return (true, sequence)
         }
-        if changed {
-            postDidChange(ownerScope: ownerScope, localMutation: true)
+        if result.changed {
+            postDidChange(ownerScope: ownerScope, localMutation: true, mutationSequence: result.sequence)
         }
-        return changed
+        return result.changed
     }
 
     @concurrent
@@ -324,36 +491,37 @@ public struct MomentRepository: Sendable {
         try await softDelete(ownerScope: ownerScope, id: id.uuidString.lowercased())
     }
 
+    /// Re-queues locally rejected rows at the user's explicit request,
+    /// bumping their revision so the next sync attempt uploads them again.
     @concurrent
     @discardableResult
-    public func remove(episode enclosureURL: String, startMilliseconds: Int, ownerScope: String) async throws -> Bool {
+    public func requeueRejected(ownerScope: String) async throws -> Int {
         let now = nowMilliseconds()
-        let changed: Bool = try await database.queue.write { db in
+        let result: (count: Int, sequence: Int64?) = try await database.queue.write { db in
             try Self.ensureWritable(db, ownerScope: ownerScope)
-            guard let existing = try MomentRow.fetchOne(
+            let count = try Int.fetchOne(
                 db,
+                sql: "SELECT COUNT(*) FROM moment WHERE ownerScope = ? AND syncRejected = 1",
+                arguments: [ownerScope]
+            ) ?? 0
+            guard count > 0 else { return (0, nil) }
+            try db.execute(
                 sql: """
-                SELECT * FROM moment
-                WHERE ownerScope = ? AND enclosureUrl = ? AND startMilliseconds = ?
-                  AND deletedAt IS NULL
-                ORDER BY createdAt DESC, id ASC
-                LIMIT 1
+                UPDATE moment
+                SET dirty = 1, syncRejected = 0,
+                    localRevision = localRevision + 1,
+                    updatedAt = MAX(?, updatedAt + 1)
+                WHERE ownerScope = ? AND syncRejected = 1
                 """,
-                arguments: [ownerScope, enclosureURL, Int64(startMilliseconds)]
-            ) else { return false }
-            var row = existing
-            row.deletedAt = now
-            row.localRevision = existing.localRevision + 1
-            row.updatedAt = max(now, existing.updatedAt + 1)
-            row.dirty = 1
-            row.syncRejected = 0
-            try row.update(db)
-            return true
+                arguments: [now, ownerScope]
+            )
+            let sequence = try Self.bumpLocalMutationSequence(db, ownerScope: ownerScope)
+            return (count, sequence)
         }
-        if changed {
-            postDidChange(ownerScope: ownerScope, localMutation: true)
+        if result.count > 0 {
+            postDidChange(ownerScope: ownerScope, localMutation: true, mutationSequence: result.sequence)
         }
-        return changed
+        return result.count
     }
 
     // MARK: - Ownership transitions
@@ -672,7 +840,7 @@ public struct MomentRepository: Sendable {
     // MARK: - Transactional sync apply
 
     /// Applies acknowledgements, remote changes, and the next cursor in one
-    /// SQLite write transaction.
+    /// database write transaction.
     @concurrent
     public func applySyncResponse(
         ownerScope: String,
@@ -786,6 +954,31 @@ public struct MomentRepository: Sendable {
 
     private static func deletionPhaseKey(_ uid: String) -> String {
         accountDeletionPhaseKeyPrefix + uid
+    }
+
+    private static let localMutationSequenceKeyPrefix = "moment_local_mutation_seq:"
+
+    private static func localMutationSequenceKey(_ ownerScope: String) -> String {
+        localMutationSequenceKeyPrefix + ownerScope
+    }
+
+    private static func localMutationSequence(_ db: Database, ownerScope: String) throws -> Int64 {
+        let raw = try String.fetchOne(
+            db,
+            sql: "SELECT value FROM syncState WHERE key = ?",
+            arguments: [localMutationSequenceKey(ownerScope)]
+        )
+        return max(0, raw.flatMap(Int64.init) ?? 0)
+    }
+
+    private static func bumpLocalMutationSequence(_ db: Database, ownerScope: String) throws -> Int64 {
+        let next = try localMutationSequence(db, ownerScope: ownerScope) + 1
+        try upsertSyncState(
+            db,
+            key: localMutationSequenceKey(ownerScope),
+            value: String(next)
+        )
+        return next
     }
 
     private static func ensureWritable(_ db: Database, ownerScope: String) throws {
@@ -978,8 +1171,15 @@ public struct MomentRepository: Sendable {
         )
     }
 
-    private func postDidChange(ownerScope: String, localMutation: Bool) {
-        let userInfo: [AnyHashable: Any] = ["ownerScope": ownerScope]
+    private func postDidChange(
+        ownerScope: String,
+        localMutation: Bool,
+        mutationSequence: Int64? = nil
+    ) {
+        var userInfo: [AnyHashable: Any] = ["ownerScope": ownerScope]
+        if let mutationSequence {
+            userInfo["mutationSequence"] = mutationSequence
+        }
         NotificationCenter.default.post(
             name: Self.didChangeNotification,
             object: nil,

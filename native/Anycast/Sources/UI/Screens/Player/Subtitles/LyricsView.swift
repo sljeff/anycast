@@ -1,6 +1,160 @@
 import AnycastKit
 import UIKit
 
+/// Pure range math for contiguous transcript selection (1...8 selectable,
+/// non-gap lines). Keeping the rules here makes tap expansion/contraction,
+/// the cap, and handle resizing testable without a view.
+enum LyricsSelectionMath {
+    static let maxLines = 8
+
+    enum Edge: Equatable {
+        case top
+        case bottom
+    }
+
+    struct TapResult: Equatable {
+        let range: ClosedRange<Int>?
+        let didHitLimit: Bool
+    }
+
+    static func isSelectable(_ line: LyricLine) -> Bool {
+        !line.isUntranscribedGap
+            && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func selectableIndices(in lines: [LyricLine]) -> [Int] {
+        lines.indices.filter { isSelectable(lines[$0]) }
+    }
+
+    static func selectableIndices(in range: ClosedRange<Int>, lines: [LyricLine]) -> [Int] {
+        guard !lines.isEmpty else { return [] }
+        let lower = max(range.lowerBound, lines.startIndex)
+        let upper = min(range.upperBound, lines.endIndex - 1)
+        guard lower <= upper else { return [] }
+        return (lower...upper).filter { isSelectable(lines[$0]) }
+    }
+
+    static func selectableCount(in range: ClosedRange<Int>, lines: [LyricLine]) -> Int {
+        selectableIndices(in: range, lines: lines).count
+    }
+
+    /// Normalizes a range to its first and last selectable lines.
+    static func normalized(_ range: ClosedRange<Int>, lines: [LyricLine]) -> ClosedRange<Int>? {
+        let selected = selectableIndices(in: range, lines: lines)
+        guard let first = selected.first, let last = selected.last, first <= last else { return nil }
+        return first...last
+    }
+
+    /// Applies a tap to the current selection. Expanding beyond 8 selectable
+    /// lines clamps toward the tapped direction and reports `didHitLimit`.
+    static func tap(at index: Int, current: ClosedRange<Int>?, lines: [LyricLine]) -> TapResult {
+        guard lines.indices.contains(index) else { return TapResult(range: nil, didHitLimit: false) }
+        guard isSelectable(lines[index]) else {
+            if lines[index].isUntranscribedGap {
+                return TapResult(range: current, didHitLimit: false)
+            }
+            return TapResult(range: nil, didHitLimit: false)
+        }
+        guard let current, let normalized = normalized(current, lines: lines) else {
+            return TapResult(range: index...index, didHitLimit: false)
+        }
+        if normalized.lowerBound == normalized.upperBound, index == normalized.lowerBound {
+            return TapResult(range: nil, didHitLimit: false)
+        }
+        if index >= normalized.lowerBound, index <= normalized.upperBound {
+            let selected = selectableIndices(in: normalized, lines: lines)
+            guard selected.count > 1 else { return TapResult(range: nil, didHitLimit: false) }
+            if index == normalized.lowerBound {
+                guard let next = selected.dropFirst().first else {
+                    return TapResult(range: nil, didHitLimit: false)
+                }
+                return TapResult(range: next...normalized.upperBound, didHitLimit: false)
+            }
+            if index == normalized.upperBound {
+                guard let previous = selected.dropLast().last else {
+                    return TapResult(range: nil, didHitLimit: false)
+                }
+                return TapResult(range: normalized.lowerBound...previous, didHitLimit: false)
+            }
+            return TapResult(range: normalized.lowerBound...index, didHitLimit: false)
+        }
+        let raw = min(normalized.lowerBound, index)...max(normalized.upperBound, index)
+        let candidates = selectableIndices(in: raw, lines: lines)
+        if candidates.count <= maxLines {
+            return TapResult(range: raw, didHitLimit: false)
+        }
+        if index < normalized.lowerBound {
+            let kept = Array(candidates.suffix(maxLines))
+            guard let first = kept.first, let last = kept.last else {
+                return TapResult(range: normalized, didHitLimit: true)
+            }
+            return TapResult(range: first...last, didHitLimit: true)
+        }
+        let kept = Array(candidates.prefix(maxLines))
+        guard let first = kept.first, let last = kept.last else {
+            return TapResult(range: normalized, didHitLimit: true)
+        }
+        return TapResult(range: first...last, didHitLimit: true)
+    }
+
+    /// Resizes one edge of `range` to `target`, skipping gaps and clamping to
+    /// the 8-line cap. Returns nil only when there is no valid current range.
+    static func resize(
+        _ range: ClosedRange<Int>,
+        edge: Edge,
+        to target: Int,
+        lines: [LyricLine]
+    ) -> ClosedRange<Int>? {
+        guard let current = normalized(range, lines: lines) else { return nil }
+        guard lines.indices.contains(target), isSelectable(lines[target]) else { return current }
+        switch edge {
+        case .top:
+            let upper = current.upperBound
+            guard target <= upper else { return current }
+            let candidates = selectableIndices(in: target...upper, lines: lines)
+            guard let last = candidates.last else { return current }
+            let kept = candidates.count > maxLines ? Array(candidates.suffix(maxLines)) : candidates
+            guard let first = kept.first else { return current }
+            return first...last
+        case .bottom:
+            let lower = current.lowerBound
+            guard target >= lower else { return current }
+            let candidates = selectableIndices(in: lower...target, lines: lines)
+            guard let first = candidates.first else { return current }
+            let kept = candidates.count > maxLines ? Array(candidates.prefix(maxLines)) : candidates
+            guard let last = kept.last else { return current }
+            return first...last
+        }
+    }
+
+    static func initialRange(at index: Int, lines: [LyricLine]) -> ClosedRange<Int>? {
+        guard lines.indices.contains(index), isSelectable(lines[index]) else { return nil }
+        return index...index
+    }
+}
+
+/// Inclusive-range coverage for kept lines. A Moment stores the start
+/// timestamp of its final selected line as `endMilliseconds`, so every
+/// non-gap line whose start lies inside the inclusive range gets the bar —
+/// and the next unselected line (whose start is greater) never does.
+enum TranscriptKeptMarks {
+    static func coveredLineIndices(
+        lines: [LyricLine],
+        millisecondRanges: [ClosedRange<Int>]
+    ) -> Set<Int> {
+        guard !lines.isEmpty, !millisecondRanges.isEmpty else { return [] }
+        var covered = Set<Int>()
+        for (index, line) in lines.enumerated() {
+            guard LyricsSelectionMath.isSelectable(line) else { continue }
+            let start = line.startMilliseconds
+            if millisecondRanges.contains(where: { $0.lowerBound <= start && start <= $0.upperBound }) {
+                covered.insert(index)
+            }
+        }
+        return covered
+    }
+}
+
 /// The lyrics renderer (self-drawn widget #1, docs/migration/07 §2.5):
 /// a line-granular UICollectionView port of the flutter_lyric
 /// configuration in lib/pages/player.dart:958-991 —
@@ -29,7 +183,7 @@ import UIKit
 ///   While a line is selected a tap moves the frame (or clears it on the
 ///   selected line / empty space) instead of seeking, and following pauses
 ///   through the same detach the drag uses.
-final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
+final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate {
 
     // Dart _lyricStyle values (player.dart:981-986 over default1).
     // Aria "Words" look: 22 pt bold lines, 20 pt apart, 3 pt line spacing,
@@ -56,10 +210,11 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     var onTapLine: ((Int) -> Void)?
     /// Fires when following starts or stops (true = following).
     var onFollowingChanged: ((Bool) -> Void)?
-    /// Fires when the selected line changes: the new index, or nil when the
-    /// selection was cleared. A move from one line to another reports after
-    /// the frame has landed.
-    var onSelectionChanged: ((Int?) -> Void)?
+    /// Fires when the selected contiguous range changes, or nil when the
+    /// selection was cleared.
+    var onSelectionChanged: ((ClosedRange<Int>?) -> Void)?
+    /// Fires when a tap would grow the selection past the 8-line cap.
+    var onSelectionLimitReached: (() -> Void)?
     /// VoiceOver actions of a line (the long-press menu's functions).
     var lineActionsProvider: ((Int) -> [UIAccessibilityCustomAction])?
     /// Fires when the user begins dragging the scroll view directly.
@@ -70,9 +225,15 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     static let selectionOutsetY: CGFloat = 6
     private static let selectionMoveDuration: TimeInterval = 0.2
     private static let longPressDuration: TimeInterval = 0.35
+    private var longPressRecognizer: UILongPressGestureRecognizer?
+    private var emptyTapRecognizer: UITapGestureRecognizer?
 
-    /// The selected line, nil when nothing is selected.
-    private(set) var selectedIndex: Int?
+    /// The selected contiguous range of rendered line indices, nil when
+    /// nothing is selected.
+    private(set) var selectedRange: ClosedRange<Int>?
+    /// Compatibility view of the range's first line for callers that only
+    /// need a line anchor (selection itself is always range-based).
+    var selectedIndex: Int? { selectedRange?.lowerBound }
     private let selectionFrame = TranscriptSelectionFrameView()
     /// Whether following was on when the selection began; clearing the
     /// selection resumes it.
@@ -87,19 +248,35 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         guard !renderedIndices.isEmpty else { return 0 }
         return renderedIndices[LyricDocument.activeLineIndex(lines: transcriptLines, positionMilliseconds: milliseconds)]
     }
-    /// Start times of the lines the user kept as moments; each gets the
-    /// leading bar.
-    var keptStarts: Set<Int> = [] {
+    /// Millisecond ranges (inclusive `start...end`) of Moments on the loaded
+    /// episode. The final selected line's start timestamp is the range end.
+    var keptRanges: [ClosedRange<Int>] = [] {
         didSet {
-            guard keptStarts != oldValue else { return }
+            guard keptRanges != oldValue else { return }
+            recomputeKeptLineIndices()
             reconfigureVisibleCells()
         }
     }
-    /// A blank spacer line shares its stamp with the next line, so only
-    /// lines with text carry the mark.
-    private func isKept(_ line: LyricLine) -> Bool {
-        !line.isUntranscribedGap && keptStarts.contains(line.startMilliseconds)
-            && !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Start timestamps of kept ranges (compatibility accessor; setting this
+    /// installs single-line ranges).
+    var keptStarts: Set<Int> {
+        get { Set(keptRanges.map(\.lowerBound)) }
+        set { keptRanges = newValue.sorted().map { $0...$0 } }
+    }
+    /// Precomputed rendered line indices covered by `keptRanges`.
+    private(set) var keptLineIndices: Set<Int> = []
+    /// Aliases for callers that describe the covered passage lines.
+    var keptIndices: Set<Int> { keptLineIndices }
+    var keptCoveredIndices: Set<Int> { keptLineIndices }
+
+    private func recomputeKeptLineIndices() {
+        keptLineIndices = TranscriptKeptMarks.coveredLineIndices(
+            lines: lines, millisecondRanges: keptRanges
+        )
+    }
+
+    private func isKept(at index: Int) -> Bool {
+        keptLineIndices.contains(index)
     }
 
     private(set) var activeIndex: Int = 0
@@ -170,14 +347,30 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         selectionFrame.isHidden = true
         selectionFrame.layer.zPosition = 10
         collectionView.addSubview(selectionFrame)
+        selectionFrame.onHandleDrag = { [weak self] edge, state, point in
+            self?.handleSelectionHandleDrag(edge: edge, state: state, point: point)
+        }
+        selectionFrame.topHandle.onStep = { [weak self] direction in
+            self?.stepSelection(edge: .top, direction: direction)
+        }
+        selectionFrame.bottomHandle.onStep = { [weak self] direction in
+            self?.stepSelection(edge: .bottom, direction: direction)
+        }
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = Self.longPressDuration
+        longPress.delegate = self
+        longPressRecognizer = longPress
         collectionView.addGestureRecognizer(longPress)
         // Empty space (between lines, blank spacer rows) clears the
         // selection; taps on lines go through didSelectItemAt.
         let emptyTap = UITapGestureRecognizer(target: self, action: #selector(handleEmptyTap(_:)))
         emptyTap.cancelsTouchesInView = false
+        emptyTap.delegate = self
+        emptyTapRecognizer = emptyTap
         collectionView.addGestureRecognizer(emptyTap)
+        for pan in selectionFrame.panGestureRecognizers {
+            collectionView.panGestureRecognizer.require(toFail: pan)
+        }
 
         NSLayoutConstraint.activate([
             fadeHost.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -199,7 +392,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
                 state: self.state(forLine: indexPath.item),
                 display: self.display,
                 isActive: indexPath.item == self.activeIndex,
-                isKept: self.isKept(line),
+                isKept: self.keptLineIndices.contains(indexPath.item),
                 highlight: self.findState.highlight(forLine: indexPath.item, line: line),
                 traits: self.traitCollection
             )
@@ -272,12 +465,24 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
                 }
             }
         }
-        if let selected = selectedIndex {
-            if let next = remapped(selected) {
-                selectedIndex = next
+        var remappedSelection: ClosedRange<Int>?
+        var selectionVanished = false
+        if let range = selectedRange {
+            let lower = remapped(range.lowerBound)
+            let upper = remapped(range.upperBound)
+            if let lower, let upper, lower <= upper,
+               lines.indices.contains(lower), lines.indices.contains(upper),
+               LyricsSelectionMath.isSelectable(lines[lower]),
+               LyricsSelectionMath.isSelectable(lines[upper]),
+               let candidate = LyricsSelectionMath.normalized(lower...upper, lines: lines),
+               LyricsSelectionMath.selectableCount(in: candidate, lines: lines) <= LyricsSelectionMath.maxLines {
+                remappedSelection = candidate
             } else {
-                clearSelection(animated: false, scrollToNow: false)
+                selectionVanished = true
             }
+        }
+        if selectionVanished {
+            clearSelection(animated: false, restoreFollow: true, scrollToNow: false)
         }
         if let pending = pendingScroll, let next = remapped(pending.line) {
             pendingScroll = (next, pending.animated)
@@ -290,6 +495,14 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         self.lines = lines
         renderedIndices = newIndices
         transcriptLines = renderedIndices.count == lines.count ? lines : renderedIndices.map { lines[$0] }
+        recomputeKeptLineIndices()
+        if let remappedSelection {
+            selectedRange = remappedSelection
+            // Always refresh the range summary: interior gap rows may have
+            // turned into selectable text (or vice versa) even when the
+            // endpoint indices themselves are unchanged.
+            onSelectionChanged?(selectedRange)
+        }
         gapRows.removeAll(keepingCapacity: true)
         for (index, line) in lines.enumerated() {
             if let gap = line.gapIndex { gapRows[gap] = index }
@@ -315,7 +528,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             let clamped = min(max(collectionView.contentOffset.y, 0), maxOffset)
             collectionView.setContentOffset(CGPoint(x: 0, y: clamped), animated: false)
         }
-        if selectedIndex != nil && !selectionFrame.isMoving {
+        if selectedRange != nil && !selectionFrame.isMoving {
             placeSelectionFrame()
         }
     }
@@ -347,7 +560,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             let clamped = min(max(scrollRatio * maxOffset, 0), maxOffset)
             collectionView.setContentOffset(CGPoint(x: 0, y: clamped), animated: false)
         }
-        if selectedIndex != nil, !selectionFrame.isMoving {
+        if selectedRange != nil, !selectionFrame.isMoving {
             placeSelectionFrame()
         }
     }
@@ -453,7 +666,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     /// "Back to now": scrolls to the active line and resumes following.
     func returnToNow() {
         pendingScroll = nil
-        if selectedIndex != nil { clearSelection(animated: true, restoreFollow: false, scrollToNow: false) }
+        if selectedRange != nil { clearSelection(animated: true, restoreFollow: false, scrollToNow: false) }
         setFollow(.backToNowRequested)
         scrollToActiveLine(animated: true)
     }
@@ -486,92 +699,250 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.deselectItem(at: indexPath, animated: false)
         let index = indexPath.item
         guard lines.indices.contains(index), !lines[index].isUntranscribedGap else { return }
-        guard selectedIndex != nil else {
+        guard selectedRange != nil else {
             onTapLine?(index)
             return
         }
-        // While a line is selected a tap edits the selection, never seeks.
-        if index == selectedIndex || !isSelectable(index) {
-            clearSelection()
+        // While a range is selected a tap edits the range, never seeks.
+        let result = LyricsSelectionMath.tap(at: index, current: selectedRange, lines: lines)
+        if result.didHitLimit { onSelectionLimitReached?() }
+        if let next = result.range {
+            applySelection(next, animated: true)
         } else {
-            select(index)
+            clearSelection()
         }
     }
 
     // MARK: - Selection
 
     private func isSelectable(_ index: Int) -> Bool {
-        lines.indices.contains(index) && !lines[index].isUntranscribedGap
-            && !lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        lines.indices.contains(index) && LyricsSelectionMath.isSelectable(lines[index])
     }
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard recognizer.state == .began,
               let indexPath = collectionView.indexPathForItem(at: recognizer.location(in: collectionView)),
-              isSelectable(indexPath.item), indexPath.item != selectedIndex
+              isSelectable(indexPath.item)
         else { return }
+        if let selectedRange, selectedRange.contains(indexPath.item) { return }
         Haptics.tap()
         select(indexPath.item)
     }
 
     @objc private func handleEmptyTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended, selectedIndex != nil,
+        guard recognizer.state == .ended, selectedRange != nil,
               collectionView.indexPathForItem(at: recognizer.location(in: collectionView)) == nil
         else { return }
         clearSelection()
     }
 
-    private func selectionRect(for index: Int) -> CGRect? {
-        layout.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
-            .insetBy(dx: -Self.selectionOutsetX, dy: -Self.selectionOutsetY)
+    private func isTouchInsideSelectionHandle(_ touch: UITouch) -> Bool {
+        var node = touch.view
+        while let view = node {
+            if view is SelectionHandleView { return true }
+            if view === selectionFrame { break }
+            node = view.superview
+        }
+        return false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldReceive touch: UITouch
+    ) -> Bool {
+        guard gestureRecognizer === longPressRecognizer
+            || gestureRecognizer === emptyTapRecognizer
+        else { return true }
+        return !isTouchInsideSelectionHandle(touch)
+    }
+
+    private func selectionRect(for range: ClosedRange<Int>) -> CGRect? {
+        guard let first = layout.layoutAttributesForItem(
+            at: IndexPath(item: range.lowerBound, section: 0)
+        )?.frame,
+            let last = layout.layoutAttributesForItem(
+                at: IndexPath(item: range.upperBound, section: 0)
+            )?.frame
+        else { return nil }
+        let union = CGRect(
+            x: min(first.minX, last.minX),
+            y: min(first.minY, last.minY),
+            width: max(first.maxX, last.maxX) - min(first.minX, last.minX),
+            height: max(first.maxY, last.maxY) - min(first.minY, last.minY)
+        )
+        return union.insetBy(dx: -Self.selectionOutsetX, dy: -Self.selectionOutsetY)
     }
 
     private func placeSelectionFrame() {
-        guard let index = selectedIndex, let rect = selectionRect(for: index) else { return }
+        guard let range = selectedRange, let rect = selectionRect(for: range) else { return }
         selectionFrame.frame = rect
+        collectionView.bringSubviewToFront(selectionFrame)
     }
 
-    /// Selects `index`: the first selection fades the frame in and pauses
-    /// following; a later one moves the frame (no overshoot).
+    /// Selects one line as a fresh range.
     func select(_ index: Int) {
-        guard isSelectable(index), let rect = selectionRect(for: index) else { return }
-        let wasSelected = selectedIndex != nil
-        selectedIndex = index
+        guard let range = LyricsSelectionMath.initialRange(at: index, lines: lines) else { return }
+        applySelection(range, animated: true)
+    }
+
+    /// Selects a contiguous range (normalized to selectable lines and capped).
+    func select(range: ClosedRange<Int>) {
+        guard let normalized = LyricsSelectionMath.normalized(range, lines: lines) else { return }
+        let selected = LyricsSelectionMath.selectableIndices(in: normalized, lines: lines)
+        let capped: ClosedRange<Int>
+        if selected.count > LyricsSelectionMath.maxLines {
+            let kept = Array(selected.prefix(LyricsSelectionMath.maxLines))
+            guard let first = kept.first, let last = kept.last else { return }
+            capped = first...last
+        } else {
+            capped = normalized
+        }
+        applySelection(capped, animated: true)
+    }
+
+    private func applySelection(_ newRange: ClosedRange<Int>, animated: Bool) {
+        guard let normalized = LyricsSelectionMath.normalized(newRange, lines: lines) else { return }
+        let wasSelected = selectedRange != nil
+        if selectedRange == normalized, wasSelected { return }
+        guard let rect = selectionRect(for: normalized) else {
+            if !wasSelected {
+                followedBeforeSelection = isFollowing
+                setFollow(.dragBegan)
+            }
+            selectedRange = normalized
+            selectionFrame.isHidden = false
+            selectionFrame.alpha = animated && window != nil && !Motion.reduceMotion ? 0 : 1
+            if animated, window != nil, !Motion.reduceMotion {
+                UIView.animate(withDuration: Motion.quick) { self.selectionFrame.alpha = 1 }
+            }
+            onSelectionChanged?(normalized)
+            return
+        }
+        selectedRange = normalized
         if !wasSelected {
             followedBeforeSelection = isFollowing
             setFollow(.dragBegan)
             selectionFrame.layer.removeAllAnimations()
+            selectionFrame.isMoving = false
             selectionFrame.isHidden = false
             selectionFrame.frame = rect
             selectionFrame.layoutIfNeeded()
-            UIView.animate(withDuration: Motion.quick) { self.selectionFrame.alpha = 1 }
-            onSelectionChanged?(index)
+            collectionView.bringSubviewToFront(selectionFrame)
+            if animated, window != nil, !Motion.reduceMotion {
+                selectionFrame.alpha = 0
+                UIView.animate(withDuration: Motion.quick) { self.selectionFrame.alpha = 1 }
+            } else {
+                selectionFrame.alpha = 1
+            }
+            onSelectionChanged?(normalized)
             return
         }
+        onSelectionChanged?(normalized)
         selectionFrame.isMoving = true
         let finish = { [weak self] in
             guard let self else { return }
             self.selectionFrame.isMoving = false
-            if self.selectedIndex == index { self.onSelectionChanged?(index) }
+            if self.selectedRange == normalized {
+                self.placeSelectionFrame()
+            } else if let latest = self.selectedRange {
+                self.selectionFrame.frame = self.selectionRect(for: latest) ?? self.selectionFrame.frame
+            }
         }
-        if Motion.reduceMotion {
-            UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 0 }) { _ in
+        if !animated || Motion.reduceMotion || window == nil {
+            selectionFrame.layer.removeAllAnimations()
+            selectionFrame.frame = rect
+            selectionFrame.layoutIfNeeded()
+            finish()
+            return
+        }
+        UIView.animate(
+            withDuration: Self.selectionMoveDuration, delay: 0, options: [.curveEaseOut, .beginFromCurrentState],
+            animations: {
                 self.selectionFrame.frame = rect
                 self.selectionFrame.layoutIfNeeded()
-                UIView.animate(withDuration: Motion.quick / 2, animations: { self.selectionFrame.alpha = 1 }) { _ in
-                    finish()
-                }
-            }
-        } else {
-            UIView.animate(
-                withDuration: Self.selectionMoveDuration, delay: 0, options: [.curveEaseOut, .beginFromCurrentState],
-                animations: {
-                    self.selectionFrame.frame = rect
-                    self.selectionFrame.layoutIfNeeded()
-                },
-                completion: { _ in finish() }
-            )
+            },
+            completion: { _ in finish() }
+        )
+    }
+
+    // MARK: - Selection handle dragging
+
+    private func handleSelectionHandleDrag(
+        edge: LyricsSelectionMath.Edge,
+        state: UIGestureRecognizer.State,
+        point: CGPoint
+    ) {
+        switch state {
+        case .began:
+            selectionFrame.isMoving = true
+        case .changed:
+            guard let target = nearestSelectableLineIndex(toY: point.y) else { return }
+            resizeSelection(edge: edge, to: target, haptic: true, animated: false)
+        case .ended, .cancelled, .failed:
+            selectionFrame.isMoving = false
+            placeSelectionFrame()
+        default:
+            break
         }
+    }
+
+    /// Moves one edge of the current range to `target` (which must be a
+    /// selectable line index). Gaps are skipped by the caller choosing the
+    /// nearest selectable line; the 8-line cap is enforced by the math.
+    @discardableResult
+    func resizeSelection(
+        edge: LyricsSelectionMath.Edge,
+        to target: Int,
+        haptic: Bool = true,
+        animated: Bool = false
+    ) -> Bool {
+        guard let current = selectedRange,
+              let next = LyricsSelectionMath.resize(current, edge: edge, to: target, lines: lines),
+              next != current
+        else { return false }
+        selectedRange = next
+        if haptic { Haptics.selection() }
+        selectionFrame.isMoving = false
+        if let rect = selectionRect(for: next) {
+            selectionFrame.frame = rect
+            selectionFrame.layoutIfNeeded()
+        }
+        onSelectionChanged?(next)
+        _ = animated
+        return true
+    }
+
+    private func stepSelection(edge: LyricsSelectionMath.Edge, direction: Int) {
+        guard let range = selectedRange else { return }
+        let selectable = LyricsSelectionMath.selectableIndices(in: lines)
+        let edgeIndex = edge == .top
+            ? selectable.firstIndex(of: range.lowerBound)
+            : selectable.firstIndex(of: range.upperBound)
+        guard let edgeIndex else { return }
+        let target = edgeIndex + direction
+        guard selectable.indices.contains(target) else { return }
+        _ = resizeSelection(
+            edge: edge, to: selectable[target], haptic: true, animated: false
+        )
+    }
+
+    /// Finds the selectable line closest to a vertical point in content
+    /// coordinates, skipping gap and blank spacer rows.
+    private func nearestSelectableLineIndex(toY y: CGFloat) -> Int? {
+        var best: (index: Int, distance: CGFloat)?
+        for index in LyricsSelectionMath.selectableIndices(in: lines) {
+            guard let frame = layout.layoutAttributesForItem(
+                at: IndexPath(item: index, section: 0)
+            )?.frame else { continue }
+            if y >= frame.minY, y <= frame.maxY { return index }
+            let distance: CGFloat
+            if y < frame.minY { distance = frame.minY - y }
+            else { distance = y - frame.maxY }
+            if best == nil || distance < best!.distance {
+                best = (index, distance)
+            }
+        }
+        return best?.index
     }
 
     /// Drops the selection. Following resumes when it was on before the
@@ -579,17 +950,17 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
     func clearSelection(
         animated: Bool = true, restoreFollow: Bool = true, scrollToNow: Bool = true
     ) {
-        guard selectedIndex != nil else { return }
-        selectedIndex = nil
+        guard selectedRange != nil else { return }
+        selectedRange = nil
         selectionFrame.isMoving = false
         selectionFrame.layer.removeAllAnimations()
         let hide = { [selectionFrame] in
             selectionFrame.alpha = 0
             selectionFrame.isHidden = true
         }
-        if animated, window != nil {
+        if animated, window != nil, !Motion.reduceMotion {
             UIView.animate(withDuration: Motion.quick, animations: { self.selectionFrame.alpha = 0 }) { _ in
-                if self.selectedIndex == nil { hide() }
+                if self.selectedRange == nil { hide() }
             }
         } else {
             hide()
@@ -705,7 +1076,7 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
             line: line, state: state(forLine: activeIndex),
             display: display,
             isActive: true,
-            isKept: isKept(line),
+            isKept: isKept(at: activeIndex),
             highlight: findState.highlight(forLine: activeIndex, line: line),
             traits: traitCollection
         )
@@ -719,13 +1090,60 @@ final class LyricsView: UIView, UICollectionViewDataSource, UICollectionViewDele
         collectionView.reconfigureItems(at: visible)
     }
 
+    /// Reconfigures visible rows so their VoiceOver custom actions reflect the
+    /// current kept-Moment identities even when covered ranges are unchanged.
+    func reloadLineActions() {
+        reconfigureVisibleCells()
+    }
+
     private func rebuildForTraits() {
+        let wasFollowing = isFollowing
+        var anchor: (index: Int, offset: CGFloat)?
+        if !wasFollowing, collectionView.bounds.height > 0 {
+            if let range = selectedRange,
+               let frame = layout.layoutAttributesForItem(
+                   at: IndexPath(item: range.lowerBound, section: 0)
+               )?.frame {
+                anchor = (range.lowerBound, collectionView.contentOffset.y - frame.minY)
+            } else {
+                for item in collectionView.indexPathsForVisibleItems.sorted() {
+                    if let frame = layout.layoutAttributesForItem(at: item)?.frame {
+                        anchor = (item.item, collectionView.contentOffset.y - frame.minY)
+                        break
+                    }
+                }
+            }
+        }
         layout.invalidateLayout()
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
-        scrollToActiveLine(animated: false)
-        placeSelectionFrame()
+        if wasFollowing {
+            scrollToActiveLine(animated: false)
+        } else if let anchor,
+                  let frame = layout.layoutAttributesForItem(
+                      at: IndexPath(item: anchor.index, section: 0)
+                  )?.frame {
+            applyOffset(frame.minY + anchor.offset, animated: false)
+        }
+        if selectedRange != nil {
+            placeSelectionFrame()
+        }
     }
+
+    #if DEBUG
+    /// Hosted-test hooks for real hit testing and handle drag delivery.
+    var selectionFrameForTests: TranscriptSelectionFrameView { selectionFrame }
+
+    func rebuildForTraitsForTests() { rebuildForTraits() }
+
+    func simulateHandleDragForTests(
+        edge: LyricsSelectionMath.Edge,
+        state: UIGestureRecognizer.State,
+        at point: CGPoint
+    ) {
+        handleSelectionHandleDrag(edge: edge, state: state, point: point)
+    }
+    #endif
 
     deinit {
         MainActor.assumeIsolated {
@@ -1163,33 +1581,104 @@ final class LyricsLinearLayout: UICollectionViewLayout {
 
 // MARK: - Selection frame
 
-/// The selected line's frame: a thin outline with a small square handle on
-/// each corner. Drawn over the line inside the scrolling content.
+/// The selected passage's frame: a thin outline with subtle corner marks and
+/// warm-gold, draggable 44×44 top and bottom handles. Hit testing expands
+/// beyond the frame's bounds so the outer half of each handle is touchable.
 final class TranscriptSelectionFrameView: UIView {
 
     private static let handleSide: CGFloat = 6
     private static let radius: CGFloat = 6
-    private let handles = (0..<4).map { _ in UIView() }
-    /// True while the owner animates the frame to another line.
+    private static let pillWidth: CGFloat = 28
+    private static let pillHeight: CGFloat = 4
+    static let handleHitSize = CGSize(width: 44, height: 44)
+
+    /// Fires while a top/bottom handle is dragged. The point is in the
+    /// enclosing collection view's content coordinates.
+    var onHandleDrag: ((LyricsSelectionMath.Edge, UIGestureRecognizer.State, CGPoint) -> Void)?
+
+    private let cornerHandles = (0..<4).map { _ in UIView() }
+    let topHandle = SelectionHandleView(edge: .top)
+    let bottomHandle = SelectionHandleView(edge: .bottom)
+    /// Pan recognizers attached to the handles, exposed so the host scroll
+    /// view can defer its scroll pan until a handle drag fails.
+    private(set) var panGestureRecognizers: [UIPanGestureRecognizer] = []
+    /// True while the owner animates the frame to another range.
     var isMoving = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isUserInteractionEnabled = false
+        isUserInteractionEnabled = true
+        clipsToBounds = false
         isAccessibilityElement = false
         layer.borderWidth = Spacing.hairline
         layer.borderColor = Theme.playerText.withAlphaComponent(0.5).cgColor
         layer.cornerRadius = Self.radius
         layer.cornerCurve = .continuous
-        for handle in handles {
+        for handle in cornerHandles {
             handle.backgroundColor = Theme.playerText.withAlphaComponent(0.9)
             handle.bounds = CGRect(x: 0, y: 0, width: Self.handleSide, height: Self.handleSide)
+            handle.isUserInteractionEnabled = false
             addSubview(handle)
+        }
+        for handle in [topHandle, bottomHandle] {
+            addSubview(handle)
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = true
+            handle.addGestureRecognizer(pan)
+            panGestureRecognizers.append(pan)
         }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private var topHandleHitRect: CGRect {
+        topHandle.frame.isEmpty
+            ? CGRect(
+                x: bounds.midX - Self.handleHitSize.width / 2,
+                y: -Self.handleHitSize.height / 2,
+                width: Self.handleHitSize.width,
+                height: Self.handleHitSize.height
+            )
+            : topHandle.frame
+    }
+
+    private var bottomHandleHitRect: CGRect {
+        bottomHandle.frame.isEmpty
+            ? CGRect(
+                x: bounds.midX - Self.handleHitSize.width / 2,
+                y: bounds.height - Self.handleHitSize.height / 2,
+                width: Self.handleHitSize.width,
+                height: Self.handleHitSize.height
+            )
+            : bottomHandle.frame
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if super.point(inside: point, with: event) { return true }
+        return topHandleHitRect.contains(point) || bottomHandleHitRect.contains(point)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        let inTop = topHandleHitRect.contains(point)
+        let inBottom = bottomHandleHitRect.contains(point)
+        switch (inTop, inBottom) {
+        case (true, true):
+            // Overlapping 44 pt targets: pick the handle nearest this edge.
+            let topDistance = abs(point.y - topHandleHitRect.midY)
+            let bottomDistance = abs(point.y - bottomHandleHitRect.midY)
+            return topDistance <= bottomDistance ? topHandle : bottomHandle
+        case (true, false):
+            return topHandle
+        case (false, true):
+            return bottomHandle
+        case (false, false):
+            // The frame body never intercepts taps or scrolls; only handles do.
+            return nil
+        }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -1197,8 +1686,59 @@ final class TranscriptSelectionFrameView: UIView {
             CGPoint(x: 0, y: 0), CGPoint(x: bounds.width, y: 0),
             CGPoint(x: 0, y: bounds.height), CGPoint(x: bounds.width, y: bounds.height),
         ]
-        for (handle, corner) in zip(handles, corners) { handle.center = corner }
+        for (handle, corner) in zip(cornerHandles, corners) { handle.center = corner }
+        let midX = bounds.width / 2
+        topHandle.bounds = CGRect(origin: .zero, size: Self.handleHitSize)
+        bottomHandle.bounds = CGRect(origin: .zero, size: Self.handleHitSize)
+        topHandle.center = CGPoint(x: midX, y: 0)
+        bottomHandle.center = CGPoint(x: midX, y: bounds.height)
     }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        guard let handle = recognizer.view as? SelectionHandleView else { return }
+        let location = recognizer.location(in: self)
+        let contentPoint = superview?.convert(location, from: self) ?? location
+        onHandleDrag?(handle.edge, recognizer.state, contentPoint)
+    }
+}
+
+/// Interactive 44×44 handle hit area with a centered warm-gold pill glyph.
+final class SelectionHandleView: UIView {
+    let edge: LyricsSelectionMath.Edge
+    private let pill = UIView()
+    var onStep: ((Int) -> Void)?
+
+    init(edge: LyricsSelectionMath.Edge) {
+        self.edge = edge
+        super.init(frame: .zero)
+        isUserInteractionEnabled = true
+        backgroundColor = .clear
+        pill.backgroundColor = Theme.primary.withAlphaComponent(0.92)
+        pill.layer.cornerRadius = 2
+        pill.layer.cornerCurve = .continuous
+        pill.isUserInteractionEnabled = false
+        addSubview(pill)
+        isAccessibilityElement = true
+        accessibilityTraits = .adjustable
+        accessibilityLabel = edge == .top ? "Adjust selection start" : "Adjust selection end"
+        accessibilityHint = "Swipe up or down to resize the selection"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        pill.frame = CGRect(
+            x: (bounds.width - 28) / 2,
+            y: (bounds.height - 4) / 2,
+            width: 28,
+            height: 4
+        )
+    }
+
+    override func accessibilityIncrement() { onStep?(1) }
+    override func accessibilityDecrement() { onStep?(-1) }
 }
 
 /// `mm:ss` (or `h:mm:ss`) stamp for a line start.

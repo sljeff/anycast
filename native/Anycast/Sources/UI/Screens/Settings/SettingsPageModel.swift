@@ -23,6 +23,11 @@ nonisolated enum SettingsPageModel {
         case cacheLimit
         /// Space the played audio takes, and the action to clear it.
         case clearCache
+        /// Opens the Listening statistics screen.
+        case listening
+        /// Listening statistics opt-in and clear action.
+        case listeningStatistics
+        case clearListeningData
         case country
         case importSubscriptions
         case exportSubscriptions
@@ -56,6 +61,8 @@ nonisolated enum SettingsPageModel {
             Section(header: "Transcripts", rows: [.targetLanguage], footer: nil),
             Section(header: "Keep on this iPhone",
                     rows: [.maxFeedEpisodes, .maxHistoryEpisodes, .cacheLimit, .clearCache], footer: .keep),
+            Section(header: "Listening",
+                    rows: [.listening, .listeningStatistics, .clearListeningData], footer: nil),
             Section(header: "Shows", rows: [.country, .importSubscriptions, .exportSubscriptions],
                     footer: .shows),
             Section(header: "Help",
@@ -86,6 +93,9 @@ nonisolated enum SettingsPageModel {
         case .cacheLimit: return "Played audio"
         case .country: return "Charts from"
         case .clearCache: return "Clear played audio"
+        case .listening: return "Listening"
+        case .listeningStatistics: return "Listening Statistics"
+        case .clearListeningData: return "Clear Listening Data"
         case .importSubscriptions: return "Import subscriptions"
         case .exportSubscriptions: return "Export subscriptions"
         case .contactEmail: return "Send Feedback"
@@ -136,6 +146,20 @@ nonisolated enum SettingsPageModel {
             + "Episodes download again when you play them. The episode playing now stays."
     }
 
+    // MARK: - Listening statistics / clear history
+
+    /// Confirmation before removing listening history and statistics.
+    static let clearListeningDataAlertTitle = "Clear listening data?"
+    static let clearListeningDataMessage =
+        "Removes your listening history and statistics from this iPhone. "
+        + "If you're signed in, they're also cleared from your account. This can't be undone."
+    static let clearListeningDataFailure = "Couldn't clear listening data. Try again."
+    static let listeningStatisticsFailure = "Couldn't save listening statistics. Try again."
+
+    static func listeningStatisticsValue(enabled: Bool) -> String {
+        enabled ? "On" : "Off"
+    }
+
     /// VoiceOver hint read after the row name; the sighted page carries no
     /// long-press captions.
     static func accessibilityHint(for row: Row) -> String? {
@@ -146,6 +170,12 @@ nonisolated enum SettingsPageModel {
             return "Translates transcripts into this language."
         case .maxFeedEpisodes, .maxHistoryEpisodes:
             return "Older episodes are removed automatically."
+        case .listening:
+            return "Shows your listening statistics."
+        case .listeningStatistics:
+            return "Records listening time for your statistics."
+        case .clearListeningData:
+            return "Removes listening history on this iPhone and your account."
         default:
             return nil
         }

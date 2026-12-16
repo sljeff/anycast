@@ -410,3 +410,40 @@ final class SettingsStepperRowCell: SettingsRowCell {
         accessibilityElements = [textStack, stepper.minusButton, stepper.plusButton]
     }
 }
+
+/// Toggle row cell: the title with a trailing `AnycastSwitch`. The switch is
+/// its own accessibility element beside the row text.
+final class SettingsToggleRowCell: SettingsRowCell {
+
+    var onToggle: ((Bool) -> Void)?
+
+    let toggle = AnycastSwitch()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        toggle.addTarget(self, action: #selector(toggleChanged), for: .valueChanged)
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+        toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
+        setTrailingView(toggle)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func configure(title: String, isOn: Bool, onToggle: @escaping (Bool) -> Void) {
+        configure(title: title, value: nil)
+        toggle.setOn(isOn, animated: false)
+        toggle.accessibilityLabel = title
+        toggle.accessibilityValue = isOn ? "On" : "Off"
+        self.onToggle = onToggle
+        isAccessibilityElement = false
+        textStack.isAccessibilityElement = true
+        textStack.accessibilityLabel = title
+        accessibilityElements = [textStack, toggle]
+    }
+
+    @objc private func toggleChanged() {
+        toggle.accessibilityValue = toggle.isOn ? "On" : "Off"
+        onToggle?(toggle.isOn)
+    }
+}

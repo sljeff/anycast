@@ -46,7 +46,7 @@ struct LegacyMomentsMigratorTests {
             .map { momentsDirectory.appendingPathComponent($0) }
     }
 
-    @Test("v5 rc-2.0.0+45 database upgrades to v7 and imports legacy moments.json atomically")
+    @Test("v5 rc-2.0.0+45 database upgrades to the latest schema and imports legacy moments.json atomically")
     func v5FixtureLegacyImport() async throws {
         let sandbox = try fixtureSandbox("moments/v5_rc45")
         let dbURL = sandbox.appendingPathComponent("anycast.db")
@@ -60,7 +60,7 @@ struct LegacyMomentsMigratorTests {
         let version = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
-        #expect(version == 7)
+        #expect(version == Schema.version)
 
         let migrator = LegacyMomentsMigrator(database: database, fileURL: momentsURL)
         let outcome = try await migrator.migrate()

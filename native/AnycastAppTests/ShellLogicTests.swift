@@ -82,6 +82,39 @@ struct ShellLogicTests {
         #expect(PlayerMainPageViewController.shareAvailable(row(rss: "f", enclosure: nil)) == false)
         #expect(PlayerMainPageViewController.shareAvailable(row(rss: "f", enclosure: "e")) == true)
     }
+
+    @Test("Player share fallback uses the generic site for private or tokenized feeds")
+    func playerShareFallbackPrivacy() {
+        let publicFallback = PlayerMainPageViewController.shareFallbackURL(
+            rssFeedURL: "https://example.com/feed.xml",
+            enclosureURL: "https://cdn.example.com/ep.mp3"
+        )
+        #expect(publicFallback.absoluteString.contains("anycast.website/player?"))
+
+        let blockedFallbacks = [
+            PlayerMainPageViewController.shareFallbackURL(
+                rssFeedURL: "https://example.com/feed.xml?token=secret",
+                enclosureURL: "https://cdn.example.com/ep.mp3"
+            ),
+            PlayerMainPageViewController.shareFallbackURL(
+                rssFeedURL: "https://example.com/feed.xml",
+                enclosureURL: "https://192.168.1.5/ep.mp3"
+            ),
+            PlayerMainPageViewController.shareFallbackURL(
+                rssFeedURL: "https://example.com/feed.xml?AuTh=secret",
+                enclosureURL: "https://cdn.example.com/ep.mp3"
+            ),
+            PlayerMainPageViewController.shareFallbackURL(
+                rssFeedURL: "https://example.com/feed.xml",
+                enclosureURL: "https://cdn.example.com/ep.mp3?SeCrEt=secret"
+            ),
+        ]
+        for fallback in blockedFallbacks {
+            #expect(fallback == SharePrivacyFilter.fallbackURL)
+            #expect(fallback.absoluteString == "https://anycast.website")
+            #expect(!fallback.absoluteString.contains("example.com"))
+        }
+    }
 }
 
 /// URL scheme dispatch (docs/migration/08 §12.2) — the pure classification.

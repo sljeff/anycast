@@ -9,7 +9,8 @@ import Testing
 struct L0DatabaseTests {
 
     private func sandboxURL(_ bucket: String) throws -> URL {
-        let relativePath = bucket.hasPrefix("moments/") ? bucket : "db/\(bucket)"
+        let relativePath = (bucket.hasPrefix("moments/") || bucket.hasPrefix("listening/"))
+            ? bucket : "db/\(bucket)"
         return try RepoAssets.sandboxedCopy(ofFixtureDirectory: relativePath)
     }
 
@@ -286,6 +287,266 @@ struct L0DatabaseTests {
             }
             #expect(reopenedVersion == Schema.version)
             try reopened.queue.close()
+        }
+    }
+
+    @Test("Every frozen bucket and independent v5/v6/v7 listening fixture upgrades directly to schema v8 with exact parity")
+    func listeningV8UpgradeParity() async throws {
+        let freshDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anycast-fresh-v8-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
+        let fresh = try await AppDatabase.openAt(
+            freshDirectory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
+        )
+        defer { SandboxCleanup.remove(freshDirectory, closing: [fresh.queue]) }
+        let freshSnapshot = try await schemaSnapshot(fresh)
+
+        let buckets = [
+            "db_v3", "db_light", "db_heavy", "db_dirty", "db_user",
+            "db_device", "db_edge_subs", "db_crashed",
+            "moments/v5_rc45", "moments/v6",
+            "listening/v5_rc45", "listening/v6", "listening/v7_populated",
+        ]
+        for bucket in buckets {
+            let (database, sandbox) = try await openSandbox(bucket)
+            defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
+            let version = try await database.queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+            #expect(version == 8, "\(bucket): upgraded to v8")
+            let snapshot = try await schemaSnapshot(database)
+            if snapshot != freshSnapshot {
+                Issue.record("\(bucket): v8 schema differs from fresh install")
+            }
+            #expect(snapshot == freshSnapshot, "\(bucket): table/index/column parity")
+
+            let listeningShape = try await database.queue.read { db -> (Bool, [String], Int) in
+                let indexes = try String.fetchAll(
+                    db,
+                    sql: """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'index' AND tbl_name = 'listeningSession'
+                      AND name IN ('listeningSession_owner_state_day_idx', 'listeningSession_owner_pending_idx')
+                    ORDER BY name
+                    """
+                )
+                let columns = try String.fetchAll(
+                    db, sql: "SELECT name FROM pragma_table_info('listeningSession') ORDER BY cid"
+                )
+                let count = try Int.fetchOne(
+                    db, sql: "SELECT COUNT(*) FROM listeningSession"
+                ) ?? -1
+                return (columns.contains("timezoneOffsetMinutes") && columns.contains("syncedAtMs"),
+                        indexes, count)
+            }
+            #expect(listeningShape.0, "\(bucket): listeningSession columns created")
+            #expect(listeningShape.1 == [
+                "listeningSession_owner_pending_idx",
+                "listeningSession_owner_state_day_idx",
+            ], "\(bucket): both listening indexes created")
+            #expect(listeningShape.2 == 0, "\(bucket): direct upgrade starts with no listening rows")
+        }
+    }
+
+    @Test("Populated v7 fixture preserves Moments, syncState and playback rows across v8 migration and reopens idempotently")
+    func populatedV7PreservationAndListeningReadWrite() async throws {
+        let sandbox = try sandboxURL("listening/v7_populated")
+        let url = sandbox.appendingPathComponent("anycast.db")
+        let initialVersion = try await {
+            let queue = try DatabaseQueue(path: url.path)
+            defer { try? queue.close() }
+            return try await queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+        }()
+        #expect(initialVersion == 7)
+
+        let database = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
+
+        let version = try await database.queue.read { db in
+            try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+        }
+        #expect(version == 8)
+
+        // Moments: active dirty owner row, owner tombstone, signed-out row.
+        let active = try await database.momentRepository().listActive(ownerScope: "uid-existing")
+        #expect(active.count == 1)
+        #expect(active.first?.id == "11111111-1111-4111-8111-111111111111")
+        #expect(active.first?.quoteText == "dirty owner moment")
+        #expect(active.first?.note == "note text")
+        #expect(active.first?.localRevision == 3)
+        #expect(active.first?.dirty == 1)
+        #expect(active.first?.syncedAt == nil)
+
+        let tombstone = try #require(try await database.momentRepository().fetch(
+            ownerScope: "uid-existing", id: "22222222-2222-4222-8222-222222222222"
+        ))
+        #expect(tombstone.deletedAt == 1_710_000_050_000)
+        #expect(tombstone.dirty == 1)
+        #expect(tombstone.source == "summary_quote")
+
+        let anonymous = try #require(try await database.momentRepository().fetch(
+            ownerScope: "", id: "33333333-3333-4333-8333-333333333333"
+        ))
+        #expect(anonymous.quoteText == "anonymous local moment")
+        #expect(anonymous.note == "keep")
+        #expect(try await database.momentRepository().countRows(ownerScope: "uid-existing") == 2)
+        #expect(try await database.momentRepository().countRows(ownerScope: "") == 1)
+
+        // syncState preserved verbatim.
+        let sync = database.listeningSessionRepository()
+        #expect(try await sync.syncStateValue(forKey: "moments_cursor:uid-existing") == "42")
+        #expect(try await sync.syncStateValue(forKey: "moment_local_mutation_seq:uid-existing") == "7")
+        #expect(try await sync.syncStateValue(forKey: "preserved_flag") == "keep-me")
+
+        // Playback tables preserved.
+        let subscriptions = try await database.subscriptionRepository().listAll()
+        #expect(subscriptions.map(\.title) == ["Listening V7 Show"])
+        let queue = try await database.playlistRepository().listEpisodes(playlistId: 1)
+        #expect(queue.count == 1)
+        #expect(queue.first?.playedDuration == 17_000)
+        #expect(queue.first?.enclosureUrl == "https://listening.example.test/v7-episode.mp3")
+        let history = try await database.historyRepository().listAll()
+        #expect(history.count == 1)
+        #expect(history.first?.lastPlayedAt == 1_710_000_007_600)
+        let subtitle = try await database.subtitleRepository().get(
+            byEnclosureURL: "https://listening.example.test/v7-episode.mp3"
+        )
+        #expect(subtitle?.engine == "engine-v3")
+        #expect(subtitle?.granularity == "line")
+        let settings = try await database.settingsRepository().load()
+        #expect(settings.darkMode && settings.speed == 1.5 && settings.maxCacheCount == 20)
+        #expect(settings.maxFeedEpisodes == 150 && settings.maxHistoryEpisodes == 50)
+        #expect(try await database.playerRepository().loadPointer()?.currentPlaylistId == 1)
+
+        // New listening row writes/reads post-upgrade.
+        let id = UUID().uuidString.lowercased()
+        let startMs: Int64 = 1_771_000_000_000
+        let row = ListeningSessionRow(
+            ownerScope: "uid-existing",
+            id: id,
+            state: .finalized,
+            clearGeneration: 2,
+            deviceId: "44444444-4444-4444-8444-444444444444",
+            enclosureUrl: "https://listening.example.test/v8-episode.mp3",
+            rssFeedUrl: "https://listening.example.test/v8-feed.xml",
+            showTitle: "V8 Show",
+            episodeTitle: "V8 Episode",
+            artworkUrl: nil,
+            startedAtMs: startMs,
+            endedAtMs: startMs + 90_000,
+            timezoneOffsetMinutes: 480,
+            audibleSeconds: 90,
+            playbackRate: 1.25,
+            startPositionSeconds: 10,
+            endPositionSeconds: 100,
+            episodeDurationSeconds: 600,
+            completed: 1,
+            createdAtMs: startMs
+        )
+        try await sync.insertOrReplace(row)
+        let fetched = try #require(try await sync.fetch(ownerScope: "uid-existing", id: id))
+        #expect(fetched == row)
+        #expect(fetched.localDay == ListeningSessionRow.localProjection(
+            startedAtMs: startMs, timezoneOffsetMinutes: 480
+        ).localDay)
+        #expect(fetched.state == "finalized")
+
+        // Idempotent reopen keeps rows and schema.version.
+        try database.queue.close()
+        let reopened = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        defer { SandboxCleanup.remove(sandbox, closing: [reopened.queue]) }
+        let reopenedVersion = try await reopened.queue.read { db in
+            try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+        }
+        #expect(reopenedVersion == 8)
+        let reopenedRow = try #require(try await reopened.listeningSessionRepository().fetch(
+            ownerScope: "uid-existing", id: id
+        ))
+        #expect(reopenedRow == row)
+        #expect(try await reopened.momentRepository().countRows(ownerScope: "uid-existing") == 2)
+    }
+
+    @Test("Forced v8 migration failure rolls back atomically without partial tables or version stamp")
+    func forcedV8FailureRollsBack() async throws {
+        // From v7: conflicting listeningSession shape makes v8 index creation fail.
+        do {
+            let sandbox = try sandboxURL("listening/v7_populated")
+            let url = sandbox.appendingPathComponent("anycast.db")
+            let setup = try DatabaseQueue(path: url.path)
+            try await setup.write { db in
+                try db.execute(sql: "CREATE TABLE listeningSession (id TEXT PRIMARY KEY)")
+                try db.execute(sql: "INSERT INTO listeningSession (id) VALUES ('sentinel')")
+            }
+            try setup.close()
+
+            await #expect(throws: (any Error).self) {
+                _ = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+            }
+
+            let check = try DatabaseQueue(path: url.path)
+            let state = try await check.read { db -> (Int, [String], Int, String?, String?) in
+                let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                let listeningIndexes = try String.fetchAll(
+                    db,
+                    sql: """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'index' AND tbl_name = 'listeningSession'
+                      AND name NOT LIKE 'sqlite_%'
+                    """
+                )
+                let momentCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM moment") ?? -1
+                let cursor = try String.fetchOne(
+                    db, sql: "SELECT value FROM syncState WHERE key = 'moments_cursor:uid-existing'"
+                )
+                let title = try String.fetchOne(
+                    db, sql: "SELECT title FROM subscription WHERE id = 23"
+                )
+                return (version, listeningIndexes, momentCount, cursor, title)
+            }
+            try check.close()
+            #expect(state.0 == 7, "version stays at 7 after failed v8")
+            #expect(state.1.isEmpty, "no listening indexes partially created")
+            #expect(state.2 == 3, "all v7 moments untouched")
+            #expect(state.3 == "42", "syncState untouched")
+            #expect(state.4 == "Listening V7 Show")
+            let files = try FileManager.default.contentsOfDirectory(atPath: sandbox.path)
+            #expect(!files.contains { $0.contains("corrupt") }, "not quarantined")
+            SandboxCleanup.remove(sandbox, closing: [])
+        }
+
+        // From v6: v7 and v8 both roll back (no moment/syncState/listening tables).
+        do {
+            let sandbox = try sandboxURL("listening/v6")
+            let url = sandbox.appendingPathComponent("anycast.db")
+            let setup = try DatabaseQueue(path: url.path)
+            try await setup.write { db in
+                try db.execute(sql: "CREATE TABLE listeningSession (id TEXT PRIMARY KEY)")
+            }
+            try setup.close()
+
+            await #expect(throws: (any Error).self) {
+                _ = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+            }
+            let check = try DatabaseQueue(path: url.path)
+            let state = try await check.read { db -> (Int, [String], Bool) in
+                let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                let tables = try String.fetchAll(
+                    db,
+                    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                )
+                let subtitleColumns = try String.fetchAll(
+                    db, sql: "SELECT name FROM pragma_table_info('subtitle') ORDER BY cid"
+                )
+                return (version, tables, subtitleColumns.contains("engine"))
+            }
+            try check.close()
+            #expect(state.0 == 6, "v6 version preserved when v7+v8 transaction fails")
+            #expect(!state.1.contains("moment"), "v7 moment table rolled back with v8 failure")
+            #expect(!state.1.contains("syncState"), "v7 syncState rolled back with v8 failure")
+            #expect(state.2, "pre-existing v6 subtitle columns remain")
+            SandboxCleanup.remove(sandbox, closing: [])
         }
     }
 

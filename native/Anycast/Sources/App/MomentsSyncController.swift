@@ -3,6 +3,24 @@ import Foundation
 import Observation
 import AnycastKit
 
+/// Lock-protected record of the newest local-mutation sequence announced for
+/// each scope. Notifications update it synchronously on the posting thread so
+/// a sync loop can reject a stale "all clear" snapshot on the main actor.
+nonisolated final class MomentMutationSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sequences: [String: Int64] = [:]
+
+    func record(ownerScope: String, sequence: Int64) {
+        lock.withLock {
+            sequences[ownerScope] = max(sequences[ownerScope] ?? 0, sequence)
+        }
+    }
+
+    func sequence(ownerScope: String) -> Int64 {
+        lock.withLock { sequences[ownerScope] ?? 0 }
+    }
+}
+
 /// Coordinates owner-scoped Moments with the signed-in account: serializes
 /// local writes/claim/deletion cleanup through an app-owned queue, claims
 /// signed-out rows on sign-in, drains pending upserts in <= 40-row batches and
@@ -61,9 +79,13 @@ final class MomentsSyncController {
     /// a confirmed-deleted session. If absent, the stopped (uid, generation)
     /// still blocks claim/sync until a fresh verified session appears.
     var performConfirmedDeletionSignOut: (@MainActor (_ uid: String, _ generation: UInt64) async throws -> Void)?
+    /// Invoked on every confirmed deletion cleanup (live flow and pending
+    /// recovery) so sibling owner-scoped stores can purge alongside Moments.
+    var onConfirmedAccountDeletion: (@MainActor (_ uid: String) async throws -> Void)?
 
     private var isStarted = false
     private var observeToken: UUID?
+    private let mutationSignal = MomentMutationSignal()
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
     private var syncTask: Task<Void, Never>?
@@ -221,15 +243,17 @@ final class MomentsSyncController {
         }
     }
 
-    func removeMoment(episode enclosureURL: String, startMilliseconds: Int) async throws -> Bool {
-        let task = writeQueue.remove(episode: enclosureURL, startMilliseconds: startMilliseconds)
+    func updateMomentNote(id: UUID, note: String?) async throws -> Bool {
+        let task = writeQueue.updateNote(id: id, note: note)
         switch await task.value {
-        case .success(let removed):
-            return removed
+        case .success(let updated):
+            return updated
         case .failure(let error):
             throw error
         }
     }
+
+
 
     // MARK: - Import gate
 
@@ -262,6 +286,11 @@ final class MomentsSyncController {
             rejectedCount = 0
             return
         }
+        // Reset immediately on every UID transition (including A -> B) so
+        // the previous account's `synced` status never lingers under the new
+        // account while preparation runs.
+        status = .syncing
+        rejectedCount = 0
         let generation = auth.authGeneration
         Task { [weak self] in
             await self?.prepareAndStart(uid: uid, generation: generation)
@@ -311,11 +340,15 @@ final class MomentsSyncController {
         guard isCurrent(uid, generation) else { return }
 
         do {
-            let pending = try await repository.pendingCount(ownerScope: uid)
-            let rejected = try await repository.rejectedCount(ownerScope: uid)
+            let snapshot = try await repository.syncSnapshot(ownerScope: uid)
             guard isCurrent(uid, generation) else { return }
-            rejectedCount = rejected
-            status = pending > 0 ? .pending : (rejected > 0 ? .partial : .syncing)
+            mutationSignal.record(
+                ownerScope: uid, sequence: snapshot.localMutationSequence
+            )
+            rejectedCount = snapshot.rejectedCount
+            status = snapshot.pendingCount > 0
+                ? .pending
+                : (snapshot.rejectedCount > 0 ? .partial : .syncing)
         } catch {
             if isCurrent(uid, generation) { status = .error }
             return
@@ -348,6 +381,21 @@ final class MomentsSyncController {
     // MARK: - Local mutation triggers (2 s debounce)
 
     private func installMutationObserver() {
+        let sessionSnapshot = auth.requestSnapshot
+        let signal = mutationSignal
+        let signalToken = NotificationCenter.default.addObserver(
+            forName: MomentRepository.didMutateLocallyNotification,
+            object: nil,
+            queue: nil
+        ) { notification in
+            guard let ownerScope = notification.userInfo?["ownerScope"] as? String,
+                  let sequence = notification.userInfo?["mutationSequence"] as? Int64,
+                  ownerScope == (sessionSnapshot.current().uid ?? "")
+            else { return }
+            signal.record(ownerScope: ownerScope, sequence: sequence)
+        }
+        notificationTokens.append(signalToken)
+
         let token = NotificationCenter.default.addObserver(
             forName: MomentRepository.didMutateLocallyNotification,
             object: nil,
@@ -581,6 +629,7 @@ final class MomentsSyncController {
             unresolvedDeletionUIDs.remove(uid)
             return
         }
+        try await onConfirmedAccountDeletion?(uid)
         let items = try await repository.deletionArchiveCleanupItems(ownerScope: uid)
         if items.isEmpty {
             try await writeQueue.enqueueBarrier { repository in
@@ -797,13 +846,23 @@ final class MomentsSyncController {
             }
 
             guard isCurrent(uid, generation) else { return }
-            let remaining = try await repository.pendingCount(ownerScope: uid)
-            let rejected = try await repository.rejectedCount(ownerScope: uid)
-            guard isCurrent(uid, generation) else { return }
-            rejectedCount = rejected
-            if remaining > 0 {
+            let snapshot = try await repository.syncSnapshot(ownerScope: uid)
+            guard isCurrent(uid, generation),
+                  !unresolvedDeletionUIDs.contains(uid),
+                  stoppedAccountUID != uid
+            else { return }
+            rejectedCount = snapshot.rejectedCount
+            if snapshot.localMutationSequence != mutationSignal.sequence(ownerScope: uid) {
+                // A local mutation raced the snapshot; never report synced
+                // from a stale all-clear.
                 status = .pending
-            } else if rejected > 0 {
+                needsResync = true
+                return
+            }
+            if snapshot.pendingCount > 0 {
+                status = .pending
+                needsResync = true
+            } else if snapshot.rejectedCount > 0 {
                 status = .partial
             } else {
                 status = .synced

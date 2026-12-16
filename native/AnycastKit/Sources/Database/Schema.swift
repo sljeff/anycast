@@ -8,7 +8,7 @@ public enum Schema {
 
     /// `PRAGMA user_version` — the database schema version, not the app
     /// version (AGENTS.md).
-    public static let version = 7
+    public static let version = 8
 
     /// Historical migration steps, ported from `migrations` in helper.dart.
     /// Keys are target schema versions; released steps are append-only.
@@ -36,6 +36,10 @@ public enum Schema {
         // 6 -> 7. Owner-scoped Moments plus device-level sync state. The
         // same statements are part of the fresh-install creators below.
         7: momentSchemaStatements,
+        // 7 -> 8. Owner-scoped listening session history for statistics and
+        // cross-device sync. The same statements are part of the
+        // fresh-install creators below.
+        8: listeningSchemaStatements,
     ]
 
     /// Schema v7 additions shared byte-for-byte by fresh installs and the
@@ -80,6 +84,50 @@ public enum Schema {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         )
+        """,
+    ]
+
+    /// Schema v8 additions shared byte-for-byte by fresh installs and the
+    /// 7 -> 8 migration: the owner-scoped `listeningSession` table with its
+    /// projection read index and pending-upload index.
+    private static let listeningSchemaStatements: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS listeningSession (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          clearGeneration INTEGER NOT NULL DEFAULT 0,
+          deviceId TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          episodeKey TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          showTitle TEXT NOT NULL,
+          episodeTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startedAtMs INTEGER NOT NULL,
+          endedAtMs INTEGER NOT NULL,
+          timezoneOffsetMinutes INTEGER NOT NULL,
+          localDay TEXT NOT NULL,
+          localHour INTEGER NOT NULL,
+          audibleSeconds INTEGER NOT NULL,
+          playbackRate REAL NOT NULL,
+          startPositionSeconds INTEGER NOT NULL,
+          endPositionSeconds INTEGER NOT NULL,
+          episodeDurationSeconds INTEGER,
+          completed INTEGER NOT NULL DEFAULT 0,
+          createdAtMs INTEGER NOT NULL,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAtMs INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS listeningSession_owner_state_day_idx
+        ON listeningSession (ownerScope, state, localDay)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS listeningSession_owner_pending_idx
+        ON listeningSession (ownerScope, state, syncedAtMs, syncRejected, id)
         """,
     ]
 
@@ -194,7 +242,7 @@ public enum Schema {
           language TEXT
         )
         """,
-    ] + momentSchemaStatements
+    ] + momentSchemaStatements + listeningSchemaStatements
 
     /// Locale → (country, language) default derivation, ported from
     /// settingsTableCreator (settings.dart:24-32). Dart's

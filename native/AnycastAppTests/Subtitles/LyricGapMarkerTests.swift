@@ -223,8 +223,16 @@ extension LyricGapMarkerTests {
         }
         await subtitles.start()
         await playback.setByEpisode(episode("first"))
-        let controller = SubtitlesPageViewController(context: context)
-        controller.momentRepository = database.momentRepository()
+        let momentsRepository = database.momentRepository()
+        let controller = SubtitlesPageViewController(
+            context: context,
+            momentRepository: momentsRepository,
+            momentWriteQueue: MomentsWriteQueue(
+                repository: momentsRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        )
         let ownerScope = context.auth.currentUID ?? ""
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
