@@ -245,6 +245,8 @@ jobs:
             -only-testing:AnycastTests/AssetAvailabilityTests \
             -only-testing:AnycastTests/L0DatabaseTests \
             -only-testing:AnycastTests/HistoryMigrationTests \
+            -only-testing:AnycastTests/FeedSyncMigrationTests \
+            -only-testing:AnycastTests/FeedSyncPlanTests \
             -only-testing:AnycastTests/CacheStoreTests \
             -only-testing:AnycastTests/SettingsRepositoryTests \
             -only-testing:AnycastTests/AudioPolicyTests \

@@ -203,10 +203,17 @@ final class AuthController {
     /// Unified UID transition: updates the active UID, bumps `authGeneration`
     /// only when the UID actually changes, and notifies every observer.
     func setCurrentUID(_ uid: String?) {
-        let changed = uid != currentUID
+        let previous = currentUID
+        let changed = uid != previous
         if changed {
             currentUID = uid
             authGeneration &+= 1
+            let flags = FeatureFlags()
+            if uid == nil || (previous != nil && previous != uid) {
+                flags.clear()
+            } else {
+                flags.handleIdentityChange(uid: uid)
+            }
         }
         requestSnapshot.update(uid: currentUID, generation: authGeneration)
         guard changed else { return }

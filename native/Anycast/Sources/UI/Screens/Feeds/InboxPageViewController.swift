@@ -48,13 +48,15 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
     private let htmlRenderer = HTMLContentRenderer()
 
     private let gate: InboxRefreshGate
-    private let fetcher = RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
 
     private var autoRefreshTimer: Timer?
     private var trimTimer: Timer?
     private var notificationObservers: [NSObjectProtocol] = []
     /// EasyRefresh single-flight: no second concurrent refresh.
     private var isRefreshing = false
+    /// A manual pull or Tab0 re-tap is attached to the running round; its
+    /// refresh control ends only when that whole round settles.
+    private var manualAttachedToRound = false
     /// Subscriptions in shelf order (most recently updated first).
     private var shows: [SubscriptionRow] = []
     /// The section kinds currently rendered, top to bottom.
@@ -196,6 +198,8 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
         startTrimTimer()
         observeSettingsLimits()
         observeSubscriptionChanges()
+        observeForeground()
+        observeFeedSyncCommits()
 
         // Card badges follow the playing episode and the playlist.
         playbackObservation.track(
@@ -687,15 +691,22 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
     /// into view. Every other trigger runs silently — no control, no
     /// content-offset change — and reports through the header status line.
     private func callRefresh(reveals: Bool) {
-        guard !isRefreshing else { return }
-        isRefreshing = true
         if reveals {
-            refreshControl.beginRefreshing()
-            let controlHeight = refreshControl.bounds.height > 0 ? refreshControl.bounds.height : 80
-            let revealY = -(collectionView.adjustedContentInset.top + controlHeight)
-            if collectionView.contentOffset.y > revealY {
-                collectionView.setContentOffset(CGPoint(x: 0, y: revealY), animated: true)
+            context.feedSync.cancelPendingRechecks()
+        }
+        if isRefreshing {
+            // A manual retap/pull joins the running round instead of being
+            // dropped: keep its refresh control active until the round ends.
+            if reveals {
+                manualAttachedToRound = true
+                beginRevealingRefreshControl()
             }
+            return
+        }
+        isRefreshing = true
+        manualAttachedToRound = reveals
+        if reveals {
+            beginRevealingRefreshControl()
         } else {
             isSilentRefreshing = true
             refreshChromeStatus()
@@ -703,14 +714,28 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
         performRefresh(userInitiated: reveals)
     }
 
+    private func beginRevealingRefreshControl() {
+        refreshControl.beginRefreshing()
+        let controlHeight = refreshControl.bounds.height > 0 ? refreshControl.bounds.height : 80
+        let revealY = -(collectionView.adjustedContentInset.top + controlHeight)
+        if collectionView.contentOffset.y > revealY {
+            collectionView.setContentOffset(CGPoint(x: 0, y: revealY), animated: true)
+        }
+    }
+
     @objc private func refreshControlTriggered() {
+        context.feedSync.cancelPendingRechecks()
         guard !isRefreshing else {
-            // A silent refresh is already running; the pull has nothing to
-            // start, but its spinner must not stay up.
-            refreshControl.endRefreshing()
+            // Attach the manual pull to the running silent round; its
+            // completion ends the refresh control.
+            manualAttachedToRound = true
+            if !refreshControl.isRefreshing {
+                refreshControl.beginRefreshing()
+            }
             return
         }
         isRefreshing = true
+        manualAttachedToRound = true
         performRefresh(userInitiated: true)
     }
 
@@ -721,11 +746,13 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
             await self?.fetchNewEpisodes()
             guard let self else { return }
             self.isRefreshing = false
+            let endsManualControl = self.manualAttachedToRound || userInitiated
+            self.manualAttachedToRound = false
             if self.isSilentRefreshing {
                 self.isSilentRefreshing = false
                 self.refreshChromeStatus()
             }
-            if userInitiated {
+            if endsManualControl {
                 self.refreshControl.endRefreshing()
                 // endRefreshing does not undo callRefresh's programmatic
                 // reveal when the list was off screen (another tab) while it
@@ -750,46 +777,10 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
         // fetchNewEpisodes stamps lastRefresh at its start (feeds.dart:237).
         gate.markRefreshStarted()
         let subscriptions = (try? await context.database.subscriptionRepository().listAll()) ?? []
-        guard !subscriptions.isEmpty else { return }   // feeds.dart:231-234
-        let urls = subscriptions.compactMap(\.rssFeedUrl)
-        // onSave fires per 8-URL batch with that batch's parsed results
-        // (rss_fetcher.dart fetchPodcastsByUrls). onBatch is a @Sendable
-        // nonisolated callback, so each save is an unstructured Task —
-        // collect them and drain before reloading: reload reads the
-        // database, and a read interleaving a batch's writes shows the
-        // list without the newest episodes while nothing re-renders
-        // afterwards (the Dart flow reloads per batch and self-corrects).
-        let pendingSaves = OSAllocatedUnfairLock(initialState: [Task<Void, Never>]())
-        _ = await fetcher.fetchPodcasts(urls: urls, onlyFirstEpisode: false) { [weak self] _, _, batch in
-            let save = Task { _ = await self?.save(batch: batch, subscriptions: subscriptions) }
-            pendingSaves.withLock { $0.append(save) }
-        }
-        // Drain under the lock, await outside it: every onBatch call
-        // happens before fetchPodcasts returns, so the snapshot is
-        // complete by the time this runs.
-        let drainedSaves = pendingSaves.withLock { saves -> [Task<Void, Never>] in
-            let drained = saves
-            saves.removeAll()
-            return drained
-        }
-        for save in drainedSaves {
-            await save.value
-        }
         let known = Set(episodes.compactMap(\.enclosureUrl))
         let couldCount = didLoadOnce
-        await reload()
-        if couldCount {
-            newRowCount = InboxHeaderStatus.newRowCount(known: known, current: episodes)
-            refreshChromeStatus()
-        }
-    }
-
-    /// saveNewEpisodes (feeds.dart:293-303): pure merge, then batch writes.
-    private func save(batch: [PodcastImportData?], subscriptions: [SubscriptionRow]) async {
-        let result = SaveNewEpisodes.compute(fetched: batch, local: subscriptions)
-        let repository = context.database
-        if !result.subscriptions.isEmpty {
-            try? await repository.subscriptionRepository().addMany(result.subscriptions)
+        let outcome = await context.feedSync.performSync(subscriptions: subscriptions)
+        if outcome.subscriptionsChanged {
             // The shelf reloads (Obx equivalent). Posted with this page as
             // the object so its own observer does not refetch in a loop.
             NotificationCenter.default.post(
@@ -797,8 +788,10 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
                 object: self
             )
         }
-        if !result.feedEpisodes.isEmpty {
-            try? await repository.feedRepository().insertMany(result.feedEpisodes)
+        await reload()
+        if couldCount {
+            newRowCount = InboxHeaderStatus.newRowCount(known: known, current: episodes)
+            refreshChromeStatus()
         }
     }
 
@@ -830,6 +823,54 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
                 }
             }
         )
+    }
+
+    /// Foreground returns run the same silent sync as the auto triggers;
+    /// entering the background cancels any pending short rechecks.
+    private func observeForeground() {
+        notificationObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.fireIfPermitted(.willEnterForeground)
+                }
+            }
+        )
+        notificationObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.context.feedSync.handleApplicationDidEnterBackground()
+                }
+            }
+        )
+    }
+
+    /// Progressive reload after each committed sync page/recheck; pending
+    /// short rechecks also land here while the page stays on screen.
+    private func observeFeedSyncCommits() {
+        context.feedSync.onPageCommitted = { [weak self] changed, subscriptionsChanged in
+            guard let self else { return }
+            if subscriptionsChanged {
+                NotificationCenter.default.post(
+                    name: ShowsShelfLayout.subscriptionsDidChange,
+                    object: self
+                )
+            }
+            if changed || subscriptionsChanged {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.reload()
+                    self.refreshChromeStatus()
+                }
+            }
+        }
     }
 
     /// Imports and Channel subscribe / unsubscribe write subscriptions

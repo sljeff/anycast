@@ -82,6 +82,8 @@ final class UIContext {
     let momentsSync: MomentsSyncController?
     /// App-level listening session collector/sync coordinator.
     let listeningSync: ListeningSyncController?
+    /// Shared Inbox feed-sync client and cached feature flags.
+    let feedSync: FeedSyncClient
 
     // Navigation.
     let tabs: TabNavigation
@@ -107,7 +109,8 @@ final class UIContext {
         purchases: RevenueCatController,
         momentsSync: MomentsSyncController? = nil,
         momentsImportGate: MomentsImportGate? = nil,
-        listeningSync: ListeningSyncController? = nil
+        listeningSync: ListeningSyncController? = nil,
+        feedSync: FeedSyncClient? = nil
     ) {
         self.database = database
         let repository = database.momentRepository()
@@ -139,6 +142,12 @@ final class UIContext {
         self.purchases = purchases
         self.momentsSync = momentsSync
         self.listeningSync = listeningSync
+        self.feedSync = feedSync ?? FeedSyncClient(
+            database: database,
+            api: api,
+            auth: auth,
+            fetcher: RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
+        )
         self.palette = PaletteService.shared
         self.tabs = TabNavigation()
         self.loginPrompt = LoginPromptCoordinator()

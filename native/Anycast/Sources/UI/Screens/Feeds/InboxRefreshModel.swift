@@ -12,10 +12,13 @@ import AnycastKit
 /// - `pull` — the refresh header / UIRefreshControl (feeds.dart:33-37).
 /// - `tabRetapAtTop` — Tab0 re-tap while at top calls `callRefresh()`
 ///   directly (bottom_nav_bar.dart:272).
+/// - `willEnterForeground` — the app returns from the background; silent,
+///   throttled like the periodic auto refresh.
 enum InboxRefreshTrigger: Equatable {
     case firstAppear
     case delayedAuto
     case periodicAuto
+    case willEnterForeground
     case pull
     case tabRetapAtTop
 
@@ -24,7 +27,7 @@ enum InboxRefreshTrigger: Equatable {
     /// refresh flow directly.
     var passesAutoThrottle: Bool {
         switch self {
-        case .delayedAuto, .periodicAuto: return true
+        case .delayedAuto, .periodicAuto, .willEnterForeground: return true
         case .firstAppear, .pull, .tabRetapAtTop: return false
         }
     }
@@ -38,7 +41,7 @@ extension InboxRefreshTrigger {
     var revealsRefreshControl: Bool {
         switch self {
         case .pull, .tabRetapAtTop: return true
-        case .firstAppear, .delayedAuto, .periodicAuto: return false
+        case .firstAppear, .delayedAuto, .periodicAuto, .willEnterForeground: return false
         }
     }
 }
@@ -148,6 +151,7 @@ enum InboxRefreshSchedule {
     static func autoRefreshInterval(from settings: AppSettings) -> TimeInterval {
         TimeInterval(settings.autoRefreshInterval)
     }
+
 }
 
 /// The 60-second overage trim decision (states/feed_episode.dart:134-147

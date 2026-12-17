@@ -154,6 +154,7 @@ public enum PodcastFeedParser {
             }
             episode.duration = item.iTunesDurationMilliseconds
             episode.enclosureUrl = item.enclosureURL
+            episode.guid = item.guid
             episode.pubDate = item.pubDateEpochMilliseconds
             episode.imageUrl = item.iTunesImageHref ?? subscription.imageUrl
             episode.channelTitle = subscription.title

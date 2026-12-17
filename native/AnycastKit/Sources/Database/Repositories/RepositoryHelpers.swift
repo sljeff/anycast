@@ -30,3 +30,24 @@ extension Array {
         }
     }
 }
+
+/// Returns the old `rssFeedUrl` values that the same-title replacement rule
+/// (K13) evicts when `subscription` is written with INSERT OR REPLACE. The
+/// caller deletes their sync cursors inside the same transaction.
+func displacedSyncStateURLs(for subscription: SubscriptionRow, in db: Database) throws -> [String] {
+    guard let title = subscription.title else { return [] }
+    let rows = try Row.fetchAll(
+        db,
+        sql: "SELECT rssFeedUrl FROM subscription WHERE title = ?",
+        arguments: [title]
+    )
+    var urls = Set<String>()
+    for row in rows {
+        guard let url: String = row["rssFeedUrl"], !url.isEmpty else { continue }
+        urls.insert(url)
+    }
+    if let ownURL = subscription.rssFeedUrl {
+        urls.remove(ownURL)
+    }
+    return urls.sorted()
+}

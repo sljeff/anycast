@@ -75,6 +75,10 @@ public struct APIClient: Sendable {
         case invalidRequestURL
         /// A UID-pinned request observed a different active account (or none).
         case uidMismatch
+        /// Credential acquisition itself failed before any network request
+        /// was sent (wrapped so transport-style errors from a token provider
+        /// never count as feed-sync transport failures).
+        case credentialUnavailable
         /// A moments sync batch exceeded the 40-upsert protocol limit.
         case invalidBatch
     }
