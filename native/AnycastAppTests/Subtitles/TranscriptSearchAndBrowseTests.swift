@@ -87,7 +87,7 @@ struct TranscriptSearchAndBrowseTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let momentsDatabase = try await AppDatabase.openAt(
-            directory.appendingPathComponent("moments.sqlite"), localeIdentifier: "en_US"
+            directory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
         )
         defer { try? momentsDatabase.queue.close() }
         let momentsRepository = momentsDatabase.momentRepository()
@@ -113,8 +113,15 @@ struct TranscriptSearchAndBrowseTests {
         #expect(target.targetMilliseconds == 12_000)
         #expect(target.highlightQuery == "demo")
 
-        let page = SubtitlesPageViewController(context: context)
-        page.momentRepository = momentsRepository
+        let page = SubtitlesPageViewController(
+            context: context,
+            momentRepository: momentsRepository,
+            momentWriteQueue: MomentsWriteQueue(
+                repository: momentsRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        )
         page.pinTranscript(target, adopt: { _ in false })
         page.loadViewIfNeeded()
         page.activateDemoDocument()

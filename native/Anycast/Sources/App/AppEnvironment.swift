@@ -30,6 +30,7 @@ final class AppEnvironment {
     private(set) var uiContext: UIContext?
 
     var momentsSync: MomentsSyncController? { startup.momentsSync }
+    var listeningSync: ListeningSyncController? { startup.listeningSync }
 
     /// The shell installs through this callback (SceneDelegate wires it to
     /// RootViewController.install). Called once, with the UIContext.
@@ -70,7 +71,8 @@ final class AppEnvironment {
                     paths: self.paths,
                     session: self.audioSession,
                     auth: self.auth,
-                    sentry: self.sentry
+                    sentry: self.sentry,
+                    listeningSync: self.listeningSync
                 )
                 self.playback = stack
                 self.installUIContext(database: database, stack: stack)
@@ -108,7 +110,8 @@ final class AppEnvironment {
             auth: auth,
             purchases: purchases,
             momentsSync: startup.momentsSync,
-            momentsImportGate: startup.momentsImportGate
+            momentsImportGate: startup.momentsImportGate,
+            listeningSync: startup.listeningSync
         )
         context.loginPrompt.context = context
         ShareHandoffCoordinator.register(on: context)

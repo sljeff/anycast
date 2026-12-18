@@ -149,6 +149,9 @@ enum AccountDeletionFlow {
         } catch {
             return .storageFailure
         }
+        await context.listeningSync?.stopForAccountDeletion(
+            uid: capturedUID, generation: capturedGeneration
+        )
         // Account switched while the durable marker write was queued and this
         // call created a brand-new pending marker: no DELETE was ever
         // dispatched, so clear it rather than leaving a permanently gated
@@ -171,6 +174,9 @@ enum AccountDeletionFlow {
 
         if phase == .confirmedPurging || phase == .confirmedCleanup {
             do {
+                try await context.listeningSync?.purgeForConfirmedAccountDeletion(
+                    uid: capturedUID, generation: capturedGeneration
+                )
                 try await sync.confirmAndPurgeAccountDeletion(
                     uid: capturedUID, generation: capturedGeneration
                 )
@@ -199,6 +205,9 @@ enum AccountDeletionFlow {
             switch result {
             case .deleted:
                 do {
+                    try await context.listeningSync?.purgeForConfirmedAccountDeletion(
+                        uid: capturedUID, generation: capturedGeneration
+                    )
                     try await sync.confirmAndPurgeAccountDeletion(
                         uid: capturedUID, generation: capturedGeneration
                     )
@@ -216,6 +225,9 @@ enum AccountDeletionFlow {
             case .error(let v2Error):
                 if v2Error.code == "ACCOUNT_DELETING" {
                     do {
+                        try await context.listeningSync?.purgeForConfirmedAccountDeletion(
+                            uid: capturedUID, generation: capturedGeneration
+                        )
                         try await sync.confirmAndPurgeAccountDeletion(
                             uid: capturedUID, generation: capturedGeneration
                         )

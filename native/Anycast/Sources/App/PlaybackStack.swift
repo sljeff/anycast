@@ -29,7 +29,8 @@ final class PlaybackStack {
                       paths: ApplicationPaths,
                       session: AudioSessionController,
                       auth: AuthController,
-                      sentry: SentryService) async -> PlaybackStack {
+                      sentry: SentryService,
+                      listeningSync: ListeningSyncController? = nil) async -> PlaybackStack {
         let box = SettingsBox(settings)
 
         // Audio cache index: writable (downloads must be indexed for a
@@ -102,6 +103,7 @@ final class PlaybackStack {
             session: session,
             nowPlaying: nowPlaying
         )
+        listeningSync?.attach(playback: playback)
 
         let stack = PlaybackStack(
             cacheStore: cacheStore,

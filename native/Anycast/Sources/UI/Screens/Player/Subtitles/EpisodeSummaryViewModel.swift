@@ -358,4 +358,23 @@ enum EpisodeSummaryMomentFactory {
             source: .summaryQuote
         )
     }
+
+    /// Finds the stored summary-quote Moment for `quote` by its exact source,
+    /// quote text, and timestamp — never a transcript Moment that merely
+    /// starts at the same second.
+    static func existingMoment(
+        for quote: V2SummaryQuote,
+        episode: EpisodeSummaryEpisode,
+        in moments: [Moment]
+    ) -> Moment? {
+        guard let candidate = moment(for: quote, episode: episode) else { return nil }
+        let normalized = MomentRepository.normalizedQuoteText(candidate.text)
+        return moments.first {
+            $0.enclosureURL == candidate.enclosureURL
+                && $0.source == .summaryQuote
+                && $0.startMilliseconds == candidate.startMilliseconds
+                && $0.endMilliseconds == candidate.endMilliseconds
+                && MomentRepository.normalizedQuoteText($0.text) == normalized
+        }
+    }
 }

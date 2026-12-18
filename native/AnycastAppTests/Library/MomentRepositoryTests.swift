@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import AnycastKit
 
-/// Owner-scoped kept moments in SQLite: round-trips, dedupe, soft delete,
+/// Owner-scoped kept moments persistence: round-trips, dedupe, soft delete,
 /// revision/updatedAt bumps, notifications, claim, and purge.
 @MainActor
 struct MomentRepositoryTests {
@@ -47,7 +47,7 @@ struct MomentRepositoryTests {
         )
     }
 
-    @Test("A moment round-trips through SQLite with all fields and newest-first ordering")
+    @Test("A moment round-trips through persistence with all fields and newest-first ordering")
     func roundTripAndOrdering() async throws {
         let (database, repository, directory) = try await openDatabase()
         defer { cleanup(database, directory) }
@@ -97,7 +97,7 @@ struct MomentRepositoryTests {
         #expect(try await repository.listActive(ownerScope: "").count == 3)
     }
 
-    @Test("Remove by id and by episode/start soft-deletes with a bumped revision; unknown ones change nothing")
+    @Test("Remove by id soft-deletes with a bumped revision; unknown ids change nothing")
     func removes() async throws {
         let (database, repository, directory) = try await openDatabase()
         defer { cleanup(database, directory) }
@@ -108,9 +108,8 @@ struct MomentRepositoryTests {
         try await repository.add(second, ownerScope: "")
 
         #expect(try await repository.remove(id: UUID(), ownerScope: "") == false)
-        #expect(try await repository.remove(episode: first.enclosureURL, startMilliseconds: 99, ownerScope: "") == false)
         #expect(try await repository.remove(id: first.id, ownerScope: "") == true)
-        #expect(try await repository.remove(episode: second.enclosureURL, startMilliseconds: 2_000, ownerScope: "") == true)
+        #expect(try await repository.remove(id: second.id, ownerScope: "") == true)
         #expect(try await repository.listActive(ownerScope: "").isEmpty)
 
         let firstRow = try #require(try await repository.fetch(ownerScope: "", id: first.canonicalID))

@@ -106,6 +106,33 @@ struct HistoryMigrationTests {
         }
     }
 
+    @Test("Independent v5/v6 and populated v7 listening fixtures upgrade to v8 keeping history rows")
+    func listeningFixturesHistorySurvive() async throws {
+        for (bucket, expectedURL, expectedLastPlayed) in [
+            ("listening/v5_rc45", "https://listening.example.test/v5-episode.mp3", Int64(1_710_000_005_600)),
+            ("listening/v6", "https://listening.example.test/v6-episode.mp3", Int64(1_710_000_006_600)),
+            ("listening/v7_populated", "https://listening.example.test/v7-episode.mp3", Int64(1_710_000_007_600)),
+        ] {
+            let sandbox = try RepoAssets.sandboxedCopy(ofFixtureDirectory: bucket)
+            let database = try await AppDatabase.openAt(
+                sandbox.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
+            )
+            defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
+            let version = try await database.queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+            #expect(version == 8, "\(bucket)")
+            let rows = try await database.historyRepository().listAll()
+            #expect(rows.count == 1, "\(bucket): history row preserved")
+            #expect(rows.first?.enclosureUrl == expectedURL)
+            #expect(rows.first?.lastPlayedAt == expectedLastPlayed)
+            let columns = try await columnNames(database, table: "historyEpisode")
+            #expect(columns.contains("lastPlayedAt"))
+            let listeningColumns = try await columnNames(database, table: "listeningSession")
+            #expect(listeningColumns.contains("audibleSeconds"))
+        }
+    }
+
     @Test("a newly played row sorts above NULL rows; legacy rows keep id-DESC order")
     func playedRowSortsAboveNullRows() async throws {
         let (database, directory) = try await openUpgraded()

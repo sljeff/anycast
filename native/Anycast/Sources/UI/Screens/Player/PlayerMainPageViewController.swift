@@ -348,20 +348,36 @@ final class PlayerMainPageViewController: UIViewController {
         AppSheets.presentExpand(channel, from: topMostPresented())
     }
 
+    /// Fallback destination when a public short link is unavailable: the
+    /// canonical player URL for eligible public feeds, or the generic Anycast
+    /// site for private/tokenized feeds (never a raw feed-bearing URL).
+    static func shareFallbackURL(rssFeedURL: String, enclosureURL: String) -> URL {
+        if SharePrivacyFilter.allowsPublicShare(
+            rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+        ),
+        let longURL = URL(string: ShareURL.player(
+            rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+        )) {
+            return longURL
+        }
+        return SharePrivacyFilter.fallbackURL
+    }
+
     /// player.dart:175-224 — spinner → POST /api/v2/shares → system share
     /// panel with "title\n\nurl" (a share-link failure degrades to the full
-    /// URL).
+    /// URL for public feeds, or the generic site for private feeds).
     private func shareTapped() {
         guard Self.shareAvailable(context.playback.currentEpisode),
               let episode = context.playback.currentEpisode,
-              let rss = episode.rssFeedUrl, let enclosure = episode.enclosureUrl,
-              let url = URL(string: ShareURL.player(rssFeedURL: rss, enclosureURL: enclosure))
+              let rss = episode.rssFeedUrl, let enclosure = episode.enclosureUrl
         else { return }
+        let fallbackURL = Self.shareFallbackURL(rssFeedURL: rss, enclosureURL: enclosure)
         shareSpinner.startAnimating()
         let api = context.api
         let title = episode.title ?? ""
         Task { [weak self] in
-            let short = await api.createEpisodeShareV2(rssFeedURL: rss, enclosureURL: enclosure) ?? url
+            let short = await api.createEpisodeShareV2(rssFeedURL: rss, enclosureURL: enclosure)
+                ?? fallbackURL
             guard let self, self.shareSpinner.isAnimating else { return }
             self.shareSpinner.stopAnimating()
             let activity = UIActivityViewController(

@@ -589,7 +589,7 @@ struct MomentsSyncControllerTests {
         #expect(try await database.momentRepository().momentsCursor(ownerScope: "uid-A") == 0)
     }
 
-    @Test("A→nil during page apply rejects the stale changes before any SQLite commit")
+    @Test("A→nil during page apply rejects the stale changes before any database commit")
     func pageApplyTransitionRejectsStaleChanges() async throws {
         let (database, directory) = try await makeDatabase()
         let auth = makeAuth(uid: "uid-A")
@@ -1231,6 +1231,84 @@ struct MomentsSyncControllerTests {
             return cursor == 8 && controller.status == .synced
         }
         #expect(SyncProtocol.count() >= 1)
+    }
+
+    @Test("Direct A -> B UID transition resets status immediately before the new account syncs")
+    func directAToBResetsStatusImmediately() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory,
+            debounceDelay: .milliseconds(20), retryDelay: .milliseconds(20)
+        )
+        defer {
+            auth.setCurrentUID(nil)
+            cleanup(database, directory)
+        }
+        SyncProtocol.reset { _ in MomentsSyncControllerTests.response(changes: [], nextCursor: 4) }
+        await controller.start()
+        try await waitUntil { controller.status == .synced }
+
+        // Direct A -> B: the old account's synced status must not linger.
+        auth.setCurrentUID("uid-B")
+        #expect(controller.status == .syncing)
+        try await waitUntil { controller.status == .synced }
+        try await waitUntil {
+            try await database.momentRepository().momentsCursor(ownerScope: "uid-B") == 4
+        }
+        #expect(SyncProtocol.records().allSatisfy { $0.token == "token-uid-B" || $0.token == "token-uid-A" })
+    }
+
+    @Test("Local mutation arriving during a sync invalidates the clean snapshot and never reports synced")
+    func localMutationInvalidatesSnapshot() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: nil)
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory,
+            debounceDelay: .milliseconds(20), retryDelay: .milliseconds(20)
+        )
+        defer {
+            auth.setCurrentUID(nil)
+            cleanup(database, directory)
+        }
+        SyncProtocol.reset { _ in MomentsSyncControllerTests.response(changes: [], nextCursor: 1) }
+        await controller.start()
+        #expect(controller.status == .signedOut)
+
+        // Sign in and add a local row while the initial sync request is gated.
+        auth.setCurrentUID("uid-A")
+        let gate = DispatchSemaphore(value: 0)
+        SyncProtocol.reset { _ in
+            MomentsSyncControllerTests.response(changes: [], nextCursor: 2).gated(gate)
+        }
+        try await waitUntil { SyncProtocol.count() == 1 }
+        let added = moment(quote: "Raced local", start: 3_000)
+        #expect(try await controller.repository.add(added, ownerScope: "uid-A") == .added)
+        // Subsequent requests (including the raced upload) answer normally.
+        SyncProtocol.reset { record in
+            let body = try? MomentsSyncControllerTests.requestBody(record)
+            let acks = (body?.upserts ?? []).map {
+                V2MomentAck(id: $0.id, status: .applied, serverSeq: 2)
+            }
+            return MomentsSyncControllerTests.response(
+                acks: acks, changes: [], nextCursor: 2
+            )
+        }
+        gate.signal()
+        try await waitUntil {
+            let rows = try await controller.repository.listActive(ownerScope: "uid-A")
+            return rows.contains { $0.id == added.canonicalID }
+        }
+        // The raced mutation forces another sync pass before synced can be true;
+        // once the upload ack clears it, both dirty and rejected are zero.
+        try await waitUntil {
+            let snapshot = try await controller.repository.syncSnapshot(ownerScope: "uid-A")
+            return snapshot.pendingCount == 0 && snapshot.rejectedCount == 0 && controller.status == .synced
+        }
+        let rejected = try await controller.repository.listRejected(ownerScope: "uid-A")
+        #expect(rejected.isEmpty)
     }
 
     private nonisolated func attemptsReach(_ box: LockedBox<Int>, _ value: Int) -> Bool {
@@ -2484,6 +2562,170 @@ struct MomentsSyncControllerTests {
         controller.requestSync()
         try await waitUntil { controller.status == .error }
         #expect(controller.status != .synced)
+    }
+
+    @Test("Tapping the partial sync pill opens rejected-Moment review instead of a no-op retry")
+    func partialPillOpensRejectedReview() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory,
+            debounceDelay: .milliseconds(20), retryDelay: .milliseconds(20)
+        )
+        defer {
+            auth.setCurrentUID(nil)
+            cleanup(database, directory)
+        }
+        let rejected = moment(quote: "Rejected line", start: 4_000)
+        #expect(try await controller.repository.add(rejected, ownerScope: "uid-A") == .added)
+        SyncProtocol.reset { record in
+            let body = try? MomentsSyncControllerTests.requestBody(record)
+            let acks = (body?.upserts ?? []).map {
+                V2MomentAck(id: $0.id, status: .rejected, serverSeq: 1)
+            }
+            return MomentsSyncControllerTests.response(acks: acks, changes: [], nextCursor: 1)
+        }
+        await controller.start()
+        try await waitUntil {
+            controller.status == .partial && controller.rejectedCount == 1
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: controller, directory: directory
+        )
+        let screen = MomentsViewController(
+            context: context,
+            database: database,
+            momentRepository: controller.repository,
+            momentWriteQueue: controller.writeQueue
+        )
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+        )
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = screen
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        screen.loadViewIfNeeded()
+        await screen.reloadMoments()
+        screen.view.layoutIfNeeded()
+
+        let pill = try #require(
+            Self.descendants(of: screen.view).compactMap { $0 as? UIButton }
+                .first { $0.accessibilityLabel == "Sync issue · Tap to retry" }
+        )
+        let requestsBefore = SyncProtocol.count()
+        pill.sendActions(for: .touchUpInside)
+        try await waitUntil { screen.presentedViewController is UIAlertController }
+        let alert = try #require(screen.presentedViewController as? UIAlertController)
+        #expect(alert.title == "Moments need attention")
+        let titles = alert.actions.compactMap(\.title)
+        #expect(titles.contains("Retry All"))
+        #expect(titles.contains { $0.hasPrefix("Edit “Rejected line”") })
+        #expect(SyncProtocol.count() == requestsBefore, "partial pill must review rejected Moments, not fire a no-op sync")
+        alert.dismiss(animated: false)
+    }
+
+    private static func descendants(of view: UIView) -> [UIView] {
+        view.subviews.flatMap { [$0] + descendants(of: $0) }
+    }
+
+    private struct RejectedAlertSetup {
+        let database: AppDatabase
+        let directory: URL
+        let auth: AuthController
+        let screen: MomentsViewController
+        let window: UIWindow
+        let alert: UIAlertController
+
+        @MainActor
+        func cleanUp() {
+            auth.setCurrentUID(nil)
+            window.isHidden = true
+            window.rootViewController = nil
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private func makeRejectedAlertSetup() async throws -> RejectedAlertSetup {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory,
+            debounceDelay: .milliseconds(20), retryDelay: .milliseconds(20)
+        )
+        let rejected = moment(quote: "Rejected alert quote ABCDEF", start: 4_000)
+        #expect(try await controller.repository.add(rejected, ownerScope: "uid-A") == .added)
+        SyncProtocol.reset { record in
+            let body = try? MomentsSyncControllerTests.requestBody(record)
+            let acks = (body?.upserts ?? []).map {
+                V2MomentAck(id: $0.id, status: .rejected, serverSeq: 1)
+            }
+            return MomentsSyncControllerTests.response(acks: acks, changes: [], nextCursor: 1)
+        }
+        await controller.start()
+        try await waitUntil {
+            controller.status == .partial && controller.rejectedCount == 1
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: controller, directory: directory
+        )
+        let screen = MomentsViewController(
+            context: context,
+            database: database,
+            momentRepository: controller.repository,
+            momentWriteQueue: controller.writeQueue
+        )
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+        )
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = screen
+        window.isHidden = false
+        screen.loadViewIfNeeded()
+        await screen.reloadMoments()
+        screen.view.layoutIfNeeded()
+        let pill = try #require(
+            Self.descendants(of: screen.view).compactMap { $0 as? UIButton }
+                .first { $0.accessibilityLabel == "Sync issue · Tap to retry" }
+        )
+        pill.sendActions(for: .touchUpInside)
+        try await waitUntil { screen.presentedViewController is UIAlertController }
+        let alert = try #require(screen.presentedViewController as? UIAlertController)
+        return RejectedAlertSetup(
+            database: database, directory: directory, auth: auth,
+            screen: screen, window: window, alert: alert
+        )
+    }
+
+    @Test("Rejected-Moments review alert dismisses on A -> B")
+    func rejectedAlertDismissedOnAToB() async throws {
+        let setup = try await makeRejectedAlertSetup()
+        defer { setup.cleanUp() }
+        #expect(setup.alert.title == "Moments need attention")
+        setup.auth.setCurrentUID("uid-B")
+        try await waitUntil { setup.screen.presentedViewController == nil }
+        try await waitUntil { setup.alert.view.window == nil }
+        #expect(setup.screen.presentedViewController == nil)
+    }
+
+    @Test("Rejected-Moments review alert dismisses on A -> signed out")
+    func rejectedAlertDismissedOnAToNil() async throws {
+        let setup = try await makeRejectedAlertSetup()
+        defer { setup.cleanUp() }
+        setup.auth.setCurrentUID(nil)
+        try await waitUntil { setup.screen.presentedViewController == nil }
+        try await waitUntil { setup.alert.view.window == nil }
+        #expect(setup.screen.presentedViewController == nil)
     }
 
     // MARK: - UIContext fixture

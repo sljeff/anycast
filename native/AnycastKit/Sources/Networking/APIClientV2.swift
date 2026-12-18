@@ -1055,7 +1055,50 @@ extension APIClient {
             )
         }
 
-        let first = try await client.send(makeRequest(token: token), maxAttempts: maxAttempts)
+        let provider = pinnedTokenProvider
+        let expectedUIDValue = expectedUID
+        let expectedGenerationValue = expectedGeneration
+        let first = try await client.send(
+            makeRequest(token: token),
+            maxAttempts: maxAttempts,
+            prepareAttempt: { attempt in
+                if attempt == 1 {
+                    return HTTPClient.Request(
+                        url: url,
+                        method: method,
+                        headers: {
+                            var headers = extraHeaders
+                            headers["Authorization"] = "Bearer \(token)"
+                            if body != nil { headers["Content-Type"] = "application/json" }
+                            return headers
+                        }(),
+                        body: body,
+                        timeout: timeout
+                    )
+                }
+                try Task.checkCancellation()
+                // Re-validate the immutable (UID, authGeneration) pin before
+                // every transport retry; a sign-out or A→B→A switch during
+                // backoff aborts instead of resending a stale request.
+                guard let retryToken = try await provider(
+                    expectedUIDValue, expectedGenerationValue, false
+                ), !retryToken.isEmpty else {
+                    throw APIError.uidMismatch
+                }
+                return HTTPClient.Request(
+                    url: url,
+                    method: method,
+                    headers: {
+                        var headers = extraHeaders
+                        headers["Authorization"] = "Bearer \(retryToken)"
+                        if body != nil { headers["Content-Type"] = "application/json" }
+                        return headers
+                    }(),
+                    body: body,
+                    timeout: timeout
+                )
+            }
+        )
         if first.status == 401 {
             let refreshed: String?
             do {
@@ -1141,7 +1184,8 @@ extension APIClient {
     /// failure (transport, non-2xx, malformed body, unusable `url`) → nil so
     /// callers degrade to `ShareURL.channel(...)`.
     public func createChannelShareV2(rssFeedURL: String) async -> URL? {
-        await createShareV2([
+        guard SharePrivacyFilter.isPublicShareableURL(rssFeedURL) else { return nil }
+        return await createShareV2([
             "type": "channel",
             "rss_feed_url": rssFeedURL,
         ])
@@ -1150,12 +1194,30 @@ extension APIClient {
     /// POST /api/v2/shares — resolves the canonical short link for an episode.
     /// Same transport contract as `createChannelShareV2(rssFeedURL:)`; nil
     /// degrades to `ShareURL.player(...)`.
-    public func createEpisodeShareV2(rssFeedURL: String, enclosureURL: String) async -> URL? {
-        await createShareV2([
+    ///
+    /// `startSeconds` is the canonical transcript-coordinate start offset;
+    /// `start_s` is emitted only when it falls within `1...86400`. Passing
+    /// `nil` preserves every existing two-argument caller and omits `start_s`.
+    public func createEpisodeShareV2(
+        rssFeedURL: String,
+        enclosureURL: String,
+        startSeconds: Int? = nil
+    ) async -> URL? {
+        // Centralized privacy gate: every caller (including legacy two-argument
+        // callers) must skip public short-link creation for private or
+        // tokenized feeds and otherwise fall back to `https://anycast.website`.
+        guard SharePrivacyFilter.allowsPublicShare(
+            rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
+        ) else { return nil }
+        var payload: [String: Any] = [
             "type": "episode",
             "rss_feed_url": rssFeedURL,
             "enclosure_url": enclosureURL,
-        ])
+        ]
+        if let startSeconds, (1...86400).contains(startSeconds) {
+            payload["start_s"] = startSeconds
+        }
+        return await createShareV2(payload)
     }
 
     private func createShareV2(_ payload: [String: Any]) async -> URL? {
@@ -1176,14 +1238,14 @@ extension APIClient {
     }
 
     /// The server-supplied short link, accepted only as an absolute http(s)
-    /// URL with a host; anything else is a failed share.
+    /// URL on an approved Anycast public share host; anything else is a failed
+    /// share so callers use the generic `https://anycast.website` fallback.
     private static func validShareURL(_ raw: String?) -> URL? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host, !host.isEmpty
+              SharePrivacyFilter.isApprovedPublicShareDestination(trimmed),
+              let url = URL(string: trimmed)
         else { return nil }
         return url
     }

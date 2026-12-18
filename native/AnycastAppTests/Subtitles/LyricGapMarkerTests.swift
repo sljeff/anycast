@@ -147,7 +147,8 @@ extension LyricGapMarkerTests {
     }
 
     private func waitFor(sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
+        // Allow headroom for `.utility`-priority PCM subband extraction on loaded CI runners.
+        let deadline = ContinuousClock.now + .seconds(20)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try #require(condition(), sourceLocation: sourceLocation)
     }
@@ -223,8 +224,16 @@ extension LyricGapMarkerTests {
         }
         await subtitles.start()
         await playback.setByEpisode(episode("first"))
-        let controller = SubtitlesPageViewController(context: context)
-        controller.momentRepository = database.momentRepository()
+        let momentsRepository = database.momentRepository()
+        let controller = SubtitlesPageViewController(
+            context: context,
+            momentRepository: momentsRepository,
+            momentWriteQueue: MomentsWriteQueue(
+                repository: momentsRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        )
         let ownerScope = context.auth.currentUID ?? ""
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)

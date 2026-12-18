@@ -132,6 +132,7 @@ final class SettingsViewController: UIViewController {
     /// read when the sheet loads.
     private var subscriptionCount = 0
     private var cachedBytes: Int64 = 0
+    private var listeningStatisticsEnabled = true
 
     init(context: UIContext) {
         self.context = context
@@ -295,6 +296,11 @@ final class SettingsViewController: UIViewController {
             self?.configureIdentityCell(cell, for: row)
         }
 
+        let toggleRegistration = UICollectionView.CellRegistration<SettingsToggleRowCell, SettingsPageModel.Row> {
+            [weak self] cell, _, row in
+            self?.configureToggleCell(cell, for: row)
+        }
+
         let headerRegistration = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
             elementKind: UICollectionView.elementKindSectionHeader
         ) { [weak self] header, _, indexPath in
@@ -332,6 +338,10 @@ final class SettingsViewController: UIViewController {
                 return collectionView.dequeueConfiguredReusableCell(
                     using: stepperRegistration, for: indexPath, item: row
                 )
+            case .listeningStatistics:
+                return collectionView.dequeueConfiguredReusableCell(
+                    using: toggleRegistration, for: indexPath, item: row
+                )
             default:
                 return collectionView.dequeueConfiguredReusableCell(
                     using: rowRegistration, for: indexPath, item: row
@@ -348,6 +358,7 @@ final class SettingsViewController: UIViewController {
         applySnapshot()
         reloadKeptCounts()
         reloadShowsAndCache()
+        reloadListeningStatistics()
     }
 
     /// Followed shows and cached audio bytes: what Export and Clear can act on.
@@ -375,6 +386,71 @@ final class SettingsViewController: UIViewController {
                 keptCounts[.maxHistoryEpisodes] = count
             }
             updateKeepFooter()
+        }
+    }
+
+    /// Statistics opt-in: controller state when present, otherwise persisted
+    /// repository flag directly.
+    private func reloadListeningStatistics() {
+        if let sync = context.listeningSync {
+            listeningStatisticsEnabled = sync.statisticsEnabled
+            reconfigureVisible()
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if let enabled = try? await context.database.listeningSessionRepository().isStatisticsEnabled() {
+                listeningStatisticsEnabled = enabled
+                reconfigureVisible()
+            }
+        }
+    }
+
+    private func configureToggleCell(_ cell: SettingsToggleRowCell, for row: SettingsPageModel.Row) {
+        guard row == .listeningStatistics else { return }
+        cell.configure(
+            title: SettingsPageModel.title(for: row),
+            isOn: listeningStatisticsEnabled
+        ) { [weak self] isOn in
+            self?.setListeningStatisticsEnabled(isOn)
+        }
+        cell.accessibilityIdentifier = SettingsPageModel.identifier(for: row)
+        cell.accessibilityHint = SettingsPageModel.accessibilityHint(for: row)
+    }
+
+    private func setListeningStatisticsEnabled(_ enabled: Bool) {
+        let previous = listeningStatisticsEnabled
+        listeningStatisticsEnabled = enabled
+        reconfigureVisible()
+        Task { [weak self] in
+            guard let self else { return }
+            let succeeded: Bool
+            if let sync = context.listeningSync {
+                succeeded = await sync.setStatisticsEnabled(enabled)
+                listeningStatisticsEnabled = sync.statisticsEnabled
+            } else {
+                do {
+                    try await context.database.listeningSessionRepository()
+                        .setStatisticsEnabled(enabled)
+                    succeeded = true
+                    listeningStatisticsEnabled = enabled
+                } catch {
+                    succeeded = false
+                    listeningStatisticsEnabled = previous
+                }
+            }
+            if !succeeded {
+                listeningStatisticsEnabled = context.listeningSync?.statisticsEnabled ?? previous
+            }
+            guard self.viewIfLoaded?.window != nil else { return }
+            self.reconfigureVisible()
+            if !succeeded, let window = self.view.window {
+                ToastPresenter.shared.show(
+                    SettingsPageModel.listeningStatisticsFailure,
+                    in: window,
+                    duration: 3
+                )
+            }
         }
     }
 
@@ -489,7 +565,8 @@ final class SettingsViewController: UIViewController {
 
     private func configure(_ cell: SettingsRowCell, for row: SettingsPageModel.Row) {
         let opensSomething: Set<SettingsPageModel.Row> = [
-            .targetLanguage, .country, .importSubscriptions, .exportSubscriptions, .contactEmail,
+            .listening, .targetLanguage, .country, .importSubscriptions, .exportSubscriptions,
+            .contactEmail,
         ]
         let opensExternally = row == .privacyPolicy || row == .termsOfUse
         var value = SettingsPageModel.value(for: row, settings: settings)
@@ -639,6 +716,12 @@ final class SettingsViewController: UIViewController {
         reconfigureVisible()
     }
 
+    private func presentListening() {
+        let controller = ListeningViewController(context: context, database: context.database)
+        controller.modalPresentationStyle = .fullScreen
+        present(controller, animated: true)
+    }
+
     private func presentAccount() {
         if accountInfo.snapshot.signedIn {
             let membership = MembershipViewController(
@@ -692,6 +775,48 @@ final class SettingsViewController: UIViewController {
     /// Confirm, then remove the cached audio files. The episode playing now
     /// (and any download still running) stays; everything else downloads
     /// again when played.
+    /// Confirm, then remove listening history locally and (when signed in)
+    /// from the synced account after the server confirms the clear.
+    private func confirmClearListeningData() {
+        let alert = UIAlertController(
+            title: SettingsPageModel.clearListeningDataAlertTitle,
+            message: SettingsPageModel.clearListeningDataMessage,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
+            self?.clearListeningData()
+        })
+        present(alert, animated: true)
+    }
+
+    private func clearListeningData() {
+        Task { [weak self] in
+            guard let self else { return }
+            let succeeded: Bool
+            if let sync = context.listeningSync {
+                succeeded = await sync.clearListeningData()
+            } else {
+                let scope = context.auth.currentUID ?? ""
+                let repository = context.database.listeningSessionRepository()
+                do {
+                    _ = try await repository.purgeForClear(
+                        ownerScope: scope, newClearGeneration: 0, cursor: 0
+                    )
+                    succeeded = true
+                } catch {
+                    succeeded = false
+                }
+            }
+            guard !succeeded, let window = view.window else { return }
+            ToastPresenter.shared.show(
+                SettingsPageModel.clearListeningDataFailure,
+                in: window,
+                duration: 3
+            )
+        }
+    }
+
     private func confirmClearCache() {
         let bytes = cachedBytes
         let alert = UIAlertController(
@@ -811,7 +936,7 @@ extension SettingsViewController: UICollectionViewDelegate {
     /// Stepper rows: their controls own the taps.
     private func isInteractive(_ row: SettingsPageModel.Row) -> Bool {
         switch row {
-        case .cacheLimit, .maxFeedEpisodes, .maxHistoryEpisodes: return false
+        case .cacheLimit, .maxFeedEpisodes, .maxHistoryEpisodes, .listeningStatistics: return false
         case .exportSubscriptions, .clearCache: return isEnabled(row)
         default: return true
         }
@@ -837,6 +962,9 @@ extension SettingsViewController: UICollectionViewDelegate {
         case .exportSubscriptions:
             presentExport(from: collectionView.cellForItem(at: indexPath) ?? collectionView)
         case .clearCache: confirmClearCache()
+        case .listening: presentListening()
+        case .listeningStatistics: break
+        case .clearListeningData: confirmClearListeningData()
         case .cacheLimit, .maxFeedEpisodes, .maxHistoryEpisodes: break
         case .contactEmail: openFeedbackMail()
         case .privacyPolicy: presentSafari(SettingsPageModel.privacyPolicyURL)

@@ -17,6 +17,7 @@ struct LibrarySheetTests {
         let context: UIContext
         let database: AppDatabase
         let momentRepository: MomentRepository
+        let momentWriteQueue: MomentsWriteQueue
         let ownerScope: String
         let directory: URL
         let window: UIWindow
@@ -43,7 +44,7 @@ struct LibrarySheetTests {
             .appendingPathComponent("library-sheet-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let database = try await AppDatabase.openAt(
-            directory.appendingPathComponent("db.sqlite"), localeIdentifier: "en_US"
+            directory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
         )
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for index in 1...max(history, 1) where index <= history {
@@ -86,6 +87,11 @@ struct LibrarySheetTests {
         window.isHidden = false
         return Fixture(
             context: context, database: database, momentRepository: repository,
+            momentWriteQueue: MomentsWriteQueue(
+                repository: repository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            ),
             ownerScope: ownerScope, directory: directory, window: window, appKeyWindow: appKey
         )
     }
@@ -367,8 +373,11 @@ struct LibrarySheetTests {
     func keptLineMark() async throws {
         guard let fixture = try await Self.makeFixture(moments: false, history: 0) else { return }
         defer { fixture.cleanUp() }
-        let page = SubtitlesPageViewController(context: fixture.context)
-        page.momentRepository = fixture.momentRepository
+        let page = SubtitlesPageViewController(
+            context: fixture.context,
+            momentRepository: fixture.momentRepository,
+            momentWriteQueue: fixture.momentWriteQueue
+        )
         page.loadViewIfNeeded()
         page.activateDemoDocument()
         // The player page is drawn on the always-dark player backdrop.

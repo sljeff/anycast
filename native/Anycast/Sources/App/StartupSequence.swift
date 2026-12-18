@@ -32,6 +32,7 @@ final class StartupSequence {
     private(set) var settings: AppSettings?
     private(set) var playerPointer: PlayerPointer?
     private(set) var momentsSync: MomentsSyncController?
+    private(set) var listeningSync: ListeningSyncController?
     private(set) var momentsImportGate: MomentsImportGate?
     private(set) var momentsRecovery: LegacyMomentsRecovery?
     private(set) var momentsImportError: String?
@@ -163,6 +164,29 @@ final class StartupSequence {
                 )
             }
             self.momentsSync = momentsSync
+
+            let listeningSync = ListeningSyncController(
+                database: database,
+                api: APIClient(
+                    host: AppConfiguration.apiHost,
+                    v2Host: AppConfiguration.v2APIHost,
+                    client: HTTPClient(),
+                    tokenProvider: {
+                        try await AuthController.currentToken(forcingRefresh: false)
+                    },
+                    forceRefreshTokenProvider: {
+                        try await AuthController.currentToken(forcingRefresh: true)
+                    },
+                    pinnedTokenProvider: auth.makePinnedTokenProvider(),
+                    pinnedGenerationProvider: { authSnapshot.current().generation }
+                ),
+                auth: auth
+            )
+            momentsSync.onConfirmedAccountDeletion = { [weak listeningSync] uid in
+                try await listeningSync?.purgeForConfirmedAccountDeletion(uid: uid)
+            }
+            self.listeningSync = listeningSync
+            await listeningSync.start()
             await momentsSync.start()
 
             // 4. Settings load completes before anything timer-shaped exists.
