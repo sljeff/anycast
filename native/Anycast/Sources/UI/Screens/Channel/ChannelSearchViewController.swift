@@ -13,6 +13,7 @@ final class ChannelSearchViewController: UIViewController {
     private var query: String
     private let searchField = UITextField()
     private var viewModel: ChannelViewModel?
+    private var searchLoadTask: Task<Void, Never>?
 
     private let collectionView: ListActionCollectionView
     private let playerBar: PlayerBarView
@@ -53,6 +54,13 @@ final class ChannelSearchViewController: UIViewController {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    deinit {
+        searchLoadTask?.cancel()
+        if let viewModel {
+            MainActor.assumeIsolated { viewModel.endSearch() }
+        }
+    }
 
     private var configuredRSSFeedURL: String?
 
@@ -115,6 +123,9 @@ final class ChannelSearchViewController: UIViewController {
                 _ = viewModel.episodes
                 _ = viewModel.isLoading
                 _ = viewModel.isReversed
+                _ = viewModel.isLoadingMore
+                _ = viewModel.searchResultsActive
+                _ = viewModel.searchResultEpisodes
             },
             onChange: { [weak self] in self?.render() }
         )
@@ -131,6 +142,17 @@ final class ChannelSearchViewController: UIViewController {
         // player bar. Draw once here; the loops keep it live afterwards.
         render()
         renderPlayerBar()
+        startSearchLoad()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        endSearchPresentation()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        endSearchPresentation()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -138,6 +160,25 @@ final class ChannelSearchViewController: UIViewController {
         binder?.refreshPlaylistMembership()
         // Opened without a query: go straight to typing.
         if query.isEmpty { searchField.becomeFirstResponder() }
+        startSearchLoad()
+    }
+
+    /// Search display state is owned by this screen; the shared Channel
+    /// view model keeps only its background fill task separate. Releasing
+    /// the display state lets Oldest/Newest page loading resume immediately
+    /// when the screen closes.
+    private func startSearchLoad() {
+        guard let viewModel else { return }
+        if let searchLoadTask, !searchLoadTask.isCancelled { return }
+        searchLoadTask = Task { [weak viewModel] in
+            await viewModel?.loadAllNewestForSearch()
+        }
+    }
+
+    private func endSearchPresentation() {
+        searchLoadTask?.cancel()
+        searchLoadTask = nil
+        viewModel?.endSearch()
     }
 
     private func buildViewHierarchy() {
@@ -247,7 +288,7 @@ final class ChannelSearchViewController: UIViewController {
 
     private var filteredEpisodes: [FeedEpisodeRow] {
         guard let viewModel else { return [] }
-        return ChannelSearchFilter.apply(query, to: viewModel.showEpisodes)
+        return ChannelSearchFilter.apply(query, to: viewModel.searchEpisodes)
     }
 
     override func viewDidLayoutSubviews() {

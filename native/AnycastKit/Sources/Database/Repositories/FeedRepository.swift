@@ -421,3 +421,177 @@ private func cursorMatches(
         return current == expected
     }
 }
+
+// MARK: - Feed pool follow / OPML import (atomic multi-row writes)
+
+public struct FeedImportApplyResult: Equatable, Sendable {
+    /// Only subscriptions actually created by this transaction. An already
+    /// followed rssFeedUrl is skipped without touching its data or cursor.
+    public var subscriptions: [SubscriptionRow]
+    /// Number of newly followed entries that carried a first episode.
+    public var addedEpisodeCount: Int
+    /// True when the pinned account session changed before or during the
+    /// transaction; the transaction rolled back and wrote nothing.
+    public var abortedByAuth: Bool
+
+    public init(
+        subscriptions: [SubscriptionRow] = [],
+        addedEpisodeCount: Int = 0,
+        abortedByAuth: Bool = false
+    ) {
+        self.subscriptions = subscriptions
+        self.addedEpisodeCount = addedEpisodeCount
+        self.abortedByAuth = abortedByAuth
+    }
+}
+
+extension FeedRepository {
+
+    /// Follows one show in a single write transaction: optional newest
+    /// episode, subscription, and optional server sync state (shared feed
+    /// pool entries only). If the rssFeedUrl is already subscribed, the
+    /// existing subscription, lastUpdated and sync cursor are left untouched.
+    /// New subscriptions drop any seed row id so SQLite cannot reuse an
+    /// unrelated id; direct follows also remove an orphan cursor for the URL.
+    @discardableResult
+    @concurrent
+    public func applyFollow(
+        subscription: SubscriptionRow,
+        newestEpisode: FeedEpisodeRow?,
+        syncState: FeedSyncStateRow? = nil,
+        authGuard: (@Sendable () -> Bool)? = nil
+    ) async throws -> Bool {
+        let lifecycle = database.subscriptionLifecycle
+        do {
+            return try await database.queue.write { db in
+                guard authGuard?() ?? true else { return false }
+                guard let url = subscription.rssFeedUrl, !url.isEmpty else {
+                    return false
+                }
+                let alreadySubscribed = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM subscription WHERE rssFeedUrl = ?)",
+                    arguments: [url]
+                ) ?? false
+                if alreadySubscribed { return false }
+
+                var insertedLatest = false
+                if var newestEpisode {
+                    if let enclosure = newestEpisode.enclosureUrl, !enclosure.isEmpty {
+                        let already = try Bool.fetchOne(
+                            db,
+                            sql: "SELECT EXISTS(SELECT 1 FROM feedEpisode WHERE rssFeedUrl = ? AND enclosureUrl = ?)",
+                            arguments: [url, enclosure]
+                        ) ?? false
+                        insertedLatest = !already
+                    } else {
+                        insertedLatest = true
+                    }
+                    newestEpisode.id = nil
+                    try newestEpisode.insert(db, onConflict: .replace)
+                }
+                var newSubscription = subscription
+                newSubscription.id = nil
+                let displacedURLs = try displacedSyncStateURLs(for: newSubscription, in: db)
+                try newSubscription.insert(db, onConflict: .replace)
+                lifecycle.invalidate(url)
+                lifecycle.invalidate(displacedURLs)
+                if !displacedURLs.isEmpty {
+                    try FeedSyncStateRepository.delete(rssFeedURLs: displacedURLs, in: db)
+                }
+                if let syncState {
+                    try FeedSyncStateRepository.upsert(syncState, in: db)
+                } else {
+                    try FeedSyncStateRepository.delete(rssFeedURLs: [url], in: db)
+                }
+                guard authGuard?() ?? true else {
+                    throw FeedSyncTransactionAbort.staleAuthSession
+                }
+                return insertedLatest
+            }
+        } catch is FeedSyncTransactionAbort {
+            return false
+        }
+    }
+
+    /// Applies one OPML import batch in a single write transaction: every
+    /// newly followed show's first episode, subscription and (for shared-pool
+    /// entries) sync state commits together or rolls back together. Entries
+    /// whose rssFeedUrl is already subscribed are skipped entirely, preserving
+    /// existing lastUpdated and sync cursors. Direct entries carry no feed
+    /// id/cursor and remove any orphan cursor for their own URL.
+    @discardableResult
+    @concurrent
+    public func applyImport(
+        _ imported: [PodcastImportData],
+        nowEpochMilliseconds: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded()),
+        authGuard: (@Sendable () -> Bool)? = nil
+    ) async throws -> FeedImportApplyResult {
+        let lifecycle = database.subscriptionLifecycle
+        do {
+            return try await database.queue.write { db in
+                guard authGuard?() ?? true else {
+                    return FeedImportApplyResult(abortedByAuth: true)
+                }
+                var result = FeedImportApplyResult()
+                for item in imported {
+                    guard authGuard?() ?? true else {
+                        throw FeedSyncTransactionAbort.staleAuthSession
+                    }
+                    let subscription = item.subscription
+                    if let url = subscription.rssFeedUrl, !url.isEmpty {
+                        let alreadySubscribed = try Bool.fetchOne(
+                            db,
+                            sql: "SELECT EXISTS(SELECT 1 FROM subscription WHERE rssFeedUrl = ?)",
+                            arguments: [url]
+                        ) ?? false
+                        if alreadySubscribed { continue }
+                    }
+                    for var episode in item.feedEpisodes {
+                        episode.id = nil
+                        try episode.insert(db, onConflict: .replace)
+                    }
+                    var newSubscription = subscription
+                    newSubscription.id = nil
+                    let displacedURLs = try displacedSyncStateURLs(for: newSubscription, in: db)
+                    try newSubscription.insert(db, onConflict: .replace)
+                    if let url = subscription.rssFeedUrl, !url.isEmpty {
+                        lifecycle.invalidate(url)
+                    }
+                    lifecycle.invalidate(displacedURLs)
+                    if !displacedURLs.isEmpty {
+                        try FeedSyncStateRepository.delete(rssFeedURLs: displacedURLs, in: db)
+                    }
+                    if let url = subscription.rssFeedUrl, !url.isEmpty {
+                        if let feedId = item.feedId, !feedId.isEmpty,
+                           let cursor = item.syncCursor, !cursor.isEmpty {
+                            try FeedSyncStateRepository.upsert(
+                                FeedSyncStateRow(
+                                    rssFeedUrl: url,
+                                    feedId: feedId,
+                                    syncCursor: cursor,
+                                    syncedAt: nowEpochMilliseconds
+                                ),
+                                in: db
+                            )
+                        } else {
+                            // A direct-source import must not leave an orphan
+                            // cursor behind for the newly followed URL.
+                            try FeedSyncStateRepository.delete(rssFeedURLs: [url], in: db)
+                        }
+                    }
+                    result.subscriptions.append(newSubscription)
+                    if !item.feedEpisodes.isEmpty {
+                        result.addedEpisodeCount += 1
+                    }
+                }
+                guard authGuard?() ?? true else {
+                    throw FeedSyncTransactionAbort.staleAuthSession
+                }
+                return result
+            }
+        } catch is FeedSyncTransactionAbort {
+            return FeedImportApplyResult(abortedByAuth: true)
+        }
+    }
+}

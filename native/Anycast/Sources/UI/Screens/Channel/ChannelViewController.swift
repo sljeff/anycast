@@ -63,7 +63,9 @@ final class ChannelViewController: UIViewController {
     private var descriptionTransition = 0
     private let htmlRenderer = HTMLContentRenderer()
     private let skeletonDelay = LoadingDelay()
+    private let loadMoreSkeletonDelay = LoadingDelay()
     static let skeletonRowCount = 6
+    private static let loadMoreSkeletonIndex = 9_999
     private let modelObservation = ObservationLoop()
     private let playbackObservation = ObservationLoop()
     /// A share presentation is in flight until its activity controller finishes.
@@ -140,6 +142,7 @@ final class ChannelViewController: UIViewController {
             _ = model.fetchFailed
             _ = model.subscribed
             _ = model.subscriptionChecked
+            _ = model.isLoadingMore
         }, onChange: { [weak self] in self?.render() })
         playbackObservation.track(read: { [weak self] in
             _ = self?.context.playback.currentEpisodeContent
@@ -326,7 +329,7 @@ final class ChannelViewController: UIViewController {
 
     /// The newest episode is in progress by the same rule the card meter uses.
     private var latestResumes: Bool {
-        guard let first = viewModel?.episodes.first, let binder else { return false }
+        guard let first = viewModel?.latestEpisode, let binder else { return false }
         return binder.showMeta(for: first).progress != nil
     }
 
@@ -364,7 +367,7 @@ final class ChannelViewController: UIViewController {
         var snapshot = NSDiffableDataSourceSnapshot<Int, Item>()
         snapshot.appendSections([0, 1])
         snapshot.appendItems([.header, .tools], toSection: 0)
-        let episodes = viewModel?.episodes ?? []
+        let episodes = viewModel?.showEpisodes ?? []
         let factURLs = episodes.compactMap(\.enclosureUrl)
         if factURLs != factsURLs {
             factsURLs = factURLs
@@ -387,9 +390,17 @@ final class ChannelViewController: UIViewController {
             }
             rows.append((id, episode))
         }
-        if viewModel?.isReversed == true { rows.reverse() }
         if !rows.isEmpty {
             snapshot.appendItems(rows.map { .episode($0.0) }, toSection: 1)
+            if viewModel?.isLoadingMore == true {
+                if loadMoreSkeletonDelay.update(isLoading: true, onDue: { [weak self] in
+                    self?.render()
+                }) {
+                    snapshot.appendItems([.state(.skeleton(Self.loadMoreSkeletonIndex))], toSection: 1)
+                }
+            } else {
+                loadMoreSkeletonDelay.cancel()
+            }
         } else {
             let states: [StateKind]
             if let model = viewModel {
@@ -697,7 +708,7 @@ final class ChannelViewController: UIViewController {
     /// Play episodes[0] — the un-reversed first episode; guarded against
     /// the empty list (the Dart `episodes[0]` crash, K4 family).
     fileprivate func latestEpisodeTapped() {
-        guard let viewModel, !viewModel.isLoading, let first = viewModel.episodes.first else { return }
+        guard let viewModel, !viewModel.isLoading, let first = viewModel.latestEpisode else { return }
         Task { [weak binder] in
             guard let row = await binder?.addToTop(first) else { return }
             await self.context.playback.playByEpisode(row)
@@ -758,7 +769,24 @@ extension ChannelViewController: UICollectionViewDelegate {
         if cell is ChannelHeaderCell { compactBar.headerIsVisible = false }
     }
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) { updateCompactBar() }
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateCompactBar()
+        guard let model = viewModel,
+              !model.isLoading,
+              !model.isLoadingMore
+        else { return }
+        let top = -scrollView.adjustedContentInset.top
+        let hasScrolled = scrollView.contentOffset.y > top + 1
+        guard scrollView.contentSize.height > scrollView.bounds.height || hasScrolled else {
+            return
+        }
+        let remaining = scrollView.contentSize.height
+            - scrollView.contentOffset.y
+            - scrollView.bounds.height
+        if remaining < 300 {
+            Task { await model.loadMoreIfNeeded() }
+        }
+    }
 }
 
 // MARK: - Subscribe toggle presentation

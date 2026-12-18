@@ -224,7 +224,13 @@ final class ChannelViewModel {
     /// capsule can render before the network fetch finishes (it used to
     /// spin through the whole feed load).
     private(set) var subscriptionChecked = false
-    var isReversed = false
+    private(set) var isLoadingMore = false
+    var isReversed = false {
+        didSet {
+            guard oldValue != isReversed else { return }
+            orderDidChange()
+        }
+    }
 
     /// The share short link, fetched once per session entry in the
     /// background so Share can present at once. nil until (unless) it
@@ -235,19 +241,137 @@ final class ChannelViewModel {
     private let fetcher: RSSFetcher
     private let subscriptions: SubscriptionRepository
     private let feeds: FeedRepository
+    private let api: APIClient?
+    private let auth: AuthController?
+    private let featureFlags: FeatureFlags
+    private let contextID: ObjectIdentifier?
+    private let nowEpochMilliseconds: () -> Int64
+
+    @ObservationIgnored private var didPrepare = false
+    @ObservationIgnored private var poolActive = false
+    @ObservationIgnored private var poolChannel: FeedSyncChannel?
+    @ObservationIgnored private var poolFeedId: String?
+    @ObservationIgnored private var poolIdentityMode: FeedSyncIdentityMode?
+    @ObservationIgnored private var poolSyncCursor: String?
+    @ObservationIgnored private var poolHistoryComplete = true
+    @ObservationIgnored private var poolNewestEpisode: FeedEpisodeRow?
+    @ObservationIgnored private var poolSubscription: SubscriptionRow?
+    @ObservationIgnored private var newestEpisodes: [FeedEpisodeRow] = []
+    @ObservationIgnored private var newestNextCursor: String?
+    @ObservationIgnored private var oldestEpisodes: [FeedEpisodeRow] = []
+    @ObservationIgnored private var oldestNextCursor: String?
+    @ObservationIgnored private var oldestLoaded = false
+    @ObservationIgnored private var seenNewestCursors: Set<String> = []
+    @ObservationIgnored private var seenOldestCursors: Set<String> = []
+    @ObservationIgnored private var allEpisodesComplete = false
+    @ObservationIgnored private var completeNewestEpisodes: [FeedEpisodeRow] = []
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private var pageFetchInFlight = false
+    @ObservationIgnored private var oldestFetchInFlight = false
+    @ObservationIgnored private var historyFallbackStarted = false
+    @ObservationIgnored private var historyFallbackTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSessionPin: FeedPoolSessionPin?
+    @ObservationIgnored private var sessionInvalidated = false
+    @ObservationIgnored private let sessionInvalidation = FeedPoolSessionInvalidation()
+    @ObservationIgnored private var initialLoadInProgress = false
+    @ObservationIgnored private var loadAttemptToken: UInt64 = 0
+    @ObservationIgnored private var initialLoadWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var activePageRequests: [UUID: Task<FeedPoolEpisodesResponse, Error>] = [:]
+    @ObservationIgnored private var activePreviewRequests: [UUID: Task<FeedPoolPreviewResponse, Error>] = [:]
+    @ObservationIgnored private var activeDirectRequests: [UUID: Task<[PodcastImportData], Never>] = [:]
+    @ObservationIgnored private var subscribeInFlight: Task<Bool, Never>?
+    @ObservationIgnored private var subscribeToken: UUID?
+    private struct TrustedPoolPreview {
+        let feedId: String
+        let syncCursor: String
+        let newestEpisode: FeedEpisodeRow?
+    }
+    @ObservationIgnored private var directFallbackInFlight = false
+    @ObservationIgnored private var directFallbackToken: UInt64 = 0
+    @ObservationIgnored private var directFallbackFailed = false
+    @ObservationIgnored private var directFallbackWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var directFallbackTask: Task<Void, Never>?
+    @ObservationIgnored private var fallbackTrustedPreview: TrustedPoolPreview?
+    @ObservationIgnored private var searchFillGeneration: UInt64 = 0
+
+    /// Search results while the in-channel search is loading newest pages.
+    /// Kept independent from the channel's Oldest/Newest display order so an
+    /// Oldest page can never overwrite the search list.
+    private(set) var searchResultsActive = false
+    private(set) var searchResultEpisodes: [FeedEpisodeRow] = []
 
     init(
         rssFeedURL: String,
         seed: SubscriptionRow,
         fetcher: RSSFetcher,
         subscriptions: SubscriptionRepository,
-        feeds: FeedRepository
+        feeds: FeedRepository,
+        api: APIClient? = nil,
+        auth: AuthController? = nil,
+        featureFlags: FeatureFlags = FeatureFlags(),
+        contextID: ObjectIdentifier? = nil,
+        nowEpochMilliseconds: @escaping () -> Int64 = {
+            Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+        }
     ) {
         self.rssFeedURL = rssFeedURL
         self.channel = seed
         self.fetcher = fetcher
         self.subscriptions = subscriptions
         self.feeds = feeds
+        self.api = api
+        self.auth = auth
+        self.featureFlags = featureFlags
+        self.contextID = contextID
+        self.nowEpochMilliseconds = nowEpochMilliseconds
+    }
+
+    convenience init(
+        context: UIContext,
+        rssFeedURL: String,
+        seed: SubscriptionRow? = nil,
+        fetcher: RSSFetcher? = nil
+    ) {
+        self.init(
+            rssFeedURL: rssFeedURL,
+            seed: seed ?? SubscriptionRow(rssFeedUrl: rssFeedURL),
+            fetcher: fetcher ?? RSSFetcher(
+                client: context.api.client,
+                userAgent: AppConfiguration.rssUserAgent
+            ),
+            subscriptions: context.database.subscriptionRepository(),
+            feeds: context.database.feedRepository(),
+            api: context.api,
+            auth: context.auth,
+            featureFlags: context.feedSync.featureFlags,
+            contextID: ObjectIdentifier(context)
+        )
+    }
+
+    convenience init(
+        rssFeedURL: String,
+        seed: SubscriptionRow,
+        fetcher: RSSFetcher,
+        subscriptions: SubscriptionRepository,
+        feeds: FeedRepository,
+        api: APIClient? = nil,
+        auth: AuthController? = nil,
+        featureFlags: FeatureFlags = FeatureFlags(),
+        now: @escaping @MainActor () -> Date
+    ) {
+        self.init(
+            rssFeedURL: rssFeedURL,
+            seed: seed,
+            fetcher: fetcher,
+            subscriptions: subscriptions,
+            feeds: feeds,
+            api: api,
+            auth: auth,
+            featureFlags: featureFlags,
+            nowEpochMilliseconds: {
+                Int64((now().timeIntervalSince1970 * 1_000).rounded())
+            }
+        )
     }
 
     var showEpisodes: [FeedEpisodeRow] {
@@ -256,12 +380,193 @@ final class ChannelViewModel {
 
     var hasTitle: Bool { channel.title != nil }
 
-    /// onInit → load(): exists-check, then the full single-URL RSS fetch
-    /// (`listAllEpisodes`, onlyFirstEpisode: false — the P1 "always newest"
-    /// behavior, 08 §11.2).
+    /// The true newest episode regardless of the selected display order.
+    var latestEpisode: FeedEpisodeRow? {
+        if poolActive {
+            return poolNewestEpisode ?? newestEpisodes.first ?? episodes.first
+        }
+        return episodes.first
+    }
+
+    var searchEpisodes: [FeedEpisodeRow] {
+        searchResultsActive ? searchResultEpisodes : showEpisodes
+    }
+
+    private var poolGateOpen: Bool {
+        guard api != nil,
+              let auth,
+              let uid = auth.currentUID,
+              !uid.isEmpty,
+              featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
+        else { return false }
+        return !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
+    }
+
+    private func captureSessionPin() -> FeedPoolSessionPin {
+        makeFeedPoolSessionPin(
+            auth: auth,
+            featureFlags: featureFlags,
+            contextID: contextID
+        )
+    }
+
+    private func sessionMatches(_ pin: FeedPoolSessionPin) -> Bool {
+        guard activeSessionPin == pin, !sessionInvalidated else { return false }
+        return feedPoolSessionMatches(
+            auth: auth,
+            pin: pin,
+            featureFlags: featureFlags
+        )
+    }
+
+    private func makeSessionGuard(_ pin: FeedPoolSessionPin) -> @Sendable () -> Bool {
+        let identityGuard = makeFeedPoolSessionGuard(
+            auth: auth,
+            pin: pin,
+            featureFlags: featureFlags
+        )
+        let invalidation = sessionInvalidation
+        return {
+            !invalidation.isInvalid && identityGuard()
+        }
+    }
+
+    private func requireCurrentSession(_ pin: FeedPoolSessionPin) -> Bool {
+        guard sessionMatches(pin) else {
+            if activeSessionPin == pin {
+                invalidateSession(pin)
+            }
+            return false
+        }
+        return true
+    }
+
+    private func invalidateSession(_ pin: FeedPoolSessionPin) {
+        guard activeSessionPin == pin, !sessionInvalidated else { return }
+        sessionInvalidated = true
+        sessionInvalidation.invalidate()
+        loadGeneration &+= 1
+        cancelActivePageRequests()
+        historyFallbackTask?.cancel()
+        historyFallbackTask = nil
+        resetDirectFallbackState()
+        clearPoolState()
+        searchFillGeneration &+= 1
+        searchResultsActive = false
+        searchResultEpisodes = []
+        isLoading = false
+        isLoadingMore = false
+    }
+
+    /// Store invalidation hook: cancel all in-flight work and drop cached pool
+    /// state without touching any database rows.
+    func cancelPendingWork() {
+        loadGeneration &+= 1
+        loadAttemptToken &+= 1
+        initialLoadInProgress = false
+        sessionInvalidated = true
+        sessionInvalidation.invalidate()
+        activeSessionPin = nil
+        cancelActivePageRequests()
+        historyFallbackTask?.cancel()
+        historyFallbackTask = nil
+        resetDirectFallbackState()
+        clearPoolState()
+        searchFillGeneration &+= 1
+        searchResultsActive = false
+        searchResultEpisodes = []
+        isLoading = false
+        isLoadingMore = false
+        let waiters = initialLoadWaiters
+        initialLoadWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func cancelActivePageRequests() {
+        let tasks = activePageRequests.values
+        activePageRequests.removeAll()
+        for task in tasks { task.cancel() }
+        let previewTasks = activePreviewRequests.values
+        activePreviewRequests.removeAll()
+        for task in previewTasks { task.cancel() }
+        let directTasks = activeDirectRequests.values
+        activeDirectRequests.removeAll()
+        for task in directTasks { task.cancel() }
+    }
+
+    private func waitForInitialLoad() async {
+        while initialLoadInProgress {
+            let token = loadAttemptToken
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if initialLoadInProgress, loadAttemptToken == token {
+                    initialLoadWaiters.append(continuation)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private func waitForDirectFallback() async {
+        while directFallbackInFlight {
+            let token = directFallbackToken
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if directFallbackInFlight, directFallbackToken == token {
+                    directFallbackWaiters.append(continuation)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private func resetDirectFallbackState() {
+        directFallbackTask?.cancel()
+        directFallbackTask = nil
+        directFallbackToken &+= 1
+        directFallbackInFlight = false
+        directFallbackFailed = false
+        fallbackTrustedPreview = nil
+        let waiters = directFallbackWaiters
+        directFallbackWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func resumeInitialLoadWaiters() {
+        let waiters = initialLoadWaiters
+        initialLoadWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func finishInitialLoad(_ token: UInt64) {
+        guard loadAttemptToken == token else { return }
+        initialLoadInProgress = false
+        resumeInitialLoadWaiters()
+    }
+
+    /// onInit → load(): exists-check, then the shared feed pool first page
+    /// when enabled (preview → newest page) with direct RSS fallback, or the
+    /// original direct RSS fetch when disabled.
     func prepare() async {
+        if didPrepare {
+            await waitForInitialLoad()
+            return
+        }
+        didPrepare = true
+        loadAttemptToken &+= 1
+        let token = loadAttemptToken
+        initialLoadInProgress = true
+        sessionInvalidated = false
+        sessionInvalidation.reset()
+        let pin = captureSessionPin()
+        activeSessionPin = pin
+        defer { finishInitialLoad(token) }
+
         do {
-            subscribed = try await subscriptions.get(byRSSFeedURL: rssFeedURL) != nil
+            let exists = try await subscriptions.get(byRSSFeedURL: rssFeedURL) != nil
+            guard loadAttemptToken == token, !Task.isCancelled else { return }
+            guard requireCurrentSession(pin) else { return }
+            subscribed = exists
             subscriptionChecked = true
         } catch {
             // A failed exists-check keeps the previous/unknown state: the
@@ -273,9 +578,13 @@ final class ChannelViewModel {
         // network fetch below replaces them with the full list.
         if episodes.isEmpty,
            let local = try? await feeds.list(byRSSFeedURL: rssFeedURL), !local.isEmpty {
+            guard loadAttemptToken == token, !Task.isCancelled else { return }
+            guard requireCurrentSession(pin) else { return }
             episodes = local
         }
-        await fetchFeed()
+        guard loadAttemptToken == token, !Task.isCancelled else { return }
+        guard requireCurrentSession(pin) else { return }
+        await loadInitial(generation: loadGeneration, pin: pin)
     }
 
     /// Starts the background short-link fetch once per entry.
@@ -292,51 +601,837 @@ final class ChannelViewModel {
         }
     }
 
-    /// The Retry under "Couldn’t load this show.": the same fetch again.
+    /// The Retry under "Couldn’t load this show.": the same flow again.
     func retryFetch() async {
         fetchFailed = false
         isLoading = true
-        await fetchFeed()
+        loadGeneration &+= 1
+        cancelActivePageRequests()
+        historyFallbackTask?.cancel()
+        historyFallbackTask = nil
+        resetDirectFallbackState()
+        clearPoolState()
+        searchFillGeneration &+= 1
+        searchResultsActive = false
+        searchResultEpisodes = []
+        sessionInvalidated = false
+        sessionInvalidation.reset()
+        loadAttemptToken &+= 1
+        let token = loadAttemptToken
+        initialLoadInProgress = true
+        resumeInitialLoadWaiters()
+        let pin = captureSessionPin()
+        activeSessionPin = pin
+        defer { finishInitialLoad(token) }
+        await loadInitial(generation: loadGeneration, pin: pin)
     }
 
-    private func fetchFeed() async {
-        let podcasts = await fetcher.fetchPodcasts(urls: [rssFeedURL], onlyFirstEpisode: false)
+    private func clearPoolState() {
+        poolActive = false
+        poolChannel = nil
+        poolFeedId = nil
+        poolIdentityMode = nil
+        poolSyncCursor = nil
+        poolHistoryComplete = true
+        poolNewestEpisode = nil
+        poolSubscription = nil
+        newestEpisodes = []
+        newestNextCursor = nil
+        oldestEpisodes = []
+        oldestNextCursor = nil
+        oldestLoaded = false
+        seenNewestCursors = []
+        seenOldestCursors = []
+        allEpisodesComplete = false
+        completeNewestEpisodes = []
+        pageFetchInFlight = false
+        oldestFetchInFlight = false
+        isLoadingMore = false
+        historyFallbackStarted = false
+        directFallbackFailed = false
+        fallbackTrustedPreview = nil
+    }
+
+    private func loadInitial(generation: UInt64, pin: FeedPoolSessionPin) async {
+        guard loadGeneration == generation, !Task.isCancelled else { return }
+        guard requireCurrentSession(pin) else { return }
+        let poolAllowed = pin.previewEnabled == true
+            && pin.uid != nil
+            && api != nil
+            && !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
+        guard poolAllowed, let api else {
+            clearPoolState()
+            await fetchFeed(generation: generation, pin: pin)
+            return
+        }
+        do {
+            let response = try await fetchPreview(
+                api: api,
+                expectedUID: pin.uid ?? "",
+                expectedGeneration: pin.generation
+            )
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard response.status == .ok,
+                  let feeds = response.feeds,
+                  feeds.count == 1,
+                  let answer = feeds.first,
+                  answer.url == rssFeedURL,
+                  answer.status == .ok,
+                  let feedId = answer.feedId,
+                  let channel = answer.channel,
+                  let syncCursor = answer.syncCursor,
+                  let historyComplete = answer.historyComplete
+            else {
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            applyPreviewOk(
+                answer,
+                channel: channel,
+                feedId: feedId,
+                syncCursor: syncCursor,
+                historyComplete: historyComplete
+            )
+            await loadNewestFirstPage(generation: generation, pin: pin)
+        } catch {
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            guard requireCurrentSession(pin) else { return }
+            await fallbackDirect(generation: generation, pin: pin)
+        }
+    }
+
+    private func applyPreviewOk(
+        _ answer: FeedPoolPreviewAnswer,
+        channel poolChannel: FeedSyncChannel,
+        feedId: String,
+        syncCursor: String,
+        historyComplete: Bool
+    ) {
+        let mappedSubscription = FeedEpisodeMapping.poolSubscription(
+            channel: poolChannel,
+            rssFeedUrl: rssFeedURL,
+            newestEpisode: answer.newestEpisode,
+            nowEpochMilliseconds: nowEpochMilliseconds()
+        )
+        let mappedNewest = answer.newestEpisode.map {
+            FeedEpisodeMapping.poolEpisode($0, channel: poolChannel, rssFeedUrl: rssFeedURL)
+        }
+        poolActive = true
+        self.poolChannel = poolChannel
+        poolFeedId = feedId
+        poolIdentityMode = answer.identityMode
+        poolSyncCursor = syncCursor
+        poolHistoryComplete = historyComplete
+        poolNewestEpisode = mappedNewest
+        poolSubscription = mappedSubscription
+        directFallbackFailed = false
+        fallbackTrustedPreview = nil
+        newestEpisodes = []
+        newestNextCursor = nil
+        oldestEpisodes = []
+        oldestNextCursor = nil
+        oldestLoaded = false
+        seenNewestCursors = []
+        seenOldestCursors = []
+        allEpisodesComplete = false
+        completeNewestEpisodes = []
+        if (self.channel.imageUrl ?? "").isEmpty {
+            self.channel = mappedSubscription
+        }
+        self.channel.author = ChannelHeaderLogic.author(
+            seed: self.channel.author,
+            feed: mappedSubscription.author
+        )
+        self.channel.lastUpdated = mappedSubscription.lastUpdated
+    }
+
+    private func mapPoolEpisodes(
+        _ wireEpisodes: [FeedPoolEpisode],
+        channel: FeedSyncChannel
+    ) -> [FeedEpisodeRow] {
+        wireEpisodes.map {
+            FeedEpisodeMapping.poolEpisode($0, channel: channel, rssFeedUrl: rssFeedURL)
+        }
+    }
+
+    private func fetchPreview(
+        api: APIClient,
+        expectedUID: String,
+        expectedGeneration: UInt64
+    ) async throws -> FeedPoolPreviewResponse {
+        let id = UUID()
+        let url = rssFeedURL
+        let task = Task {
+            try await api.previewFeedsV2(
+                expectedUID: expectedUID,
+                expectedGeneration: expectedGeneration,
+                urls: [url]
+            )
+        }
+        activePreviewRequests[id] = task
+        defer { activePreviewRequests.removeValue(forKey: id) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func fetchEpisodes(
+        api: APIClient,
+        feedId: String,
+        order: FeedPoolEpisodesOrder,
+        cursor: String?
+    ) async throws -> FeedPoolEpisodesResponse {
+        let id = UUID()
+        let task = Task { try await api.feedEpisodesV2(feedId: feedId, order: order, cursor: cursor) }
+        activePageRequests[id] = task
+        defer { activePageRequests.removeValue(forKey: id) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func markEpisodesComplete(_ newestOrder: [FeedEpisodeRow]) {
+        completeNewestEpisodes = newestOrder
+        allEpisodesComplete = true
+        newestNextCursor = nil
+        oldestNextCursor = nil
+        episodes = newestOrder
+        if searchResultsActive {
+            searchResultEpisodes = newestOrder
+        }
+    }
+
+    private func loadNewestFirstPage(
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard poolActive,
+              let api,
+              let feedId = poolFeedId,
+              let channel = poolChannel,
+              loadGeneration == generation,
+              requireCurrentSession(pin)
+        else {
+            if loadGeneration == generation, requireCurrentSession(pin) {
+                await fallbackDirect(generation: generation, pin: pin)
+            }
+            return
+        }
+        pageFetchInFlight = true
+        defer {
+            if loadGeneration == generation, poolActive {
+                pageFetchInFlight = false
+            }
+        }
+        do {
+            let response = try await fetchEpisodes(
+                api: api, feedId: feedId, order: .newest, cursor: nil
+            )
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard response.status == .ok,
+                  let wireEpisodes = response.episodes,
+                  let pageHistoryComplete = response.historyComplete
+            else {
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            let mapped = mapPoolEpisodes(wireEpisodes, channel: channel)
+            newestEpisodes = mapped
+            newestNextCursor = response.nextCursor
+            oldestEpisodes = []
+            oldestNextCursor = nil
+            oldestLoaded = false
+            poolHistoryComplete = poolHistoryComplete && pageHistoryComplete
+            fetchFailed = false
+            isLoading = false
+            let completeNow = response.nextCursor == nil && poolHistoryComplete
+            if completeNow {
+                markEpisodesComplete(mapped)
+            } else {
+                if !isReversed || !oldestLoaded {
+                    episodes = mapped
+                }
+                if searchResultsActive {
+                    searchResultEpisodes = mapped
+                }
+            }
+            if !poolHistoryComplete {
+                startHistoryDirectFallback(generation: generation, pin: pin)
+            }
+            if isReversed, !allEpisodesComplete, !searchResultsActive {
+                await loadOldestFirstPageIfNeeded(generation: generation, pin: pin)
+            }
+        } catch {
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            await fallbackDirect(generation: generation, pin: pin)
+        }
+    }
+
+    private func fallbackDirect(
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard loadGeneration == generation, !Task.isCancelled else { return }
+        guard requireCurrentSession(pin) else { return }
+        let trusted: TrustedPoolPreview? = {
+            guard poolActive, pin.previewEnabled == true,
+                  let feedId = poolFeedId, let syncCursor = poolSyncCursor
+            else { return nil }
+            return TrustedPoolPreview(
+                feedId: feedId,
+                syncCursor: syncCursor,
+                newestEpisode: poolNewestEpisode
+            )
+        }()
+        directFallbackToken &+= 1
+        let fallbackToken = directFallbackToken
+        directFallbackTask?.cancel()
+        directFallbackInFlight = true
+        directFallbackFailed = false
+        loadGeneration &+= 1
+        let directGeneration = loadGeneration
+        cancelActivePageRequests()
+        historyFallbackTask?.cancel()
+        historyFallbackTask = nil
+        clearPoolState()
+        fallbackTrustedPreview = trusted
+        // The full direct fetch takes over the shared channel model. Keep it
+        // on a task owned by this model so closing search only stops search
+        // paging and never cancels the transfer already in progress.
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let succeeded = await self.fetchFeed(generation: directGeneration, pin: pin)
+            guard self.directFallbackToken == fallbackToken else { return }
+            self.directFallbackInFlight = false
+            self.directFallbackFailed = !succeeded
+            if succeeded { self.fallbackTrustedPreview = nil }
+            self.directFallbackTask = nil
+            let waiters = self.directFallbackWaiters
+            self.directFallbackWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
+        directFallbackTask = task
+        await task.value
+    }
+
+    private func fetchDirectPodcasts() async -> [PodcastImportData] {
+        let id = UUID()
+        let url = rssFeedURL
+        let fetcher = self.fetcher
+        let task = Task {
+            await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: false)
+        }
+        activeDirectRequests[id] = task
+        defer { activeDirectRequests.removeValue(forKey: id) }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    @discardableResult
+    private func fetchFeed(generation: UInt64, pin: FeedPoolSessionPin) async -> Bool {
+        guard loadGeneration == generation, !Task.isCancelled else { return false }
+        guard requireCurrentSession(pin) else { return false }
+        let podcasts = await fetchDirectPodcasts()
+        guard !Task.isCancelled, loadGeneration == generation else { return false }
+        guard requireCurrentSession(pin) else { return false }
         if let podcast = podcasts.first {
             episodes = podcast.feedEpisodes
             if (channel.imageUrl ?? "").isEmpty {
                 channel = podcast.subscription
             }
             channel.author = ChannelHeaderLogic.author(seed: channel.author, feed: podcast.subscription.author)
+            if searchResultsActive {
+                searchResultEpisodes = podcast.feedEpisodes
+            }
             fetchFailed = false
         } else {
             fetchFailed = true
         }
         isLoading = false
+        isLoadingMore = false
+        return podcasts.first != nil
+    }
+
+    private func startHistoryDirectFallback(
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) {
+        guard !historyFallbackStarted, poolActive else { return }
+        guard loadGeneration == generation, requireCurrentSession(pin) else { return }
+        historyFallbackStarted = true
+        historyFallbackTask?.cancel()
+        historyFallbackTask = Task { [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled, self.loadGeneration == generation,
+                  self.requireCurrentSession(pin) else { return }
+            let podcasts = await self.fetcher.fetchPodcasts(
+                urls: [self.rssFeedURL],
+                onlyFirstEpisode: false
+            )
+            guard !Task.isCancelled, self.loadGeneration == generation,
+                  self.requireCurrentSession(pin) else { return }
+            guard let podcast = podcasts.first else { return }
+            self.applyDirectHistoryFallback(podcast, generation: generation, pin: pin)
+        }
+    }
+
+    private func applyDirectHistoryFallback(
+        _ podcast: PodcastImportData,
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) {
+        guard !Task.isCancelled, loadGeneration == generation else { return }
+        guard requireCurrentSession(pin) else { return }
+        // Direct replacement invalidates every in-flight pool page.
+        loadGeneration &+= 1
+        cancelActivePageRequests()
+        historyFallbackStarted = false
+        historyFallbackTask = nil
+        clearPoolState()
+        directFallbackFailed = false
+        fallbackTrustedPreview = nil
+        episodes = podcast.feedEpisodes
+        if (channel.imageUrl ?? "").isEmpty {
+            channel = podcast.subscription
+        }
+        channel.author = ChannelHeaderLogic.author(seed: channel.author, feed: podcast.subscription.author)
+        if searchResultsActive {
+            searchResultEpisodes = podcast.feedEpisodes
+        }
+        fetchFailed = false
+        isLoading = false
+        isLoadingMore = false
+    }
+
+    private func orderDidChange() {
+        guard poolActive else { return }
+        if let pin = activeSessionPin, !requireCurrentSession(pin) { return }
+        if allEpisodesComplete {
+            episodes = completeNewestEpisodes
+            if searchResultsActive { searchResultEpisodes = completeNewestEpisodes }
+        } else if isReversed {
+            if oldestLoaded {
+                episodes = Array(oldestEpisodes.reversed())
+            } else {
+                episodes = newestEpisodes
+                guard let pin = activeSessionPin else { return }
+                let generation = loadGeneration
+                Task { [weak self] in
+                    await self?.loadOldestFirstPageIfNeeded(generation: generation, pin: pin)
+                }
+            }
+            if searchResultsActive { searchResultEpisodes = newestEpisodes }
+        } else {
+            episodes = newestEpisodes
+            if searchResultsActive { searchResultEpisodes = newestEpisodes }
+        }
+    }
+
+    private func loadOldestFirstPageIfNeeded(
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard poolActive,
+              !allEpisodesComplete,
+              !oldestLoaded,
+              !oldestFetchInFlight,
+              loadGeneration == generation,
+              let api,
+              let feedId = poolFeedId,
+              let channel = poolChannel,
+              requireCurrentSession(pin)
+        else { return }
+        oldestFetchInFlight = true
+        defer {
+            if loadGeneration == generation, poolActive {
+                oldestFetchInFlight = false
+            }
+        }
+        do {
+            let response = try await fetchEpisodes(
+                api: api, feedId: feedId, order: .oldest, cursor: nil
+            )
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete, !searchResultsActive else { return }
+            guard response.status == .ok,
+                  let wireEpisodes = response.episodes,
+                  let pageHistoryComplete = response.historyComplete
+            else {
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            let mapped = mapPoolEpisodes(wireEpisodes, channel: channel)
+            oldestEpisodes = mapped
+            oldestNextCursor = response.nextCursor
+            oldestLoaded = true
+            poolHistoryComplete = poolHistoryComplete && pageHistoryComplete
+            let completeNow = response.nextCursor == nil && poolHistoryComplete
+            if completeNow {
+                markEpisodesComplete(Array(oldestEpisodes.reversed()))
+            } else if isReversed {
+                episodes = Array(oldestEpisodes.reversed())
+            }
+            if !poolHistoryComplete {
+                startHistoryDirectFallback(generation: generation, pin: pin)
+            }
+        } catch {
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete, !searchResultsActive else { return }
+            await fallbackDirect(generation: generation, pin: pin)
+        }
+    }
+
+    /// Loads the next episode page for the currently selected order. Called
+    /// when scrolling near the bottom; no-op when no cursor remains or the
+    /// complete list is already local.
+    func loadMoreIfNeeded() async {
+        guard !isLoading, !isLoadingMore, poolActive else { return }
+        guard let pin = activeSessionPin, requireCurrentSession(pin) else { return }
+        guard !allEpisodesComplete else { return }
+        let generation = loadGeneration
+        if isReversed {
+            if searchResultsActive { return }
+            if oldestLoaded {
+                if let cursor = oldestNextCursor {
+                    await loadOldestNextPage(
+                        cursor, generation: generation, pin: pin
+                    )
+                }
+            } else if !oldestFetchInFlight {
+                await loadOldestFirstPageIfNeeded(generation: generation, pin: pin)
+            }
+        } else if let cursor = newestNextCursor {
+            await loadNewestNextPage(cursor, generation: generation, pin: pin)
+        }
+    }
+
+    private func loadNewestNextPage(
+        _ cursor: String,
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard !pageFetchInFlight,
+              poolActive,
+              !allEpisodesComplete,
+              loadGeneration == generation,
+              let api,
+              let feedId = poolFeedId,
+              let channel = poolChannel,
+              requireCurrentSession(pin)
+        else { return }
+        guard !seenNewestCursors.contains(cursor) else {
+            await fallbackDirect(generation: generation, pin: pin)
+            return
+        }
+        pageFetchInFlight = true
+        isLoadingMore = true
+        defer {
+            if loadGeneration == generation, poolActive {
+                pageFetchInFlight = false
+                isLoadingMore = false
+            }
+        }
+        do {
+            let response = try await fetchEpisodes(
+                api: api, feedId: feedId, order: .newest, cursor: cursor
+            )
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete else { return }
+            guard response.status == .ok,
+                  let wireEpisodes = response.episodes,
+                  let pageHistoryComplete = response.historyComplete
+            else {
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            seenNewestCursors.insert(cursor)
+            newestEpisodes.append(contentsOf: mapPoolEpisodes(wireEpisodes, channel: channel))
+            newestNextCursor = response.nextCursor
+            poolHistoryComplete = poolHistoryComplete && pageHistoryComplete
+            let completeNow = response.nextCursor == nil && poolHistoryComplete
+            if completeNow {
+                markEpisodesComplete(newestEpisodes)
+            } else {
+                if !isReversed {
+                    episodes = newestEpisodes
+                } else if !oldestLoaded, !searchResultsActive {
+                    episodes = newestEpisodes
+                }
+                if searchResultsActive {
+                    searchResultEpisodes = newestEpisodes
+                }
+            }
+            if !poolHistoryComplete {
+                startHistoryDirectFallback(generation: generation, pin: pin)
+            }
+        } catch {
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete else { return }
+            await fallbackDirect(generation: generation, pin: pin)
+        }
+    }
+
+    private func loadOldestNextPage(
+        _ cursor: String,
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard !oldestFetchInFlight,
+              poolActive,
+              !allEpisodesComplete,
+              loadGeneration == generation,
+              let api,
+              let feedId = poolFeedId,
+              let channel = poolChannel,
+              requireCurrentSession(pin)
+        else { return }
+        guard !seenOldestCursors.contains(cursor) else {
+            await fallbackDirect(generation: generation, pin: pin)
+            return
+        }
+        oldestFetchInFlight = true
+        isLoadingMore = true
+        defer {
+            if loadGeneration == generation, poolActive {
+                oldestFetchInFlight = false
+                isLoadingMore = false
+            }
+        }
+        do {
+            let response = try await fetchEpisodes(
+                api: api, feedId: feedId, order: .oldest, cursor: cursor
+            )
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete, !searchResultsActive else { return }
+            guard response.status == .ok,
+                  let wireEpisodes = response.episodes,
+                  let pageHistoryComplete = response.historyComplete
+            else {
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            seenOldestCursors.insert(cursor)
+            oldestEpisodes.append(contentsOf: mapPoolEpisodes(wireEpisodes, channel: channel))
+            oldestNextCursor = response.nextCursor
+            oldestLoaded = true
+            poolHistoryComplete = poolHistoryComplete && pageHistoryComplete
+            let completeNow = response.nextCursor == nil && poolHistoryComplete
+            if completeNow {
+                markEpisodesComplete(Array(oldestEpisodes.reversed()))
+            } else if isReversed {
+                episodes = Array(oldestEpisodes.reversed())
+            }
+            if !poolHistoryComplete {
+                startHistoryDirectFallback(generation: generation, pin: pin)
+            }
+        } catch {
+            guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
+            guard requireCurrentSession(pin) else { return }
+            guard !allEpisodesComplete, !searchResultsActive else { return }
+            await fallbackDirect(generation: generation, pin: pin)
+        }
+    }
+
+    /// In-channel search asks once for every remaining newest page, in order,
+    /// refreshing search results after each page. Once either direction has a
+    /// complete list, switching order and filtering stay local.
+    func loadAllNewestForSearch() async {
+        let requestGeneration = searchFillGeneration
+        if !didPrepare {
+            await prepare()
+        } else {
+            while (isLoading || pageFetchInFlight) && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        guard !Task.isCancelled,
+              searchFillGeneration == requestGeneration else { return }
+        guard poolActive, let pin = activeSessionPin,
+              requireCurrentSession(pin) else { return }
+        searchFillGeneration &+= 1
+        let fillGeneration = searchFillGeneration
+        searchResultsActive = true
+        if allEpisodesComplete {
+            searchResultEpisodes = completeNewestEpisodes
+            return
+        }
+        searchResultEpisodes = newestEpisodes
+        var seenCursors: Set<String> = []
+        while poolActive, !Task.isCancelled, !allEpisodesComplete,
+              searchFillGeneration == fillGeneration {
+            guard let cursor = newestNextCursor else { break }
+            if !seenCursors.insert(cursor).inserted {
+                // A repeated cursor is a cycle: stop paging and use the
+                // direct RSS reader for the full list.
+                let generation = loadGeneration
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            while pageFetchInFlight && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            guard poolActive, !allEpisodesComplete, !Task.isCancelled,
+                  searchFillGeneration == fillGeneration,
+                  requireCurrentSession(pin) else { return }
+            let generation = loadGeneration
+            await loadNewestNextPage(cursor, generation: generation, pin: pin)
+            if !poolActive { return }
+            if loadGeneration != generation { return }
+            if searchFillGeneration != fillGeneration { return }
+        }
+        if poolActive, !Task.isCancelled, searchFillGeneration == fillGeneration,
+           newestNextCursor == nil {
+            if poolHistoryComplete {
+                if !allEpisodesComplete {
+                    markEpisodesComplete(newestEpisodes)
+                }
+            } else {
+                let generation = loadGeneration
+                startHistoryDirectFallback(generation: generation, pin: pin)
+                searchResultEpisodes = newestEpisodes
+            }
+            if searchResultsActive {
+                searchResultEpisodes = allEpisodesComplete
+                    ? completeNewestEpisodes
+                    : newestEpisodes
+            }
+        }
+    }
+
+    /// Releases the search screen's exclusive display/paging state when the
+    /// search sheet closes or exits. Any search-only fill task stops updating
+    /// search results, and Oldest/Newest page loads may resume.
+    func endSearch() {
+        searchFillGeneration &+= 1
+        searchResultsActive = false
+        searchResultEpisodes = []
     }
 
     /// subscribe() (states/channel.dart:55-63): newest episode enters the
     /// inbox, lastUpdated tracks it, then the subscription row is written.
+    /// Shared-pool follows add the sync state in the same transaction.
     ///
     /// Returns whether the newest episode was newly put into the inbox (false
     /// when there is none, it was already there, or the write failed).
     @discardableResult
     func subscribe() async -> Bool {
-        subscribed = true
-        var insertedLatest = false
-        if let newest = episodes.first {
-            let existing = (try? await feeds.list(byRSSFeedURL: rssFeedURL)) ?? []
-            let alreadyThere = newest.enclosureUrl.map { url in existing.contains { $0.enclosureUrl == url } } ?? false
-            do {
-                try await feeds.insertMany([newest])
-                insertedLatest = !alreadyThere
-            } catch {
-                insertedLatest = false
-            }
-            channel.lastUpdated = newest.pubDate
+        if let inFlight = subscribeInFlight {
+            _ = await inFlight.value
         }
-        try? await subscriptions.addMany([channel])
-        NotificationCenter.default.post(name: ShowsShelfLayout.subscriptionsDidChange, object: nil)
-        return insertedLatest
+        let token = UUID()
+        let task = Task { [weak self] in
+            await self?.performSubscribe() ?? false
+        }
+        subscribeInFlight = task
+        subscribeToken = token
+        let result = await task.value
+        if subscribeToken == token {
+            subscribeInFlight = nil
+            subscribeToken = nil
+        }
+        return result
+    }
+
+    private func performSubscribe() async -> Bool {
+        if !didPrepare {
+            await prepare()
+        } else {
+            await waitForInitialLoad()
+        }
+        await waitForDirectFallback()
+        guard !Task.isCancelled, !sessionInvalidated else { return false }
+        let pin: FeedPoolSessionPin
+        if let existing = activeSessionPin {
+            pin = existing
+        } else {
+            sessionInvalidation.reset()
+            sessionInvalidated = false
+            let captured = captureSessionPin()
+            activeSessionPin = captured
+            pin = captured
+        }
+        guard requireCurrentSession(pin) else { return false }
+
+        let trustedPreview: TrustedPoolPreview?
+        if directFallbackFailed {
+            guard let trusted = fallbackTrustedPreview else {
+                // The direct fallback failed and no trustworthy preview
+                // newest/cursor remains: never commit a partial page as newest.
+                return false
+            }
+            trustedPreview = trusted
+        } else if poolActive, pin.previewEnabled == true,
+                  let feedId = poolFeedId, let cursor = poolSyncCursor {
+            trustedPreview = TrustedPoolPreview(
+                feedId: feedId,
+                syncCursor: cursor,
+                newestEpisode: poolNewestEpisode
+            )
+        } else {
+            trustedPreview = nil
+        }
+        let newest: FeedEpisodeRow?
+        var subscription = channel
+        let syncState: FeedSyncStateRow?
+        if let trusted = trustedPreview {
+            newest = trusted.newestEpisode
+            if let newest {
+                subscription.lastUpdated = newest.pubDate
+            }
+            syncState = FeedSyncStateRow(
+                rssFeedUrl: rssFeedURL,
+                feedId: trusted.feedId,
+                syncCursor: trusted.syncCursor,
+                syncedAt: nowEpochMilliseconds()
+            )
+        } else {
+            newest = episodes.first
+            if let newest {
+                subscription.lastUpdated = newest.pubDate
+            }
+            syncState = nil
+        }
+        let guardSession = makeSessionGuard(pin)
+        guard guardSession() else {
+            subscribed = false
+            return false
+        }
+        subscribed = true
+        do {
+            let inserted = try await feeds.applyFollow(
+                subscription: subscription,
+                newestEpisode: newest,
+                syncState: syncState,
+                authGuard: guardSession
+            )
+            guard guardSession(), !sessionInvalidated else {
+                subscribed = false
+                return false
+            }
+            channel.lastUpdated = subscription.lastUpdated
+            NotificationCenter.default.post(
+                name: ShowsShelfLayout.subscriptionsDidChange, object: nil
+            )
+            return inserted
+        } catch {
+            subscribed = false
+            return false
+        }
     }
 
     func unsubscribe() async {
@@ -350,8 +1445,18 @@ final class ChannelViewModel {
 extension ChannelViewModel {
     /// Installs a loaded feed without the network (hosted list tests).
     func loadForTests(episodes: [FeedEpisodeRow]) {
+        resetDirectFallbackState()
+        clearPoolState()
+        searchFillGeneration &+= 1
+        searchResultsActive = false
+        searchResultEpisodes = []
+        sessionInvalidation.reset()
+        sessionInvalidated = false
+        activeSessionPin = captureSessionPin()
+        didPrepare = true
         self.episodes = episodes
         isLoading = false
+        isLoadingMore = false
         fetchFailed = false
         subscriptionChecked = true
         shortShareFetchStarted = true
@@ -372,22 +1477,53 @@ final class ChannelSessionStore {
 
     static let shared = ChannelSessionStore()
 
+    private struct SessionKey: Equatable {
+        let contextID: ObjectIdentifier
+        let uid: String
+        let generation: UInt64
+        let previewEnabled: Bool
+    }
+
     private var cache: [String: ChannelViewModel] = [:]
+    private var activeSession: SessionKey?
     private let injectedFactory: (@MainActor (String, SubscriptionRow?) -> ChannelViewModel)?
 
     init(factory: (@MainActor (String, SubscriptionRow?) -> ChannelViewModel)? = nil) {
         self.injectedFactory = factory
     }
 
+    private func sessionKey(for context: UIContext) -> SessionKey {
+        SessionKey(
+            contextID: ObjectIdentifier(context),
+            uid: context.auth.currentUID ?? "",
+            generation: context.auth.authGeneration,
+            previewEnabled: context.feedSync.featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
+        )
+    }
+
+    private func invalidateCachedSession() {
+        for model in cache.values {
+            model.cancelPendingWork()
+        }
+        cache.removeAll()
+    }
+
     /// Production entry: returns the cached model (isNew = false, NO
     /// prepare — no refetch on same-session reopen) or constructs the live
     /// one through the injected context (isNew = true — the caller drives
-    /// `prepare()`).
+    /// `prepare()`). The cache is scoped to the exact context, account UID,
+    /// auth generation and preview flag; any change cancels old models and
+    /// clears stale entries before constructing a fresh one.
     func entry(
         context: UIContext,
         rssFeedURL: String,
         seed: SubscriptionRow? = nil
     ) -> (model: ChannelViewModel, isNew: Bool) {
+        let key = sessionKey(for: context)
+        if activeSession != key {
+            invalidateCachedSession()
+            activeSession = key
+        }
         if let cached = cache[rssFeedURL] {
             return (cached, false)
         }
@@ -398,9 +1534,13 @@ final class ChannelSessionStore {
             model = ChannelViewModel(
                 rssFeedURL: rssFeedURL,
                 seed: seed ?? SubscriptionRow(rssFeedUrl: rssFeedURL),
-                fetcher: RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent),
+                fetcher: RSSFetcher(client: context.api.client, userAgent: AppConfiguration.rssUserAgent),
                 subscriptions: context.database.subscriptionRepository(),
-                feeds: context.database.feedRepository()
+                feeds: context.database.feedRepository(),
+                api: context.api,
+                auth: context.auth,
+                featureFlags: context.feedSync.featureFlags,
+                contextID: ObjectIdentifier(context)
             )
         }
         cache[rssFeedURL] = model
@@ -425,10 +1565,11 @@ final class ChannelSessionStore {
 
     /// Test/future invalidation point; production never removes (K34).
     func remove(rssFeedURL: String) {
-        cache[rssFeedURL] = nil
+        cache.removeValue(forKey: rssFeedURL)?.cancelPendingWork()
     }
 
     func removeAll() {
-        cache.removeAll()
+        invalidateCachedSession()
+        activeSession = nil
     }
 }

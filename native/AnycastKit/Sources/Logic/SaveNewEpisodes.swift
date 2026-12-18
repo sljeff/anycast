@@ -91,10 +91,151 @@ public enum SaveNewEpisodes {
 public struct PodcastImportData: Equatable, Sendable {
     public var subscription: SubscriptionRow
     public var feedEpisodes: [FeedEpisodeRow]
+    /// Server feed id when this entry came from the shared feed pool.
+    public var feedId: String?
+    /// Server sync cursor to persist with the subscription on follow/import.
+    public var syncCursor: String?
 
-    public init(subscription: SubscriptionRow, feedEpisodes: [FeedEpisodeRow]) {
+    public init(
+        subscription: SubscriptionRow,
+        feedEpisodes: [FeedEpisodeRow],
+        feedId: String? = nil,
+        syncCursor: String? = nil
+    ) {
         self.subscription = subscription
         self.feedEpisodes = feedEpisodes
+        self.feedId = feedId
+        self.syncCursor = syncCursor
+    }
+}
+
+/// Shared row mapping used by the direct RSS parser, feed sync merges and
+/// the shared feed pool preview/episodes endpoints. All user-visible values
+/// are normalized in one place so every source lands the same local rows.
+public enum FeedEpisodeMapping {
+
+    public static func subscription(
+        rssFeedUrl: String,
+        title: String?,
+        description: String?,
+        imageUrl: String,
+        link: String?,
+        categories: [String],
+        author: String?,
+        email: String?,
+        lastUpdated: Int64?
+    ) -> SubscriptionRow {
+        var subscription = SubscriptionRow()
+        subscription.rssFeedUrl = rssFeedUrl
+        subscription.title = title?.dartTrimmed()
+        subscription.description = HtmlText.htmlToText(description).dartTrimmed()
+        subscription.imageUrl = imageUrl
+        subscription.link = link
+        subscription.categories = categories.joined(separator: ",")
+        subscription.author = author
+        subscription.email = email
+        subscription.lastUpdated = lastUpdated
+        return subscription
+    }
+
+    public static func episode(
+        title: String?,
+        description: String?,
+        duration: Int64?,
+        enclosureUrl: String?,
+        pubDate: Int64?,
+        imageUrl: String?,
+        channelTitle: String?,
+        rssFeedUrl: String?,
+        guid: String?
+    ) -> FeedEpisodeRow {
+        var episode = FeedEpisodeRow()
+        episode.title = title?.dartTrimmed()
+        episode.description = description?.dartTrimmed()
+        episode.duration = duration
+        episode.enclosureUrl = enclosureUrl
+        episode.pubDate = pubDate
+        episode.imageUrl = imageUrl
+        episode.channelTitle = channelTitle?.dartTrimmed()
+        episode.rssFeedUrl = rssFeedUrl
+        episode.guid = guid
+        return episode
+    }
+
+    /// Maps the server preview channel into the subscription row.
+    public static func poolSubscription(
+        channel: FeedSyncChannel,
+        rssFeedUrl: String,
+        newestEpisode: FeedPoolEpisode?,
+        nowEpochMilliseconds: Int64
+    ) -> SubscriptionRow {
+        let lastUpdated: Int64?
+        if let newestEpisode {
+            lastUpdated = newestEpisode.pubDateMs
+        } else {
+            lastUpdated = nowEpochMilliseconds
+        }
+        return subscription(
+            rssFeedUrl: rssFeedUrl,
+            title: channel.title,
+            description: channel.description,
+            imageUrl: channel.imageUrl ?? "",
+            link: channel.link,
+            categories: channel.categories,
+            author: channel.author,
+            email: channel.email,
+            lastUpdated: lastUpdated
+        )
+    }
+
+    public static func poolEpisode(
+        _ wire: FeedPoolEpisode,
+        channel: FeedSyncChannel?,
+        rssFeedUrl: String
+    ) -> FeedEpisodeRow {
+        let channelImage = channel?.imageUrl ?? ""
+        let image: String
+        if let wireImage = wire.imageUrl, !wireImage.isEmpty {
+            image = wireImage
+        } else {
+            image = channelImage
+        }
+        return episode(
+            title: wire.title,
+            description: wire.description,
+            duration: wire.durationMs,
+            enclosureUrl: wire.enclosureUrl,
+            pubDate: wire.pubDateMs,
+            imageUrl: image,
+            channelTitle: channel?.title,
+            rssFeedUrl: rssFeedUrl,
+            guid: wire.guid
+        )
+    }
+
+    public static func poolImportData(
+        rssFeedUrl: String,
+        feedId: String,
+        syncCursor: String,
+        channel: FeedSyncChannel,
+        newestEpisode: FeedPoolEpisode?,
+        nowEpochMilliseconds: Int64
+    ) -> PodcastImportData {
+        let subscription = poolSubscription(
+            channel: channel,
+            rssFeedUrl: rssFeedUrl,
+            newestEpisode: newestEpisode,
+            nowEpochMilliseconds: nowEpochMilliseconds
+        )
+        let mappedNewest = newestEpisode.map {
+            poolEpisode($0, channel: channel, rssFeedUrl: rssFeedUrl)
+        }
+        return PodcastImportData(
+            subscription: subscription,
+            feedEpisodes: mappedNewest.map { [$0] } ?? [],
+            feedId: feedId,
+            syncCursor: syncCursor
+        )
     }
 }
 
@@ -108,15 +249,17 @@ public enum PodcastFeedParser {
     ) -> PodcastImportData? {
         guard let feed = RSSXMLParser.parse(data: xmlData) else { return nil }
 
-        var subscription = SubscriptionRow()
-        subscription.rssFeedUrl = rssFeedUrl
-        subscription.title = feed.title?.dartTrimmed()
-        subscription.description = HtmlText.htmlToText(feed.description).dartTrimmed()
-        subscription.imageUrl = feed.imageURL ?? feed.iTunesImageHref ?? ""
-        subscription.link = feed.link
-        subscription.categories = feed.categories.joined(separator: ",")
-        subscription.author = feed.iTunesAuthor
-        subscription.email = feed.iTunesOwnerEmail
+        var subscription = FeedEpisodeMapping.subscription(
+            rssFeedUrl: rssFeedUrl,
+            title: feed.title,
+            description: feed.description,
+            imageUrl: feed.imageURL ?? feed.iTunesImageHref ?? "",
+            link: feed.link,
+            categories: feed.categories,
+            author: feed.iTunesAuthor,
+            email: feed.iTunesOwnerEmail,
+            lastUpdated: nil
+        )
 
         // pubDate DESC via Dart's own (unstable, dual-pivot) sort — the
         // golden locks the exact order of equal-pubDate items. Missing
@@ -138,8 +281,6 @@ public enum PodcastFeedParser {
             let item = items[index]
             guard item.hasEnclosure else { continue }
 
-            var episode = FeedEpisodeRow()
-            episode.title = item.title?.dartTrimmed()
             // Deviation from rss_fetcher.dart (summary first): hosts such as
             // Amperwave and Simplecast publish itunes:summary as the
             // description with its tags stripped and nothing in their place,
@@ -147,18 +288,23 @@ public enum PodcastFeedParser {
             // markup description keeps that structure, and the display path
             // already renders a leading '<' as HTML.
             let description = item.description?.dartTrimmed()
+            let selectedDescription: String?
             if let description, description.hasPrefix("<") {
-                episode.description = description
+                selectedDescription = description
             } else {
-                episode.description = item.iTunesSummary?.dartTrimmed() ?? description
+                selectedDescription = item.iTunesSummary?.dartTrimmed() ?? description
             }
-            episode.duration = item.iTunesDurationMilliseconds
-            episode.enclosureUrl = item.enclosureURL
-            episode.guid = item.guid
-            episode.pubDate = item.pubDateEpochMilliseconds
-            episode.imageUrl = item.iTunesImageHref ?? subscription.imageUrl
-            episode.channelTitle = subscription.title
-            episode.rssFeedUrl = subscription.rssFeedUrl
+            let episode = FeedEpisodeMapping.episode(
+                title: item.title,
+                description: selectedDescription,
+                duration: item.iTunesDurationMilliseconds,
+                enclosureUrl: item.enclosureURL,
+                pubDate: item.pubDateEpochMilliseconds,
+                imageUrl: item.iTunesImageHref ?? subscription.imageUrl,
+                channelTitle: subscription.title,
+                rssFeedUrl: subscription.rssFeedUrl,
+                guid: item.guid
+            )
             feedEpisodes.append(episode)
         }
 

@@ -115,24 +115,40 @@ nonisolated struct ImportOutcome: Equatable {
 
 // MARK: - Importer
 
-/// Fetch every address (8 at a time, 10 s each, 2 attempts: the fetcher's
-/// own limits), then write once. Nothing touches the database until every
-/// fetch has finished, so cancelling before that point imports nothing.
-/// Both writes (the newest episode of each show, then the subscriptions) are
-/// single transactions; a failure means nothing was persisted.
+/// Fetch every address, then write once. Production passes a
+/// `FeedPoolFetcher` bound to the active context; every non-pool answer
+/// falls back to the direct RSS reader inside that fetcher. Nothing touches
+/// the database until every fetch has finished, so cancelling before that
+/// point imports nothing. All first episodes, subscriptions and shared-pool
+/// sync states commit in one transaction; a failure means nothing was
+/// persisted.
 @MainActor
 final class PodcastImporter {
 
     private let database: AppDatabase
+    private let auth: AuthController?
     private let fetcher: any PodcastFetchProviding
 
     init(
         database: AppDatabase,
-        fetcher: any PodcastFetchProviding =
-            RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
+        auth: AuthController? = nil,
+        fetcher: any PodcastFetchProviding = FeedPoolFetcher(api: nil, auth: nil)
     ) {
         self.database = database
+        self.auth = auth ?? (fetcher as? FeedPoolFetcher)?.auth
         self.fetcher = fetcher
+    }
+
+    convenience init(
+        database: AppDatabase,
+        context: UIContext,
+        fetcher: (any PodcastFetchProviding)? = nil
+    ) {
+        self.init(
+            database: database,
+            auth: context.auth,
+            fetcher: fetcher ?? FeedPoolFetcher(context: context)
+        )
     }
 
     /// Splits `entries` into shows to import and shows already followed.
@@ -151,6 +167,10 @@ final class PodcastImporter {
         onProgress: (@MainActor (_ finished: Int, _ answered: [(index: Int, ok: Bool)]) -> Void)? = nil
     ) async -> ImportOutcome {
         var outcome = ImportOutcome()
+        let pin = makeFeedPoolSessionPin(auth: auth)
+        let authGuard: (@Sendable () -> Bool)? = auth.map { auth in
+            makeFeedPoolSessionGuard(auth: auth, pin: pin)
+        }
 
         // Addresses that cannot be fetched fail without a request.
         var fetchable: [(index: Int, entry: OPMLParser.Entry)] = []
@@ -178,9 +198,14 @@ final class PodcastImporter {
             Task { @MainActor in onProgress?(finished, answered) }
         }
 
-        // Cancelled while fetching: the fetch results are dropped, and the
-        // database has not been touched.
+        // Cancelled while fetching, or the pinned account session changed:
+        // drop the fetch results; the database has not been touched.
         guard !Task.isCancelled else {
+            outcome.cancelled = true
+            outcome.failures = []
+            return outcome
+        }
+        if let authGuard, !authGuard() {
             outcome.cancelled = true
             outcome.failures = []
             return outcome
@@ -199,25 +224,47 @@ final class PodcastImporter {
             }
         }
 
-        // Episodes first, then subscriptions (the order the show page's
-        // Follow uses), each one transaction.
-        let firstEpisodes = imported.compactMap(\.feedEpisodes.first)
-        var written = true
-        if !firstEpisodes.isEmpty {
-            written = (try? await database.feedRepository().insertMany(firstEpisodes)) != nil
-        }
-        if written, !imported.isEmpty {
-            written = (try? await database.subscriptionRepository()
-                .addMany(imported.map(\.subscription))) != nil
-        }
-        guard written else {
-            outcome.writeFailed = true
+        // First episodes, subscriptions and shared-pool sync states commit
+        // in one transaction; direct RSS entries carry no sync state. The
+        // repository skips already-followed URLs and reports actual inserts.
+        guard !Task.isCancelled else {
+            outcome.cancelled = true
+            outcome.failures = []
             return outcome
         }
-
-        outcome.imported = imported.map(\.subscription)
-        outcome.addedEpisodeCount = firstEpisodes.count
+        if let authGuard, !authGuard() {
+            outcome.cancelled = true
+            outcome.failures = []
+            return outcome
+        }
         if !imported.isEmpty {
+            do {
+                let applied = try await database.feedRepository().applyImport(
+                    imported,
+                    authGuard: authGuard
+                )
+                if applied.abortedByAuth {
+                    outcome.cancelled = true
+                    outcome.failures = []
+                    return outcome
+                }
+                outcome.imported = applied.subscriptions
+                outcome.addedEpisodeCount = applied.addedEpisodeCount
+            } catch is CancellationError {
+                outcome.cancelled = true
+                outcome.failures = []
+                return outcome
+            } catch {
+                if Task.isCancelled {
+                    outcome.cancelled = true
+                    outcome.failures = []
+                    return outcome
+                }
+                outcome.writeFailed = true
+                return outcome
+            }
+        }
+        if !outcome.imported.isEmpty {
             // The shows shelf reloads.
             NotificationCenter.default.post(name: ShowsShelfLayout.subscriptionsDidChange, object: nil)
         }

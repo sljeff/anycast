@@ -41,6 +41,9 @@ Tracked in git:
   released-app evidence the native suites verify against).
 - `test/fixtures/rss/**/manifest.json` and `rss/**/*.headers.txt` — capture
   records; the `sha256` fields let you audit drift after re-collecting.
+- `test/fixtures/feed_pool/**` — shared feed catalog parity fixtures
+  (`parity.xml`, `parity.preview.json`, `parity.episodes.json`), tracked in
+  git and mirrored from the server contract.
 - `test/golden/` — G1–G16 + G_palette expectations exported from the old
   implementation's real logic (pinned to 1.2.1+38; frozen since the
   exporter `test/golden/export_golden_test.dart` was removed with the

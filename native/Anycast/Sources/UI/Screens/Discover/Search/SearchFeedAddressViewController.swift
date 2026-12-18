@@ -41,6 +41,33 @@ nonisolated enum FeedAddressPhase: Equatable {
     case notAFeed
 }
 
+/// One immutable load identity: account uid/generation, the preview flag at
+/// load start, and a monotonically increasing load token. Follow captures the
+/// whole snapshot synchronously at tap time and revalidates it before and
+/// inside the database transaction.
+nonisolated struct SearchLoadSnapshot: Equatable, Sendable {
+    let pin: FeedPoolSessionPin
+    let loadToken: UInt64
+}
+
+nonisolated final class SearchLoadTokenGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: UInt64 = 0
+
+    func begin() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        current &+= 1
+        return current
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return current == token
+    }
+}
+
 @MainActor
 final class SearchFeedAddressViewController: UIViewController {
 
@@ -51,9 +78,11 @@ final class SearchFeedAddressViewController: UIViewController {
     typealias Fetch = @Sendable (String) async -> PodcastImportData?
 
     private let context: UIContext?
-    private let fetch: Fetch
+    private let loadGate = SearchLoadTokenGate()
+    private let fetch: Fetch?
     private let followed: () async -> [String]
-    private let subscribe: (PodcastImportData) async -> Bool
+    private let subscribe: ((PodcastImportData) async -> Bool)?
+    private var loadedSnapshot: SearchLoadSnapshot?
 
     private(set) var phase: FeedAddressPhase = .loading
     private(set) var address = ""
@@ -84,28 +113,12 @@ final class SearchFeedAddressViewController: UIViewController {
         subscribe: ((PodcastImportData) async -> Bool)? = nil
     ) {
         self.context = context
-        let userAgent = AppConfiguration.rssUserAgent
-        self.fetch = fetch ?? { address in
-            let fetcher = RSSFetcher(client: HTTPClient(), userAgent: userAgent)
-            return await fetcher.fetchPodcasts(urls: [address], onlyFirstEpisode: true).first
-        }
+        self.fetch = fetch
         self.followed = followed ?? {
             guard let context else { return [] }
             return ((try? await context.database.subscriptionRepository().listAll()) ?? []).compactMap(\.rssFeedUrl)
         }
-        self.subscribe = subscribe ?? { data in
-            guard let context else { return false }
-            // The same writes as Follow on the show page: the newest
-            // episode enters the Inbox, then the subscription.
-            var channel = data.subscription
-            if let newest = data.feedEpisodes.first {
-                guard (try? await context.database.feedRepository().insertMany([newest])) != nil else { return false }
-                channel.lastUpdated = newest.pubDate
-            }
-            guard (try? await context.database.subscriptionRepository().addMany([channel])) != nil else { return false }
-            NotificationCenter.default.post(name: ShowsShelfLayout.subscriptionsDidChange, object: nil)
-            return true
-        }
+        self.subscribe = subscribe
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -132,27 +145,176 @@ final class SearchFeedAddressViewController: UIViewController {
         }
     }
 
-    /// Reads `address` and shows what came of it.
+    /// Reads `address` and shows what came of it. Captures the account
+    /// identity once at operation start and drops the result if it changes
+    /// before it can be displayed.
     func load(address: String) {
         loadTask?.cancel()
         self.address = address
         phase = .loading
         isFollowing = false
+        loadedSnapshot = nil
+        let pin = makeFeedPoolSessionPin(
+            auth: context?.auth,
+            featureFlags: context?.feedSync.featureFlags,
+            contextID: context.map { ObjectIdentifier($0) }
+        )
+        let snapshot = SearchLoadSnapshot(pin: pin, loadToken: loadGate.begin())
         if isViewLoaded { render() }
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let fetched = await self.fetch(address)
-            guard !Task.isCancelled, self.address == address else { return }
+            let fetched: PodcastImportData?
+            if let fetch = self.fetch {
+                fetched = await fetch(address)
+            } else {
+                fetched = await Self.fetchAddress(
+                    context: self.context, address: address, pin: snapshot.pin
+                )
+            }
+            guard !Task.isCancelled,
+                  self.address == address,
+                  self.loadGate.isCurrent(snapshot.loadToken) else { return }
+            guard Self.sessionMatches(context: self.context, pin: snapshot.pin) else {
+                self.loadedSnapshot = nil
+                self.phase = .notAFeed
+                if self.isViewLoaded { self.render() }
+                return
+            }
             if let fetched {
                 let key = ImportPlan.feedKey(address)
-                self.isFollowing = await self.followed().contains { ImportPlan.feedKey($0) == key }
-                guard !Task.isCancelled, self.address == address else { return }
+                let followedURLs = await self.followed()
+                guard !Task.isCancelled,
+                      self.address == address,
+                      self.loadGate.isCurrent(snapshot.loadToken) else { return }
+                guard Self.sessionMatches(context: self.context, pin: snapshot.pin) else {
+                    self.loadedSnapshot = nil
+                    self.phase = .notAFeed
+                    if self.isViewLoaded { self.render() }
+                    return
+                }
+                self.isFollowing = followedURLs.contains { ImportPlan.feedKey($0) == key }
+                self.loadedSnapshot = snapshot
                 self.phase = .loaded(fetched)
             } else {
+                self.loadedSnapshot = nil
                 self.phase = .notAFeed
             }
             if self.isViewLoaded { self.render() }
         }
+    }
+
+    private static func sessionMatches(
+        context: UIContext?,
+        pin: FeedPoolSessionPin
+    ) -> Bool {
+        guard let context else { return true }
+        return feedPoolSessionMatches(
+            auth: context.auth,
+            pin: pin,
+            featureFlags: context.feedSync.featureFlags
+        )
+    }
+
+    private static func fetchAddress(
+        context: UIContext?,
+        address: String,
+        pin: FeedPoolSessionPin?
+    ) async -> PodcastImportData? {
+        if let context {
+            let sessionPin = pin ?? makeFeedPoolSessionPin(
+                auth: context.auth,
+                featureFlags: context.feedSync.featureFlags
+            )
+            let matches = makeFeedPoolSessionGuard(
+                auth: context.auth,
+                pin: sessionPin,
+                featureFlags: context.feedSync.featureFlags
+            )
+            guard matches() else { return nil }
+            let fetcher = FeedPoolFetcher(context: context)
+            let results = await fetcher.fetchPodcasts(
+                urls: [address], onlyFirstEpisode: true, onBatch: nil
+            )
+            guard matches() else { return nil }
+            return results.first
+        }
+        let fetcher = RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
+        return await fetcher.fetchPodcasts(
+            urls: [address], onlyFirstEpisode: true, onBatch: nil
+        ).first
+    }
+
+    private static func follow(
+        context: UIContext?,
+        data: PodcastImportData,
+        pin: FeedPoolSessionPin?,
+        authGuard: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard let context else { return false }
+        let sessionPin = pin ?? makeFeedPoolSessionPin(
+            auth: context.auth,
+            featureFlags: context.feedSync.featureFlags
+        )
+        let identityGuard = makeFeedPoolSessionGuard(
+            auth: context.auth,
+            pin: sessionPin,
+            featureFlags: context.feedSync.featureFlags
+        )
+        let guardSession: @Sendable () -> Bool = {
+            (authGuard?() ?? true) && identityGuard()
+        }
+        guard guardSession() else { return false }
+        var channel = data.subscription
+        let newest = data.feedEpisodes.first
+        if let newest {
+            channel.lastUpdated = newest.pubDate
+        }
+        let feedId = data.feedId.flatMap { $0.isEmpty ? nil : $0 }
+        let cursor = data.syncCursor.flatMap { $0.isEmpty ? nil : $0 }
+        let hasPoolMetadata = feedId != nil || cursor != nil
+        let syncState: FeedSyncStateRow?
+        if hasPoolMetadata {
+            guard sessionPin.previewEnabled == true,
+                  let url = channel.rssFeedUrl, !url.isEmpty,
+                  let feedId, let cursor,
+                  context.feedSync.featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
+            else { return false }
+            syncState = FeedSyncStateRow(
+                rssFeedUrl: url,
+                feedId: feedId,
+                syncCursor: cursor,
+                syncedAt: Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+            )
+        } else {
+            syncState = nil
+        }
+        do {
+            _ = try await context.database.feedRepository().applyFollow(
+                subscription: channel,
+                newestEpisode: newest,
+                syncState: syncState,
+                authGuard: guardSession
+            )
+        } catch {
+            return false
+        }
+        guard guardSession() else { return false }
+        NotificationCenter.default.post(name: ShowsShelfLayout.subscriptionsDidChange, object: nil)
+        return true
+    }
+
+    private func makeSnapshotGuard(_ snapshot: SearchLoadSnapshot) -> @Sendable () -> Bool {
+        let gate = loadGate
+        let token = snapshot.loadToken
+        if let context {
+            let identityGuard = makeFeedPoolSessionGuard(
+                auth: context.auth,
+                pin: snapshot.pin,
+                featureFlags: context.feedSync.featureFlags
+            )
+            return { gate.isCurrent(token) && identityGuard() }
+        }
+        return { gate.isCurrent(token) }
     }
 
     private func refreshFollowing() {
@@ -320,12 +482,32 @@ final class SearchFeedAddressViewController: UIViewController {
     }
 
     private func followTapped() {
-        guard case .loaded(let data) = phase, !isFollowing else { return }
+        guard case .loaded(let data) = phase, !isFollowing,
+              let snapshot = loadedSnapshot,
+              loadGate.isCurrent(snapshot.loadToken) else { return }
         isFollowing = true
         render()
+        let guardSession = makeSnapshotGuard(snapshot)
+        let subscribe = self.subscribe
         Task { [weak self] in
             guard let self else { return }
-            let ok = await self.subscribe(data)
+            let ok: Bool
+            if guardSession() {
+                if let subscribe {
+                    let result = await subscribe(data)
+                    ok = result && guardSession()
+                } else {
+                    ok = await Self.follow(
+                        context: self.context,
+                        data: data,
+                        pin: snapshot.pin,
+                        authGuard: guardSession
+                    )
+                }
+            } else {
+                ok = false
+            }
+            guard self.loadGate.isCurrent(snapshot.loadToken) else { return }
             if !ok {
                 self.isFollowing = false
                 self.render()
