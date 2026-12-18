@@ -205,7 +205,7 @@ public struct FeedSyncPlan: Equatable, Sendable {
                 var kept: [FeedEpisodeRow] = []
 
                 for wire in episodes {
-                    let row = makeEpisode(wire, localSubscription: local, rssFeedUrl: feedURL)
+                    let row = makeEpisode(wire, channel: channel, rssFeedUrl: feedURL)
                     processed.append(row)
 
                     if let enclosureUrl = row.enclosureUrl,
@@ -296,17 +296,17 @@ public struct FeedSyncPlan: Equatable, Sendable {
 
     private static func makeEpisode(
         _ wire: FeedSyncEpisode,
-        localSubscription: SubscriptionRow,
+        channel: FeedSyncChannel,
         rssFeedUrl: String
     ) -> FeedEpisodeRow {
-        FeedEpisodeRow(
-            title: wire.title.dartTrimmed(),
-            description: wire.description.dartTrimmed(),
+        FeedEpisodeMapping.episode(
+            title: wire.title,
+            description: wire.description,
             duration: wire.durationMs,
             enclosureUrl: wire.enclosureUrl,
             pubDate: wire.pubDateMs ?? wire.firstSeenMs,
             imageUrl: wire.imageUrl,
-            channelTitle: localSubscription.title,
+            channelTitle: channel.title,
             rssFeedUrl: rssFeedUrl,
             guid: wire.guid
         )
@@ -318,16 +318,18 @@ public struct FeedSyncPlan: Equatable, Sendable {
         rssFeedUrl: String,
         processedEpisodes: [FeedEpisodeRow]
     ) -> SubscriptionRow {
-        var subscription = SubscriptionRow()
+        var subscription = FeedEpisodeMapping.subscription(
+            rssFeedUrl: rssFeedUrl,
+            title: channel.title,
+            description: channel.description,
+            imageUrl: channel.imageUrl ?? "",
+            link: channel.link,
+            categories: channel.categories,
+            author: channel.author,
+            email: channel.email,
+            lastUpdated: nil
+        )
         subscription.id = localSubscription.id
-        subscription.rssFeedUrl = rssFeedUrl
-        subscription.title = channel.title?.dartTrimmed()
-        subscription.description = HtmlText.htmlToText(channel.description).dartTrimmed()
-        subscription.imageUrl = channel.imageUrl ?? ""
-        subscription.link = channel.link
-        subscription.categories = channel.categories.joined(separator: ",")
-        subscription.author = channel.author
-        subscription.email = channel.email
 
         let stored = localSubscription.lastUpdated
         let latest = processedEpisodes.compactMap(\.pubDate).max()

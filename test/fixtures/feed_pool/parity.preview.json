@@ -1,0 +1,20 @@
+{
+	"channel": {
+		"title": "  Parity Show  ",
+		"description": "<p>Channel <b>notes</b> &amp; info</p>",
+		"image_url": "https://cdn.example.test/parity-show.jpg",
+		"link": "https://example.test/parity",
+		"categories": ["Tech", "Science"],
+		"author": "  Parity Author  ",
+		"email": "parity@example.test"
+	},
+	"newest_episode": {
+		"guid": "guid-parity-latest",
+		"enclosure_url": "https://cdn.example.test/parity-latest.mp3",
+		"title": "Latest Episode",
+		"description": "Latest & top notes",
+		"duration_ms": 3723000,
+		"pub_date_ms": 1765022400000,
+		"image_url": "https://cdn.example.test/parity-show.jpg"
+	}
+}

@@ -112,7 +112,7 @@ final class ImportSheetViewController: UIViewController {
     convenience init(context: UIContext, plan: ImportPlan, filename: String?) {
         self.init(
             context: context,
-            importer: PodcastImporter(database: context.database),
+            importer: PodcastImporter(database: context.database, context: context),
             plan: plan,
             filename: filename,
             inboxLimit: { Int(context.settingsBox.current.maxFeedEpisodes) },
