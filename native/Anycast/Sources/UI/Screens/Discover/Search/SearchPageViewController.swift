@@ -1,6 +1,42 @@
 import UIKit
 import AnycastKit
 
+/// Compact Retry bar shown while already-loaded V2 rows stay visible after a
+/// later-page or cursor-recovery failure.
+@MainActor
+final class SearchPageRetryBar: UIView {
+    var onRetry: (() -> Void)?
+
+    init(accessibilityIdentifier: String) {
+        super.init(frame: .zero)
+        backgroundColor = Theme.surface
+        let label = UILabel()
+        label.text = "Couldn’t update"
+        label.font = TypographyV2.meta.font()
+        label.textColor = Theme.onSurfaceVariant
+        label.adjustsFontForContentSizeCategory = true
+        let button = AnycastButton.make(.secondary, title: "Retry", image: AppIcons.retry)
+        button.accessibilityIdentifier = accessibilityIdentifier
+        button.addAction(UIAction { [weak self] _ in self?.onRetry?() }, for: .touchUpInside)
+        let row = UIStackView(arrangedSubviews: [label, button])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = Spacing.sm
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Spacing.pageH),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Spacing.xs),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        self.accessibilityIdentifier = "search-update-failed"
+        isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+}
+
 /// The Search tab (lib/pages/discover.dart:104-313, 03 §2.6), its own tab at
 /// the trailing end of the tab bar since 2026-10-21. Header: the "Search"
 /// display title with Settings, then the Channels/Episodes tab strip over a
@@ -47,6 +83,14 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
     /// debug testing extension, in this file, can replace it.
     private var fetchChannels: @Sendable (String) async throws -> [SubscriptionRow]
     private var fetchEpisodes: @Sendable (String) async throws -> [APIClient.EpisodeWithChannel]
+    private var usesLegacySearchTransport = false
+    #if DEBUG
+    private var debugV2Channels: (@Sendable (String, String, String?) async throws -> SearchChannelsPage)?
+    private var debugV2Episodes: (@Sendable (String, String, String?) async throws -> SearchEpisodesPage)?
+    private var debugV1Channels: (@Sendable (String) async throws -> [SubscriptionRow])?
+    private var debugV1Episodes: (@Sendable (String) async throws -> [APIClient.EpisodeWithChannel])?
+    #endif
+    private var countryObserver: NSObjectProtocol?
     private var recentObservation = ObservationLoop()
     private var keyboardObservers: [NSObjectProtocol] = []
     /// This search has already written its query to Recent.
@@ -111,6 +155,16 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
         buildViewHierarchy()
         setResultsVisible(false)
         observeKeyboardFrame()
+        countryObserver = NotificationCenter.default.addObserver(
+            forName: SettingsCoordinator.countryCodeDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.viewModel.countryDidChange(
+                    to: self.context.settingsBox.current.countryCode
+                )
+            }
+        }
     }
 
     deinit {
@@ -118,6 +172,9 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
         MainActor.assumeIsolated {
             for observer in keyboardObservers {
                 NotificationCenter.default.removeObserver(observer)
+            }
+            if let countryObserver {
+                NotificationCenter.default.removeObserver(countryObserver)
             }
         }
     }
@@ -229,11 +286,44 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
             return
         }
 
-        viewModel = SearchPageViewModel(
-            searchText: query,
-            fetchChannels: channels ?? fetchChannels,
-            fetchEpisodes: episodes ?? fetchEpisodes
-        )
+        if let channels, let episodes {
+            viewModel = SearchPageViewModel(
+                searchText: query,
+                fetchChannels: channels,
+                fetchEpisodes: episodes
+            )
+        } else {
+            #if DEBUG
+            if let v2Channels = debugV2Channels, let v2Episodes = debugV2Episodes {
+                viewModel = SearchPageViewModel(
+                    searchText: query,
+                    country: context.settingsBox.current.countryCode,
+                    channelsV2: v2Channels,
+                    channelsV1: debugV1Channels ?? { _ in [] },
+                    episodesV2: v2Episodes,
+                    episodesV1: debugV1Episodes ?? { _ in [] }
+                )
+            } else if usesLegacySearchTransport {
+                viewModel = SearchPageViewModel(
+                    searchText: query,
+                    fetchChannels: fetchChannels,
+                    fetchEpisodes: fetchEpisodes
+                )
+            } else {
+                viewModel = SearchPageViewModel(
+                    searchText: query,
+                    api: context.api,
+                    country: context.settingsBox.current.countryCode
+                )
+            }
+            #else
+            viewModel = SearchPageViewModel(
+                searchText: query,
+                api: context.api,
+                country: context.settingsBox.current.countryCode
+            )
+            #endif
+        }
         channelsPage = SearchChannelsPageViewController(context: context, viewModel: viewModel)
         episodesPage = SearchEpisodesPageViewController(context: context, viewModel: viewModel)
         bindPages()
@@ -552,7 +642,7 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
 
 /// PodcastCard results; tap opens the Channel sheet.
 @MainActor
-final class SearchChannelsPageViewController: UIViewController, UICollectionViewDataSource, ScrollEdgePage {
+final class SearchChannelsPageViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, ScrollEdgePage {
 
     var onSwitchTab: (() -> Void)?
     var onRetry: (() -> Void)?
@@ -565,12 +655,16 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
     private let statusView = SearchSegmentStatusView()
     private var statusTop: NSLayoutConstraint?
     private let observation = ObservationLoop()
-    private var lastChannelSignature: [String?] = []
+    private var lastChannelSignature: [[String?]] = []
     /// The loading rule: skeleton rows only once the wait passes 300 ms.
     private let skeletonDelay = LoadingDelay()
     private(set) var showsSkeleton = false
     static let skeletonRowCount = 7
     private var renderedPresentation: SearchResultPresentation?
+    private let updateBar = SearchPageRetryBar(accessibilityIdentifier: "search-channels-retry")
+    private var updateBarTop: NSLayoutConstraint?
+    private var retryBarShown = false
+    private static let retryBarHeight: CGFloat = 48
 
     var resultFocusTarget: UIView { statusView.focusTarget }
 
@@ -613,10 +707,15 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
 
     var edgeScrollView: UIScrollView { collectionView }
     var topChromeInset: CGFloat = 0 {
-        didSet {
-            collectionView.contentInset.top = topChromeInset
-            statusTop?.constant = topChromeInset
-        }
+        didSet { applyTopInset() }
+    }
+
+    private func applyTopInset() {
+        let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 0.5
+        collectionView.contentInset.top = topChromeInset + (retryBarShown ? Self.retryBarHeight : 0)
+        statusTop?.constant = topChromeInset
+        updateBarTop?.constant = topChromeInset
+        if wasAtTop { collectionView.contentOffset.y = -collectionView.adjustedContentInset.top }
     }
 
     override func viewDidLoad() {
@@ -629,6 +728,7 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
                 _ = self.viewModel.channelsPhase
                 _ = self.viewModel.episodesPhase
                 _ = self.viewModel.channels
+                _ = self.viewModel.channelsPageFailed
             },
             onChange: { [weak self] in self?.render() }
         )
@@ -653,6 +753,7 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
         collectionView.keyboardDismissMode = .interactive
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.dataSource = self
+        collectionView.delegate = self
         collectionView.register(
             PodcastCardCell.self, forCellWithReuseIdentifier: PodcastCardCell.reuseIdentifier
         )
@@ -666,6 +767,17 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
             }
         }
         statusTop = statusView.install(in: view, topInset: topChromeInset)
+        updateBar.onRetry = { [weak self] in self?.viewModel.retry(tab: 0) }
+        updateBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(updateBar)
+        let barTop = updateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: topChromeInset)
+        updateBarTop = barTop
+        NSLayoutConstraint.activate([
+            barTop,
+            updateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            updateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            updateBar.heightAnchor.constraint(equalToConstant: Self.retryBarHeight),
+        ])
 
         NSLayoutConstraint.activate([
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -680,8 +792,19 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
             self?.render()
         }
         renderStatus(skeleton: skeleton)
+        let showsRetry = viewModel.channelsPageFailed
+        if showsRetry != retryBarShown {
+            retryBarShown = showsRetry
+            updateBar.isHidden = !showsRetry
+            applyTopInset()
+        }
 
-        let signature = viewModel.channels.map(\.rssFeedUrl)
+        let signature = viewModel.channels.map { channel in
+            [
+                channel.rssFeedUrl, channel.title, channel.description, channel.imageUrl,
+                channel.link, channel.categories, channel.author, channel.email,
+            ]
+        }
         let hadContent = !lastChannelSignature.isEmpty
         if signature != lastChannelSignature || skeleton != showsSkeleton {
             lastChannelSignature = signature
@@ -756,9 +879,13 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
                 guard let self else { return }
                 let seed = SubscriptionRow(
                     rssFeedUrl: content.rssFeedURL,
-                    title: content.title,
-                    description: content.description,
-                    imageUrl: content.imageURL
+                    title: channel.title ?? content.title,
+                    description: channel.description ?? content.description,
+                    imageUrl: channel.imageUrl ?? content.imageURL,
+                    link: channel.link,
+                    categories: channel.categories,
+                    author: channel.author,
+                    email: channel.email
                 )
                 ChannelViewController.present(
                     from: self,
@@ -770,13 +897,25 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
         }
         return cell
     }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !showsSkeleton, viewModel.channelsLoaded, !viewModel.channelsLoading,
+              !viewModel.channelsPageFailed, !viewModel.channelsLoadingMore else { return }
+        let top = -scrollView.adjustedContentInset.top
+        let hasScrolled = scrollView.contentOffset.y > top + 1
+        guard scrollView.contentSize.height > scrollView.bounds.height || hasScrolled else { return }
+        let remaining = scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height
+        if remaining < 300 {
+            Task { [weak self] in await self?.viewModel.loadMoreIfNeeded(tab: 0) }
+        }
+    }
 }
 
 // MARK: - Episodes page (discover.dart:204-293)
 
 /// Covered episode cards with the list-owned Play · Add · Details group.
 @MainActor
-final class SearchEpisodesPageViewController: UIViewController, UICollectionViewDataSource, ScrollEdgePage {
+final class SearchEpisodesPageViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, ScrollEdgePage {
 
     var onSwitchTab: (() -> Void)?
     var onRetry: (() -> Void)?
@@ -803,7 +942,8 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
     private var actionIDs: [String?] = []
     private let playbackObservation = ObservationLoop()
     private let modelObservation = ObservationLoop()
-    private var lastEpisodeSignature: [String?] = []
+    private var lastEpisodeSignature: [APIClient.EpisodeWithChannel] = []
+    private var lastEpisodeOrder: [String?] = []
     private var renderedPresentation: SearchResultPresentation?
     /// The loading rule: skeleton cards only once the wait passes 300 ms.
     private let skeletonDelay = LoadingDelay()
@@ -812,6 +952,10 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
     /// Set when a new result list replaces the old one; the entrance plays
     /// once it can (`CardEntranceAnimator`). Pagination is not a new list.
     private var needsEntrance = false
+    private let updateBar = SearchPageRetryBar(accessibilityIdentifier: "search-episodes-retry")
+    private var updateBarTop: NSLayoutConstraint?
+    private var retryBarShown = false
+    private static let retryBarHeight: CGFloat = 48
 
     init(context: UIContext, viewModel: SearchPageViewModel) {
         self.context = context
@@ -830,10 +974,15 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
 
     var edgeScrollView: UIScrollView { collectionView }
     var topChromeInset: CGFloat = 0 {
-        didSet {
-            collectionView.contentInset.top = topChromeInset
-            statusTop?.constant = topChromeInset
-        }
+        didSet { applyTopInset() }
+    }
+
+    private func applyTopInset() {
+        let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 0.5
+        collectionView.contentInset.top = topChromeInset + (retryBarShown ? Self.retryBarHeight : 0)
+        statusTop?.constant = topChromeInset
+        updateBarTop?.constant = topChromeInset
+        if wasAtTop { collectionView.contentOffset.y = -collectionView.adjustedContentInset.top }
     }
 
     override func viewDidLoad() {
@@ -847,6 +996,7 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
                 _ = self.viewModel.channelsPhase
                 _ = self.viewModel.episodesPhase
                 _ = self.viewModel.episodes
+                _ = self.viewModel.episodesPageFailed
             },
             onChange: { [weak self] in self?.render() }
         )
@@ -894,6 +1044,7 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
         collectionView.keyboardDismissMode = .interactive
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.dataSource = self
+        collectionView.delegate = self
         binder.register(in: collectionView)
         view.addSubview(collectionView)
 
@@ -905,6 +1056,17 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
             }
         }
         statusTop = statusView.install(in: view, topInset: topChromeInset)
+        updateBar.onRetry = { [weak self] in self?.viewModel.retry(tab: 1) }
+        updateBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(updateBar)
+        let barTop = updateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: topChromeInset)
+        updateBarTop = barTop
+        NSLayoutConstraint.activate([
+            barTop,
+            updateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            updateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            updateBar.heightAnchor.constraint(equalToConstant: Self.retryBarHeight),
+        ])
 
         NSLayoutConstraint.activate([
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -954,13 +1116,23 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
             self?.render()
         }
         renderStatus(skeleton: skeleton)
+        let showsRetry = viewModel.episodesPageFailed
+        if showsRetry != retryBarShown {
+            retryBarShown = showsRetry
+            updateBar.isHidden = !showsRetry
+            applyTopInset()
+        }
 
-        let signature = viewModel.episodes.map(\.episode.enclosureUrl)
+        let signature = viewModel.episodes
         if signature != lastEpisodeSignature || skeleton != showsSkeleton {
+            let previousSignature = lastEpisodeSignature
+            let previousOrder = lastEpisodeOrder
             lastEpisodeSignature = signature
+            let currentOrder = signature.map(\.episode.enclosureUrl)
+            lastEpisodeOrder = currentOrder
             // Skeleton cards are not episodes: nothing for the action
             // controller to find behind them.
-            let episodes = skeleton ? [] : viewModel.episodes
+            let episodes = skeleton ? [] : signature
             let ids = ListActionIdentity.ids(for: episodes.map(\.episode.enclosureUrl))
             let apply = {
                 self.showsSkeleton = skeleton
@@ -978,9 +1150,13 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
                 UIView.performWithoutAnimation(apply)
             }
             refreshMembership()
-            // A kept group means the same result list grew or reordered;
-            // replaying the entrance would fade the cards under it.
+            // Only a replacement list enters; appending a page or refreshing
+            // the same enclosure order in place keeps the existing cards.
+            let appended = !previousSignature.isEmpty
+                && signature.starts(with: previousSignature)
+            let sameOrder = !previousOrder.isEmpty && previousOrder == currentOrder
             needsEntrance = !skeleton && !signature.isEmpty && !keptGroup
+                && !appended && !sameOrder
             playEntranceIfNeeded()
         }
     }
@@ -1060,6 +1236,18 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
         }
         return cell
     }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !showsSkeleton, viewModel.episodesLoaded, !viewModel.episodesLoading,
+              !viewModel.episodesPageFailed, !viewModel.episodesLoadingMore else { return }
+        let top = -scrollView.adjustedContentInset.top
+        let hasScrolled = scrollView.contentOffset.y > top + 1
+        guard scrollView.contentSize.height > scrollView.bounds.height || hasScrolled else { return }
+        let remaining = scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height
+        if remaining < 300 {
+            Task { [weak self] in await self?.viewModel.loadMoreIfNeeded(tab: 1) }
+        }
+    }
 }
 
 #if DEBUG
@@ -1081,7 +1269,27 @@ extension SearchPageViewController {
     ) {
         fetchChannels = channels
         fetchEpisodes = episodes
+        usesLegacySearchTransport = true
+        debugV2Channels = nil
+        debugV2Episodes = nil
+        debugV1Channels = nil
+        debugV1Episodes = nil
     }
+
+    func setV2SearchTransport(
+        channelsV2: @escaping @Sendable (String, String, String?) async throws -> SearchChannelsPage,
+        channelsV1: @escaping @Sendable (String) async throws -> [SubscriptionRow],
+        episodesV2: @escaping @Sendable (String, String, String?) async throws -> SearchEpisodesPage,
+        episodesV1: @escaping @Sendable (String) async throws -> [APIClient.EpisodeWithChannel]
+    ) {
+        debugV2Channels = channelsV2
+        debugV2Episodes = episodesV2
+        debugV1Channels = channelsV1
+        debugV1Episodes = episodesV1
+        usesLegacySearchTransport = false
+    }
+
+    var searchViewModelForTests: SearchPageViewModel { viewModel }
 
     var searchFieldForTests: UITextField { activeSearchField }
 

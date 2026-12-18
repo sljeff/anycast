@@ -5,7 +5,7 @@ import AnycastKit
 /// `listChannelsByCategoryId` PodcastCard list with the shared loading skeleton and
 /// the centered empty / failed state. No pull-to-refresh (03 §3.3).
 @MainActor
-final class DiscoverCategoryPageViewController: UIViewController, UICollectionViewDataSource, ScrollEdgePage {
+final class DiscoverCategoryPageViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate, ScrollEdgePage {
 
     private let context: UIContext
     private let model: DiscoverCategoryPageModel
@@ -19,7 +19,7 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
     private var showsSkeleton = false
     static let skeletonRowCount = 7
     private let observation = ObservationLoop()
-    private var lastChannelSignature: [String?] = []
+    private var lastChannelSignature: [[String?]] = []
 
     init(context: UIContext, model: DiscoverCategoryPageModel) {
         self.context = context
@@ -87,6 +87,7 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
         collectionView.keyboardDismissMode = .interactive
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.dataSource = self
+        collectionView.delegate = self
         collectionView.register(
             PodcastCardCell.self, forCellWithReuseIdentifier: PodcastCardCell.reuseIdentifier
         )
@@ -190,12 +191,15 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
         }
 
         let skeleton = display == .skeleton
-        let signature = model.channels.map(\.rssFeedUrl)
+        let signature = model.channels.map(Self.rowSignature)
         let hadContent = !lastChannelSignature.isEmpty
         if signature != lastChannelSignature || skeleton != showsSkeleton {
             lastChannelSignature = signature
             let startsSkeleton = skeleton && !showsSkeleton
             showsSkeleton = skeleton
+            // Equal-length replacements, reorderings and metadata updates
+            // reload the collection so prepared offscreen cells are rebuilt
+            // with the new rows too.
             UIView.performWithoutAnimation {
                 collectionView.reloadData()
             }
@@ -211,6 +215,59 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
                 let cards = collectionView.visibleCells.filter { $0 is PodcastCardCell }
                 MotionArrival.reveal(in: collectionView, cells: cards, staggered: true)
             }
+        }
+    }
+
+    private static func rowSignature(_ row: SubscriptionRow) -> [String?] {
+        [
+            row.rssFeedUrl, row.title, row.description, row.imageUrl,
+            row.link, row.categories, row.author, row.email,
+        ]
+    }
+
+    /// Resolves the tap seed from the model at tap time by feed URL, so a
+    /// same-URL refresh never opens the Channel page with stale metadata and
+    /// a row URL that disappeared from the current list is ignored.
+    func seedForTappedCard(_ content: PodcastCardContent) -> SubscriptionRow? {
+        guard let current = model.channels.first(where: {
+            $0.rssFeedUrl == content.rssFeedURL
+        }) else { return nil }
+        return SubscriptionRow(
+            rssFeedUrl: current.rssFeedUrl ?? content.rssFeedURL,
+            title: current.title ?? "",
+            description: current.description ?? "",
+            imageUrl: current.imageUrl,
+            link: current.link,
+            categories: current.categories,
+            author: current.author,
+            email: current.email
+        )
+    }
+
+    private func configureCardCell(_ cell: PodcastCardCell, at indexPath: IndexPath) {
+        guard model.channels.indices.contains(indexPath.item) else { return }
+        let channel = model.channels[indexPath.item]
+        cell.setPosition(
+            isFirst: indexPath.item == 0, isLast: indexPath.item == model.channels.count - 1
+        )
+        cell.configure(
+            PodcastCardContent(
+                rssFeedURL: channel.rssFeedUrl ?? "",
+                title: channel.title ?? "",
+                description: channel.description ?? "",
+                imageURL: channel.imageUrl
+            )
+        )
+        // PodcastCard tap → Channel sheet (card.dart:330-342); the card row
+        // seeds the channel header immediately from the latest model row.
+        cell.onTap = { [weak self] content in
+            guard let self, let seed = self.seedForTappedCard(content) else { return }
+            ChannelViewController.present(
+                from: self,
+                context: self.context,
+                rssFeedURL: content.rssFeedURL,
+                seed: seed
+            )
         }
     }
 
@@ -234,36 +291,29 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
             return cell
         }
         if model.channels.indices.contains(indexPath.item) {
-            let channel = model.channels[indexPath.item]
-            cell.setPosition(
-                isFirst: indexPath.item == 0, isLast: indexPath.item == model.channels.count - 1
-            )
-            cell.configure(
-                PodcastCardContent(
-                    rssFeedURL: channel.rssFeedUrl ?? "",
-                    title: channel.title ?? "",
-                    description: channel.description ?? "",
-                    imageURL: channel.imageUrl
-                )
-            )
-            // PodcastCard tap → Channel sheet (card.dart:330-342); the card
-            // row seeds the channel header immediately.
-            cell.onTap = { [weak self] content in
-                guard let self else { return }
-                let seed = SubscriptionRow(
-                    rssFeedUrl: content.rssFeedURL,
-                    title: content.title,
-                    description: content.description,
-                    imageUrl: content.imageURL
-                )
-                ChannelViewController.present(
-                    from: self,
-                    context: self.context,
-                    rssFeedURL: content.rssFeedURL,
-                    seed: seed
-                )
-            }
+            configureCardCell(cell, at: indexPath)
         }
         return cell
+    }
+
+    // MARK: - Paging
+
+    /// Near the end of the visible V2 page requests the next cursor page.
+    /// The model owns the single-in-flight and terminal-cursor guards.
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !model.isLoading, !model.isFetching, !model.updateFailed else { return }
+        let top = -scrollView.adjustedContentInset.top
+        let hasScrolled = scrollView.contentOffset.y > top + 1
+        guard scrollView.contentSize.height > scrollView.bounds.height || hasScrolled else {
+            return
+        }
+        let remaining = scrollView.contentSize.height
+            - scrollView.contentOffset.y
+            - scrollView.bounds.height
+        if remaining < 300 {
+            Task { [weak self] in
+                await self?.model.loadMoreIfNeeded()
+            }
+        }
     }
 }
