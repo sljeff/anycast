@@ -50,6 +50,11 @@ final class UIContext {
 
     // Repositories — async; screens never touch SQLite on the main actor.
     let database: AppDatabase
+    let momentRepository: MomentRepository
+    /// App-owned serialized queue shared by UI writes, claim, and deletion.
+    let momentsWriteQueue: MomentsWriteQueue
+    /// Gate that blocks Moments access/claim until the legacy import resolves.
+    let momentsImportGate: MomentsImportGate
 
     /// The anycast.website API client with the auth token provider wired.
     let api: APIClient
@@ -73,6 +78,8 @@ final class UIContext {
     let auth: AuthController
     let purchases: RevenueCatController
     let palette: PaletteService
+    /// App-level Moments sync coordinator, when the composition root built it.
+    let momentsSync: MomentsSyncController?
 
     // Navigation.
     let tabs: TabNavigation
@@ -95,9 +102,22 @@ final class UIContext {
         translations: TranslationPollController,
         settingsBox: SettingsBox,
         auth: AuthController,
-        purchases: RevenueCatController
+        purchases: RevenueCatController,
+        momentsSync: MomentsSyncController? = nil,
+        momentsImportGate: MomentsImportGate? = nil
     ) {
         self.database = database
+        let repository = database.momentRepository()
+        self.momentRepository = repository
+        let resolvedGate = momentsImportGate ?? momentsSync?.importGate ?? MomentsImportGate.resolved()
+        self.momentsImportGate = resolvedGate
+        if let momentsSync {
+            self.momentsWriteQueue = momentsSync.writeQueue
+        } else {
+            self.momentsWriteQueue = MomentsWriteQueue(
+                repository: repository, auth: auth, importGate: resolvedGate
+            )
+        }
         self.api = api
         self.paths = paths
         self.wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
@@ -114,6 +134,7 @@ final class UIContext {
         )
         self.auth = auth
         self.purchases = purchases
+        self.momentsSync = momentsSync
         self.palette = PaletteService.shared
         self.tabs = TabNavigation()
         self.loginPrompt = LoginPromptCoordinator()

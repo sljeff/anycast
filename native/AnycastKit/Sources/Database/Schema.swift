@@ -8,7 +8,7 @@ public enum Schema {
 
     /// `PRAGMA user_version` — the database schema version, not the app
     /// version (AGENTS.md).
-    public static let version = 6
+    public static let version = 7
 
     /// Historical migration steps, ported from `migrations` in helper.dart.
     /// Keys are target schema versions; released steps are append-only.
@@ -24,7 +24,7 @@ public enum Schema {
         5: [
             "ALTER TABLE historyEpisode ADD COLUMN lastPlayedAt INTEGER",
         ],
-        // 5 -> 6. V2 Modal word-level transcript metadata. Existing rows keep
+        // 5 -> 6. V2 word-level transcript metadata. Existing rows keep
         // NULL engine/granularity/wordPayloadPath and payloadVersion = 1, so
         // they continue rendering seamlessly at line granularity.
         6: [
@@ -33,6 +33,54 @@ public enum Schema {
             "ALTER TABLE subtitle ADD COLUMN payloadVersion INTEGER DEFAULT 1",
             "ALTER TABLE subtitle ADD COLUMN wordPayloadPath TEXT",
         ],
+        // 6 -> 7. Owner-scoped Moments plus device-level sync state. The
+        // same statements are part of the fresh-install creators below.
+        7: momentSchemaStatements,
+    ]
+
+    /// Schema v7 additions shared byte-for-byte by fresh installs and the
+    /// 6 -> 7 migration: the owner-scoped `moment` table with both query
+    /// indexes, and the key/value `syncState` table.
+    private static let momentSchemaStatements: [String] = [
+        """
+        CREATE TABLE IF NOT EXISTS moment (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          episodeTitle TEXT NOT NULL,
+          showTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startMilliseconds INTEGER NOT NULL,
+          endMilliseconds INTEGER NOT NULL,
+          quoteText TEXT NOT NULL,
+          translationText TEXT,
+          note TEXT,
+          source TEXT NOT NULL,
+          createdAt INTEGER NOT NULL,
+          updatedAt INTEGER NOT NULL,
+          deletedAt INTEGER,
+          localRevision INTEGER NOT NULL DEFAULT 1,
+          dirty INTEGER NOT NULL DEFAULT 1,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAt INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS moment_owner_enclosure_deleted_idx
+        ON moment (ownerScope, enclosureUrl, deletedAt)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS moment_owner_pending_idx
+        ON moment (ownerScope, dirty, syncRejected, id)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS syncState (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )
+        """,
     ]
 
     /// Table creators in creation order (helper.dart:17-27).
@@ -146,7 +194,7 @@ public enum Schema {
           language TEXT
         )
         """,
-    ]
+    ] + momentSchemaStatements
 
     /// Locale → (country, language) default derivation, ported from
     /// settingsTableCreator (settings.dart:24-32). Dart's

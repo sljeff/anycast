@@ -116,8 +116,19 @@ final class SubtitlesPageViewController: UIViewController {
     private let progressLoop = ObservationLoop()
     private var languageObserver: NSObjectProtocol?
     private var momentsObserver: NSObjectProtocol?
-    /// Where kept moments live; tests inject their own.
-    var momentStore: MomentStore = .shared
+    /// Where kept moments live; tests may inject their own repository.
+    var momentRepository: MomentRepository {
+        didSet {
+            momentWriteQueue = MomentsWriteQueue(
+                repository: momentRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        }
+    }
+    private var momentWriteQueue: MomentsWriteQueue
+    private var keptMoments: [Moment] = []
+    private var keptMomentsScope: String = ""
 
     #if DEBUG
     private var demoMode = false
@@ -130,6 +141,8 @@ final class SubtitlesPageViewController: UIViewController {
         displayStore: TranscriptDisplayPreferencesStore = TranscriptDisplayPreferencesStore()
     ) {
         self.context = context
+        self.momentRepository = context.momentRepository
+        self.momentWriteQueue = context.momentsWriteQueue
         self.displayStore = displayStore
         self.display = displayStore.load()
         super.init(nibName: nil, bundle: nil)
@@ -262,11 +275,17 @@ final class SubtitlesPageViewController: UIViewController {
             }
         }
 
-        // A moment kept or removed elsewhere (the Library) moves the marks.
+        // A moment kept or removed elsewhere (the Library, another
+        // controller, or sync reconciliation) moves the marks.
         momentsObserver = NotificationCenter.default.addObserver(
-            forName: MomentStore.didChange, object: nil, queue: .main
+            forName: MomentRepository.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.syncKeptMarks() }
+            Task { @MainActor [weak self] in
+                await self?.reloadKeptMoments()
+            }
+        }
+        Task { [weak self] in
+            await self?.reloadKeptMoments()
         }
 
         #if DEBUG
@@ -1256,7 +1275,12 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func seek(toMilliseconds milliseconds: Int) {
         #if DEBUG
-        if demoMode { demoPositionMilliseconds = milliseconds }
+        if demoMode {
+            // The injected demo transcript has no audio; never steer the live
+            // player (or its network error state) from demo taps.
+            demoPositionMilliseconds = milliseconds
+            return
+        }
         #endif
         Task { await context.playback.seek(Int64(milliseconds)) }
     }
@@ -1457,10 +1481,38 @@ final class SubtitlesPageViewController: UIViewController {
             return
         }
         lyricsView.keptStarts = Set(
-            momentStore.all
+            keptMoments
                 .filter { Self.trimmedURL($0.enclosureURL) == url }
                 .map(\.startMilliseconds)
         )
+    }
+
+    private func reloadKeptMoments() async {
+        let scope = context.auth.currentUID ?? ""
+        let generation = context.auth.authGeneration
+        if scope != keptMomentsScope {
+            keptMomentsScope = scope
+            keptMoments = []
+            syncKeptMarks()
+            refreshStripKept()
+        }
+        guard context.momentsImportGate.isResolved else { return }
+        do {
+            let loaded = try await momentRepository.listActiveMoments(ownerScope: scope)
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == keptMomentsScope
+            else { return }
+            keptMoments = loaded
+        } catch {
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == keptMomentsScope
+            else { return }
+            keptMoments = []
+        }
+        syncKeptMarks()
+        refreshStripKept()
     }
 
     private func currentLyricLines() -> [LyricLine] {
@@ -1519,7 +1571,11 @@ final class SubtitlesPageViewController: UIViewController {
 
     private func isKept(_ index: Int) -> Bool {
         guard lyricsView.lines.indices.contains(index), !lyricsView.lines[index].isUntranscribedGap, let url = loadedURL else { return false }
-        return momentStore.contains(episode: url, start: lyricsView.lines[index].startMilliseconds)
+        let trimmed = Self.trimmedURL(url)
+        let start = lyricsView.lines[index].startMilliseconds
+        return keptMoments.contains {
+            Self.trimmedURL($0.enclosureURL) == trimmed && $0.startMilliseconds == start
+        }
     }
 
     private func copyLine(_ index: Int) {
@@ -1615,22 +1671,57 @@ final class SubtitlesPageViewController: UIViewController {
         let line = lyricsView.lines[index]
         guard !line.isUntranscribedGap else { return }
         Haptics.tap()
-        if momentStore.contains(episode: source.enclosureURL, start: line.startMilliseconds) {
-            momentStore.remove(episode: source.enclosureURL, start: line.startMilliseconds)
-            showToast("Moment removed")
+        guard context.momentsImportGate.isResolved else {
+            showToast("Couldn't keep this moment")
             return
         }
-        let result = momentStore.add(Moment(
+        let trimmedEpisode = Self.trimmedURL(source.enclosureURL)
+        let kept = keptMoments.contains {
+            Self.trimmedURL($0.enclosureURL) == trimmedEpisode
+                && $0.startMilliseconds == line.startMilliseconds
+        }
+        if kept {
+            let task = momentWriteQueue.remove(
+                episode: source.enclosureURL,
+                startMilliseconds: line.startMilliseconds
+            )
+            Task { @MainActor [weak self] in
+                let result = await task.value
+                guard let self else { return }
+                switch result {
+                case .success(let removed):
+                    self.showToast(removed ? "Moment removed" : "Couldn't remove this moment")
+                case .failure:
+                    self.showToast("Couldn't remove this moment")
+                }
+                await self.reloadKeptMoments()
+            }
+            return
+        }
+        let moment = Moment(
             enclosureURL: source.enclosureURL,
             rssFeedURL: source.rssFeedURL,
             episodeTitle: source.episodeTitle,
             showTitle: source.showTitle,
             artworkURL: source.artworkURL,
             startMilliseconds: line.startMilliseconds,
+            endMilliseconds: line.endMilliseconds ?? line.startMilliseconds,
             text: line.text.trimmingCharacters(in: .whitespacesAndNewlines),
-            translation: line.translation
-        ))
-        showToast(result == .failed ? "Couldn't keep this moment" : "Moment kept")
+            translation: line.translation,
+            source: .transcript
+        )
+        let task = momentWriteQueue.add(moment)
+        Task { @MainActor [weak self] in
+            let result = await task.value
+            guard let self else { return }
+            switch result {
+            case .success(let addResult):
+                self.showToast(addResult == .failed ? "Couldn't keep this moment" : "Moment kept")
+            case .failure:
+                self.showToast("Couldn't keep this moment")
+            }
+            await self.reloadKeptMoments()
+        }
     }
 
     // MARK: - ••• menu
@@ -1756,7 +1847,7 @@ final class SubtitlesPageViewController: UIViewController {
         let sheet = EpisodeSummarySheetViewController(
             context: context,
             episode: episode,
-            momentStore: momentStore,
+            momentRepository: momentRepository,
             onJumpToMilliseconds: { [weak self] milliseconds in
                 self?.handleSheetJump(toMilliseconds: milliseconds)
             }

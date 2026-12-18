@@ -354,7 +354,8 @@ enum EpisodeSummaryMomentFactory {
             artworkURL: episode.artworkURL,
             startMilliseconds: max(0, seconds) * 1_000,
             text: text,
-            translation: hasOriginal ? quote.text : nil
+            translation: hasOriginal ? quote.text : nil,
+            source: .summaryQuote
         )
     }
 }

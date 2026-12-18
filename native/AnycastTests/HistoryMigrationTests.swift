@@ -84,6 +84,28 @@ struct HistoryMigrationTests {
         #expect(kept.map(\.enclosureUrl) == ["https://newer.example/b.mp3"])
     }
 
+    @Test("v5 and v6 fixture databases upgrade directly to v7 keeping history rows")
+    func v5AndV6HistoryRowsSurvive() async throws {
+        for (bucket, expectedURL) in [
+            ("moments/v5_rc45", "https://example.test/rc45-ep.mp3"),
+            ("moments/v6", "https://example.test/v6-ep.mp3"),
+        ] {
+            let sandbox = try RepoAssets.sandboxedCopy(ofFixtureDirectory: bucket)
+            let database = try await AppDatabase.openAt(
+                sandbox.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
+            )
+            defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
+
+            let rows = try await database.historyRepository().listAll()
+            #expect(rows.count == 1, "\(bucket): history row kept")
+            #expect(rows.first?.enclosureUrl == expectedURL)
+            let version = try await database.queue.read { db in
+                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            }
+            #expect(version == Schema.version)
+        }
+    }
+
     @Test("a newly played row sorts above NULL rows; legacy rows keep id-DESC order")
     func playedRowSortsAboveNullRows() async throws {
         let (database, directory) = try await openUpgraded()

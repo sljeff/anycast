@@ -16,7 +16,8 @@ struct LibrarySheetTests {
     private struct Fixture {
         let context: UIContext
         let database: AppDatabase
-        let momentStore: MomentStore
+        let momentRepository: MomentRepository
+        let ownerScope: String
         let directory: URL
         let window: UIWindow
         let appKeyWindow: UIWindow?
@@ -25,6 +26,7 @@ struct LibrarySheetTests {
             appKeyWindow?.makeKey()
             window.rootViewController = nil
             window.isHidden = true
+            try? database.queue.close()
             try? FileManager.default.removeItem(at: directory)
         }
     }
@@ -53,7 +55,8 @@ struct LibrarySheetTests {
                 lastPlayedAt: now - Int64(index) * 3_600_000
             ))
         }
-        let store = MomentStore(fileURL: directory.appendingPathComponent("moments.json"))
+        let repository = database.momentRepository()
+        let ownerScope = context.auth.currentUID ?? ""
         if moments {
             let texts = [
                 "We tend to remember the first line of a story and forget the last.",
@@ -61,14 +64,14 @@ struct LibrarySheetTests {
                 "The interesting part is not that the system failed. The interesting part is that nobody noticed for eleven years, because every dashboard they trusted was measuring the thing that had already been fixed, and the thing that was actually broken had no dashboard at all.",
             ]
             for (index, text) in texts.enumerated() {
-                store.add(Moment(
+                _ = try await repository.add(Moment(
                     enclosureURL: "https://example.test/history-\(index + 1).mp3",
                     episodeTitle: "Episode \(index + 1)",
                     showTitle: shows[index].title ?? "",
                     startMilliseconds: [12 * 60_000 + 40_000, 5 * 60_000 + 3_000, 61 * 60_000 + 9_000][index],
                     text: text,
                     createdAt: Date(timeIntervalSince1970: 1_000 + Double(index))
-                ))
+                ), ownerScope: ownerScope)
             }
         }
         let scene = UIApplication.shared.connectedScenes
@@ -82,8 +85,8 @@ struct LibrarySheetTests {
         window.rootViewController = root
         window.isHidden = false
         return Fixture(
-            context: context, database: database, momentStore: store,
-            directory: directory, window: window, appKeyWindow: appKey
+            context: context, database: database, momentRepository: repository,
+            ownerScope: ownerScope, directory: directory, window: window, appKeyWindow: appKey
         )
     }
 
@@ -150,7 +153,7 @@ struct LibrarySheetTests {
         defer { fixture.cleanUp() }
         let sheet = LibrarySheetViewController(
             context: fixture.context, shows: Self.shows,
-            database: fixture.database, momentStore: fixture.momentStore
+            database: fixture.database, momentRepository: fixture.momentRepository
         )
         try await Self.present(sheet, in: fixture)
         sheet.sheetPresentationController?.selectedDetentIdentifier = .large
@@ -214,7 +217,7 @@ struct LibrarySheetTests {
         defer { fixture.cleanUp() }
         let sheet = LibrarySheetViewController(
             context: fixture.context, shows: Self.shows,
-            database: fixture.database, momentStore: fixture.momentStore
+            database: fixture.database, momentRepository: fixture.momentRepository
         )
         try await Self.present(sheet, in: fixture)
         let texts = Self.texts(in: sheet.view)
@@ -231,7 +234,7 @@ struct LibrarySheetTests {
         defer { fixture.cleanUp() }
         let sheet = LibrarySheetViewController(
             context: fixture.context, shows: Self.shows,
-            database: fixture.database, momentStore: fixture.momentStore
+            database: fixture.database, momentRepository: fixture.momentRepository
         )
         try await Self.present(sheet, in: fixture)
         let grid = try #require(Self.collectionView(in: sheet))
@@ -241,18 +244,120 @@ struct LibrarySheetTests {
             let cell = try #require(Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
                 .first { $0.quoteLabel.text == text && !$0.isHidden })
             cell.onDelete?()
-            try await Task.sleep(for: .milliseconds(300))
+            try await Task.sleep(for: .milliseconds(500))
         }
         #expect(sheet.moments.count == 1)
-        #expect(fixture.momentStore.all.count == 1)
+        #expect(try await fixture.momentRepository.listActive(ownerScope: fixture.ownerScope).count == 1)
         let lastText = try #require(sheet.moments.first?.text)
         let last = try #require(Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
             .first { $0.quoteLabel.text == lastText && !$0.isHidden })
         last.onDelete?()
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(500))
         #expect(sheet.moments.isEmpty)
         #expect(Self.texts(in: sheet.view).contains("Moments"))
         #expect(Self.texts(in: sheet.view).contains("Hold a transcript line to keep it here."))
+    }
+
+    @Test("Library moments clear immediately on UID switch, key items by scope, and reconfigure same-ID updates")
+    func momentsOwnerScopeIsolationAndReconfigure() async throws {
+        guard let fixture = try await Self.makeFixture(moments: false, history: 0) else { return }
+        defer {
+            fixture.context.auth.setCurrentUID(nil)
+            fixture.cleanUp()
+        }
+        fixture.context.auth.setCurrentUID(nil)
+        let shared = UUID()
+        let episode = "https://example.test/shared.mp3"
+        func addRow(_ quote: String, scope: String) async throws {
+            _ = try await fixture.momentRepository.add(Moment(
+                id: shared, enclosureURL: episode, episodeTitle: "Ep", showTitle: "Show",
+                startMilliseconds: 1_000, text: quote
+            ), ownerScope: scope)
+        }
+        try await addRow("anonymous X", scope: "")
+        try await addRow("Account A X", scope: "uid-A")
+        try await addRow("Account B X", scope: "uid-B")
+
+        let sheet = LibrarySheetViewController(
+            context: fixture.context, shows: Self.shows,
+            database: fixture.database, momentRepository: fixture.momentRepository
+        )
+        try await Self.present(sheet, in: fixture)
+        let grid = try #require(Self.collectionView(in: sheet))
+        let initialCell = try #require(
+            Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
+                .first { $0.quoteLabel.text == "anonymous X" }
+        )
+        #expect(sheet.moments.map(\.text) == ["anonymous X"])
+
+        // Switch to A: previous snapshot is cleared synchronously and the
+        // same UUID is keyed under the new scope, never reusing A's old cell.
+        fixture.context.auth.setCurrentUID("uid-A")
+        #expect(sheet.moments.isEmpty, "previous account snapshot clears immediately")
+        for _ in 0..<100 {
+            if sheet.moments.map(\.text) == ["Account A X"] { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(sheet.moments.map(\.text) == ["Account A X"])
+        fixture.window.layoutIfNeeded()
+        #expect(Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
+            .contains { $0.quoteLabel.text == "Account A X" && !$0.isHidden })
+        #expect(!Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
+            .contains { $0.quoteLabel.text == "anonymous X" && !$0.isHidden })
+        _ = initialCell
+
+        // Same UUID under B renders B's content; A's rows stay untouched.
+        fixture.context.auth.setCurrentUID("uid-B")
+        for _ in 0..<100 {
+            if sheet.moments.map(\.text) == ["Account B X"] { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(sheet.moments.map(\.text) == ["Account B X"])
+        #expect(try await fixture.momentRepository.listActive(ownerScope: "uid-A").map(\.quoteText) == ["Account A X"])
+        #expect(try await fixture.momentRepository.listActive(ownerScope: "").map(\.quoteText) == ["anonymous X"])
+
+        // Mark B's row clean as if already uploaded, then apply a same-ID
+        // remote update and verify the displayed cell reconfigures.
+        let bRow = try #require(
+            try await fixture.momentRepository.fetch(ownerScope: "uid-B", id: shared.uuidString)
+        )
+        try await fixture.momentRepository.applySync(
+            ownerScope: "uid-B",
+            submittedRevisions: [shared.uuidString.lowercased(): bRow.localRevision],
+            acks: [V2MomentAck(id: shared.uuidString.lowercased(), status: .applied, serverSeq: 0)],
+            changes: [], nextCursor: 0, serverTimeMs: 1
+        )
+        let updated = V2MomentDTO(
+            id: shared.uuidString.lowercased(), enclosureURL: episode,
+            rssFeedURL: nil, episodeTitle: "Ep", showTitle: "Show", artworkURL: nil,
+            startMs: 1_000, endMs: 1_000, quoteText: "Remote B updated",
+            translationText: nil, note: nil, source: "transcript",
+            createdAtMs: 1_000, updatedAtMs: 9_000, deletedAtMs: nil, serverSeq: 1
+        )
+        try await fixture.momentRepository.applySync(
+            ownerScope: "uid-B", submittedRevisions: [:], acks: [],
+            changes: [updated], nextCursor: 1, serverTimeMs: 9_000
+        )
+        for _ in 0..<100 {
+            if sheet.moments.map(\.text) == ["Remote B updated"] { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(sheet.moments.map(\.text) == ["Remote B updated"])
+        fixture.window.layoutIfNeeded()
+        #expect(Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
+            .contains { $0.quoteLabel.text == "Remote B updated" && !$0.isHidden })
+
+        // Failed read on a later scope switch must leave the sheet empty,
+        // never showing the previous account's rows.
+        try await fixture.database.queue.write { db in
+            try db.execute(sql: "DROP TABLE moment")
+        }
+        fixture.context.auth.setCurrentUID(nil)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(sheet.moments.isEmpty)
+        fixture.window.layoutIfNeeded()
+        #expect(!Self.allViews(in: grid).compactMap { $0 as? MomentRowCell }
+            .contains { $0.quoteLabel.text == "Remote B updated" && !$0.isHidden })
     }
 
     // MARK: - Transcript
@@ -263,7 +368,7 @@ struct LibrarySheetTests {
         guard let fixture = try await Self.makeFixture(moments: false, history: 0) else { return }
         defer { fixture.cleanUp() }
         let page = SubtitlesPageViewController(context: fixture.context)
-        page.momentStore = fixture.momentStore
+        page.momentRepository = fixture.momentRepository
         page.loadViewIfNeeded()
         page.activateDemoDocument()
         // The player page is drawn on the always-dark player backdrop.
@@ -275,7 +380,12 @@ struct LibrarySheetTests {
         page.toggleMoment(at: index)
         try await Task.sleep(for: .milliseconds(600))
 
-        #expect(fixture.momentStore.contains(episode: "demo://t5", start: lines[index].startMilliseconds))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(try await fixture.momentRepository.contains(
+            ownerScope: fixture.ownerScope,
+            enclosureURL: "demo://t5",
+            startMilliseconds: lines[index].startMilliseconds
+        ))
         #expect(page.demoLyricsView.keptStarts == [lines[index].startMilliseconds])
         let cells = Self.allViews(in: page.demoLyricsView).compactMap { $0 as? LyricLineCell }
         let kept = try #require(cells.first { $0.showsKeptMark })
@@ -288,8 +398,8 @@ struct LibrarySheetTests {
         Self.capture(fixture.window, name: "transcript-kept-line")
 
         page.toggleMoment(at: index)
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(fixture.momentStore.all.isEmpty)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(try await fixture.momentRepository.listActive(ownerScope: fixture.ownerScope).isEmpty)
         #expect(page.demoLyricsView.keptStarts.isEmpty)
     }
     #endif

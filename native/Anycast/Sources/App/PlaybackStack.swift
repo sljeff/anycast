@@ -49,6 +49,7 @@ final class PlaybackStack {
         )
 
         // Static, thread-safe token accessors — closures capture nothing.
+        let authSnapshot = auth.requestSnapshot
         let api = APIClient(
             host: AppConfiguration.apiHost,
             v2Host: AppConfiguration.v2APIHost,
@@ -58,7 +59,9 @@ final class PlaybackStack {
             },
             forceRefreshTokenProvider: {
                 try await AuthController.currentToken(forcingRefresh: true)
-            }
+            },
+            pinnedTokenProvider: auth.makePinnedTokenProvider(),
+            pinnedGenerationProvider: { authSnapshot.current().generation }
         )
         let wordStore = TranscriptWordStore(directory: paths.transcriptWordDirectory)
         let summaryStore = EpisodeSummaryStore(directory: paths.summaryDirectory)

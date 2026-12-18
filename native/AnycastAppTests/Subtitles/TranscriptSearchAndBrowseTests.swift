@@ -84,8 +84,14 @@ struct TranscriptSearchAndBrowseTests {
         guard let context = await Self.liveUIContext() else { return }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("pinned-moment-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = MomentStore(fileURL: directory.appendingPathComponent("moments.json"))
+        let momentsDatabase = try await AppDatabase.openAt(
+            directory.appendingPathComponent("moments.sqlite"), localeIdentifier: "en_US"
+        )
+        defer { try? momentsDatabase.queue.close() }
+        let momentsRepository = momentsDatabase.momentRepository()
+        let ownerScope = context.auth.currentUID ?? ""
 
         let episode = DetailViewController.Episode(
             title: "897: Secret Formula",
@@ -108,7 +114,7 @@ struct TranscriptSearchAndBrowseTests {
         #expect(target.highlightQuery == "demo")
 
         let page = SubtitlesPageViewController(context: context)
-        page.momentStore = store
+        page.momentRepository = momentsRepository
         page.pinTranscript(target, adopt: { _ in false })
         page.loadViewIfNeeded()
         page.activateDemoDocument()
@@ -117,8 +123,13 @@ struct TranscriptSearchAndBrowseTests {
         let spokenIndex = try #require(page.demoLines.firstIndex { !$0.text.isEmpty })
         page.toggleMoment(at: spokenIndex)
 
-        let kept = try #require(store.all.first)
-        #expect(kept.rssFeedURL == "https://example.test/tal.xml")
+        for _ in 0..<100 {
+            let rows = (try? await momentsRepository.listActive(ownerScope: ownerScope)) ?? []
+            if !rows.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let kept = try #require(try await momentsRepository.listActive(ownerScope: ownerScope).first)
+        #expect(kept.rssFeedUrl == "https://example.test/tal.xml")
         #expect(kept.episodeTitle == "897: Secret Formula")
         #expect(kept.showTitle == "This American Life")
     }

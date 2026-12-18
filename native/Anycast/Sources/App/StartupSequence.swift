@@ -31,6 +31,10 @@ final class StartupSequence {
     private(set) var database: AppDatabase?
     private(set) var settings: AppSettings?
     private(set) var playerPointer: PlayerPointer?
+    private(set) var momentsSync: MomentsSyncController?
+    private(set) var momentsImportGate: MomentsImportGate?
+    private(set) var momentsRecovery: LegacyMomentsRecovery?
+    private(set) var momentsImportError: String?
 
     /// Fired once local state is restored (database + settings + pointer).
     /// The composition root installs the playback stack here — timers of
@@ -100,6 +104,67 @@ final class StartupSequence {
             }
             self.database = database
 
+            // 3b. Serialize the retired moments.json import BEFORE any
+            // account claim or Moments UI read (including direct v5→v7
+            // upgrades). Retryable read/transaction failures are never
+            // swallowed: the gate stays unresolved so Moments access/claim is
+            // blocked and the next trigger retries.
+            let legacyImport = LegacyMomentsMigrator(
+                database: database,
+                fileURL: paths.legacyMomentsFileURL
+            )
+            let importGate = MomentsImportGate(migrator: legacyImport)
+            self.momentsImportGate = importGate
+            do {
+                let outcome = try await importGate.ensureResolved()
+                self.momentsRecovery = outcome?.recovery
+                self.momentsImportError = nil
+                if let recovery = outcome?.recovery {
+                    sentry.captureMessage(
+                        "legacy moments recovery: \(recovery)",
+                        context: "startup.moments.legacyImport"
+                    )
+                }
+            } catch {
+                self.momentsRecovery = nil
+                self.momentsImportError = importGate.lastError ?? error.localizedDescription
+                sentry.capture(error, context: "startup.moments.legacyImport")
+            }
+
+            // 3c. Moments sync reconciles the restored identity after the
+            // database open and legacy import have both resolved (or stayed
+            // gated on failure).
+            let authSnapshot = auth.requestSnapshot
+            let momentsSync = MomentsSyncController(
+                database: database,
+                api: APIClient(
+                    host: AppConfiguration.apiHost,
+                    v2Host: AppConfiguration.v2APIHost,
+                    client: HTTPClient(),
+                    tokenProvider: {
+                        try await AuthController.currentToken(forcingRefresh: false)
+                    },
+                    forceRefreshTokenProvider: {
+                        try await AuthController.currentToken(forcingRefresh: true)
+                    },
+                    pinnedTokenProvider: auth.makePinnedTokenProvider(),
+                    pinnedGenerationProvider: { authSnapshot.current().generation }
+                ),
+                auth: auth,
+                momentsDirectory: paths.momentsDirectoryURL,
+                importGate: importGate
+            )
+            momentsSync.performConfirmedDeletionSignOut = { [weak auth, weak purchases] uid, generation in
+                guard let auth, let purchases else { return }
+                _ = try await auth.signOut(
+                    purchases: purchases,
+                    ifSessionMatches: uid,
+                    generation: generation
+                )
+            }
+            self.momentsSync = momentsSync
+            await momentsSync.start()
+
             // 4. Settings load completes before anything timer-shaped exists.
             let settings = try await database.settingsRepository().load()
             self.settings = settings
@@ -162,6 +227,9 @@ struct ApplicationPaths {
     var transcriptWordDirectory: URL { applicationSupport.appendingPathComponent("Transcripts", isDirectory: true) }
     /// Gzipped V2 episode summaries (`<sha256>_<language>.json.gz`).
     var summaryDirectory: URL { applicationSupport.appendingPathComponent("Summaries", isDirectory: true) }
+    /// Legacy and archived Moments files (`Application Support/Moments`).
+    var momentsDirectoryURL: URL { applicationSupport.appendingPathComponent("Moments", isDirectory: true) }
+    var legacyMomentsFileURL: URL { momentsDirectoryURL.appendingPathComponent("moments.json") }
 
     static func standard() -> ApplicationPaths {
         let fileManager = FileManager.default

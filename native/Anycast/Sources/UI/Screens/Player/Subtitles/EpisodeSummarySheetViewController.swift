@@ -25,7 +25,11 @@ final class EpisodeSummarySheetViewController: UIViewController {
     private let context: UIContext
     private let episode: EpisodeSummaryEpisode
     private let viewModel: EpisodeSummaryViewModel
-    private let momentStore: MomentStore
+    private let momentRepository: MomentRepository
+    private let momentWriteQueue: MomentsWriteQueue
+    private var moments: [Moment] = []
+    private var momentsOwnerScope: String = ""
+    private var uidObserverToken: UUID?
     private let onJumpToMilliseconds: ((Int) -> Void)?
     private let onSignIn: (() -> Void)?
 
@@ -53,14 +57,24 @@ final class EpisodeSummarySheetViewController: UIViewController {
     init(
         context: UIContext,
         episode: EpisodeSummaryEpisode,
-        momentStore: MomentStore = .shared,
+        momentRepository: MomentRepository? = nil,
         viewModel: EpisodeSummaryViewModel? = nil,
         onJumpToMilliseconds: ((Int) -> Void)? = nil,
         onSignIn: (() -> Void)? = nil
     ) {
         self.context = context
         self.episode = episode
-        self.momentStore = momentStore
+        let resolvedRepository = momentRepository ?? context.momentRepository
+        self.momentRepository = resolvedRepository
+        if momentRepository != nil {
+            self.momentWriteQueue = MomentsWriteQueue(
+                repository: resolvedRepository,
+                auth: context.auth,
+                importGate: context.momentsImportGate
+            )
+        } else {
+            self.momentWriteQueue = context.momentsWriteQueue
+        }
         self.onJumpToMilliseconds = onJumpToMilliseconds
         self.onSignIn = onSignIn
 
@@ -91,9 +105,17 @@ final class EpisodeSummarySheetViewController: UIViewController {
         buildScroll()
         observeState()
         momentObserver = NotificationCenter.default.addObserver(
-            forName: MomentStore.didChange, object: momentStore, queue: .main
+            forName: MomentRepository.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshMomentState() }
+            Task { @MainActor [weak self] in
+                await self?.reloadMoments()
+            }
+        }
+        uidObserverToken = context.auth.addUIDObserver { [weak self] _ in
+            self?.invalidateMomentsForOwnerChange()
+        }
+        Task { [weak self] in
+            await self?.reloadMoments()
         }
         render()
         loadTask = Task { [weak self] in
@@ -115,6 +137,9 @@ final class EpisodeSummarySheetViewController: UIViewController {
         MainActor.assumeIsolated {
             if let momentObserver {
                 NotificationCenter.default.removeObserver(momentObserver)
+            }
+            if let uidObserverToken {
+                context.auth.removeUIDObserver(uidObserverToken)
             }
             // A parent-driven teardown (the player sheet dismissing under us)
             // must stop the summary poll immediately, not run to its cap.
@@ -296,9 +321,10 @@ final class EpisodeSummarySheetViewController: UIViewController {
                 if index > 0 { rows.append(makeDivider()) }
                 let row = SummaryQuoteRow(quote: quote)
                 if let seconds = quote.timestampSeconds {
-                    row.isKept = momentStore.contains(
-                        episode: episode.enclosureURL, start: seconds * 1_000
-                    )
+                    row.isKept = moments.contains {
+                        $0.enclosureURL == episode.enclosureURL
+                            && $0.startMilliseconds == seconds * 1_000
+                    }
                 }
                 row.onJump = { [weak self] seconds in self?.jump(toSeconds: seconds) }
                 row.onKeep = { [weak self] in self?.toggleMoment(quote) }
@@ -491,12 +517,77 @@ final class EpisodeSummarySheetViewController: UIViewController {
         guard let moment = EpisodeSummaryMomentFactory.moment(for: quote, episode: episode) else {
             return
         }
-        if momentStore.contains(episode: moment.enclosureURL, start: moment.startMilliseconds) {
-            momentStore.remove(episode: moment.enclosureURL, start: moment.startMilliseconds)
-            showToast("Moment removed")
+        guard context.momentsImportGate.isResolved else {
+            showToast("Couldn't keep this moment")
+            return
+        }
+        let kept = moments.contains {
+            $0.enclosureURL == moment.enclosureURL && $0.startMilliseconds == moment.startMilliseconds
+        }
+        if kept {
+            let task = momentWriteQueue.remove(
+                episode: moment.enclosureURL,
+                startMilliseconds: moment.startMilliseconds
+            )
+            Task { @MainActor [weak self] in
+                let result = await task.value
+                guard let self else { return }
+                switch result {
+                case .success(let removed):
+                    self.showToast(removed ? "Moment removed" : "Couldn't remove this moment")
+                case .failure:
+                    self.showToast("Couldn't remove this moment")
+                }
+                await self.reloadMoments()
+            }
         } else {
-            let result = momentStore.add(moment)
-            showToast(result == .failed ? "Couldn't keep this moment" : "Moment kept")
+            let task = momentWriteQueue.add(moment)
+            Task { @MainActor [weak self] in
+                let result = await task.value
+                guard let self else { return }
+                switch result {
+                case .success(let addResult):
+                    self.showToast(addResult == .failed ? "Couldn't keep this moment" : "Moment kept")
+                case .failure:
+                    self.showToast("Couldn't keep this moment")
+                }
+                await self.reloadMoments()
+            }
+        }
+    }
+
+    private func invalidateMomentsForOwnerChange() {
+        let scope = context.auth.currentUID ?? ""
+        momentsOwnerScope = scope
+        moments = []
+        refreshMomentState()
+        Task { [weak self] in
+            await self?.reloadMoments()
+        }
+    }
+
+    private func reloadMoments() async {
+        let scope = context.auth.currentUID ?? ""
+        let generation = context.auth.authGeneration
+        if scope != momentsOwnerScope {
+            momentsOwnerScope = scope
+            moments = []
+            refreshMomentState()
+        }
+        guard context.momentsImportGate.isResolved else { return }
+        do {
+            let loaded = try await momentRepository.listActiveMoments(ownerScope: scope)
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == momentsOwnerScope
+            else { return }
+            moments = loaded
+        } catch {
+            guard scope == (context.auth.currentUID ?? ""),
+                  generation == context.auth.authGeneration,
+                  scope == momentsOwnerScope
+            else { return }
+            moments = []
         }
         refreshMomentState()
     }
@@ -504,9 +595,9 @@ final class EpisodeSummarySheetViewController: UIViewController {
     private func refreshMomentState() {
         for (quote, row) in quoteRows {
             guard let seconds = quote.timestampSeconds else { continue }
-            row.isKept = momentStore.contains(
-                episode: episode.enclosureURL, start: seconds * 1_000
-            )
+            row.isKept = moments.contains {
+                $0.enclosureURL == episode.enclosureURL && $0.startMilliseconds == seconds * 1_000
+            }
         }
     }
 
