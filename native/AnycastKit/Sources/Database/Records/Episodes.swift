@@ -34,10 +34,13 @@ public struct FeedEpisodeRow: EpisodeFields, Equatable {
     public var imageUrl: String?
     public var channelTitle: String?
     public var rssFeedUrl: String?
+    /// Feed-provided stable episode identity (RSS `<guid>`), when present.
+    public var guid: String?
 
     public init(id: Int64? = nil, title: String? = nil, description: String? = nil,
                 duration: Int64? = nil, enclosureUrl: String? = nil, pubDate: Int64? = nil,
-                imageUrl: String? = nil, channelTitle: String? = nil, rssFeedUrl: String? = nil) {
+                imageUrl: String? = nil, channelTitle: String? = nil, rssFeedUrl: String? = nil,
+                guid: String? = nil) {
         self.id = id
         self.title = title
         self.description = description
@@ -47,6 +50,7 @@ public struct FeedEpisodeRow: EpisodeFields, Equatable {
         self.imageUrl = imageUrl
         self.channelTitle = channelTitle
         self.rssFeedUrl = rssFeedUrl
+        self.guid = guid
     }
 }
 

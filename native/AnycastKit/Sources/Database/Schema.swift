@@ -8,7 +8,7 @@ public enum Schema {
 
     /// `PRAGMA user_version` — the database schema version, not the app
     /// version (AGENTS.md).
-    public static let version = 8
+    public static let version = 9
 
     /// Historical migration steps, ported from `migrations` in helper.dart.
     /// Keys are target schema versions; released steps are append-only.
@@ -40,6 +40,10 @@ public enum Schema {
         // cross-device sync. The same statements are part of the
         // fresh-install creators below.
         8: listeningSchemaStatements,
+        // 8 -> 9. Inbox episode GUID identity plus per-feed sync cursors.
+        // The CREATE TABLE deliberately omits IF NOT EXISTS so a
+        // pre-existing table fails the step and rolls back atomically.
+        9: feedSyncSchemaStatements,
     ]
 
     /// Schema v7 additions shared byte-for-byte by fresh installs and the
@@ -131,6 +135,20 @@ public enum Schema {
         """,
     ]
 
+    /// Schema v9 additions: the feed-episode GUID column and the per-feed
+    /// sync cursor table. Shared by fresh installs and the 8 -> 9 migration.
+    private static let feedSyncSchemaStatements: [String] = [
+        "ALTER TABLE feedEpisode ADD COLUMN guid TEXT",
+        """
+        CREATE TABLE feedSyncState (
+          rssFeedUrl TEXT PRIMARY KEY,
+          feedId TEXT NOT NULL,
+          syncCursor TEXT NOT NULL,
+          syncedAt INTEGER NOT NULL
+        )
+        """,
+    ]
+
     /// Table creators in creation order (helper.dart:17-27).
     public static let tableCreators: [String] = [
         """
@@ -143,7 +161,8 @@ public enum Schema {
           pubDate INTEGER,
           imageUrl TEXT,
           channelTitle TEXT,
-          rssFeedUrl TEXT
+          rssFeedUrl TEXT,
+          guid TEXT
         )
         """,
         """
@@ -242,7 +261,16 @@ public enum Schema {
           language TEXT
         )
         """,
-    ] + momentSchemaStatements + listeningSchemaStatements
+    ] + momentSchemaStatements + listeningSchemaStatements + [
+        """
+        CREATE TABLE feedSyncState (
+          rssFeedUrl TEXT PRIMARY KEY,
+          feedId TEXT NOT NULL,
+          syncCursor TEXT NOT NULL,
+          syncedAt INTEGER NOT NULL
+        )
+        """,
+    ]
 
     /// Locale → (country, language) default derivation, ported from
     /// settingsTableCreator (settings.dart:24-32). Dart's

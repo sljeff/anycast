@@ -61,6 +61,35 @@ public struct RSSFetcher: Sendable {
         return podcasts
     }
 
+    /// Structured one-batch fetch for callers that await each save in the
+    /// same task tree (no detached save Tasks). Cancellation stops before
+    /// returning parsed data.
+    public func fetchPodcastBatch(
+        urls: [String],
+        onlyFirstEpisode: Bool = true
+    ) async -> [PodcastImportData?] {
+        guard !urls.isEmpty else { return [] }
+        guard !Task.isCancelled else { return Array(repeating: nil, count: urls.count) }
+        let results: [PodcastImportData?] = await withTaskGroup(
+            of: (Int, PodcastImportData?).self
+        ) { group in
+            for (offset, url) in urls.enumerated() {
+                group.addTask {
+                    await (offset, self.fetchAndParse(url: url, onlyFirstEpisode: onlyFirstEpisode))
+                }
+            }
+            var byIndex: [Int: PodcastImportData?] = [:]
+            for await (offset, podcast) in group {
+                byIndex[offset] = podcast
+            }
+            return (0..<urls.count).map { byIndex[$0] ?? nil }
+        }
+        if Task.isCancelled {
+            return Array(repeating: nil, count: urls.count)
+        }
+        return results
+    }
+
     @concurrent
     private func fetchAndParse(url: String, onlyFirstEpisode: Bool) async -> PodcastImportData? {
         let request = HTTPClient.Request(

@@ -40,7 +40,7 @@ struct SubtitleMigrationTests {
             )
         }
         #expect(version == Schema.version)
-        #expect(Schema.version == 6)
+        #expect(Schema.version == 9)
         #expect(journalMode.lowercased() != "wal", "journal must remain rollback, never WAL")
 
         let upgradedSubtitleColumns = try await columnDescriptors(upgraded, table: "subtitle")
@@ -209,9 +209,25 @@ struct SubtitleMigrationTests {
     private func writeVersion5Database(at url: URL) throws {
         let queue = try DatabaseQueue(path: url.path)
         try queue.write { db in
-            for sql in Schema.tableCreators where !sql.contains("CREATE TABLE IF NOT EXISTS subtitle (") {
+            for sql in Schema.tableCreators
+            where !sql.contains("CREATE TABLE IF NOT EXISTS subtitle (")
+                && !sql.contains("CREATE TABLE IF NOT EXISTS feedEpisode (")
+                && !sql.contains("CREATE TABLE feedSyncState") {
                 try db.execute(sql: sql)
             }
+            try db.execute(sql: """
+                CREATE TABLE feedEpisode (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  description TEXT,
+                  duration INTEGER,
+                  enclosureUrl TEXT UNIQUE,
+                  pubDate INTEGER,
+                  imageUrl TEXT,
+                  channelTitle TEXT,
+                  rssFeedUrl TEXT
+                )
+                """)
             try db.execute(sql: """
                 CREATE TABLE subtitle (
                   id INTEGER PRIMARY KEY,

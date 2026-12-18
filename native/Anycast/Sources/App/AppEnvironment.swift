@@ -85,21 +85,28 @@ final class AppEnvironment {
     /// from here down; screens never see a half-built context).
     private func installUIContext(database: AppDatabase, stack: PlaybackStack) {
         let authSnapshot = auth.requestSnapshot
+        let api = APIClient(
+            host: AppConfiguration.apiHost,
+            v2Host: AppConfiguration.v2APIHost,
+            client: HTTPClient(),
+            tokenProvider: {
+                try await AuthController.currentToken(forcingRefresh: false)
+            },
+            forceRefreshTokenProvider: {
+                try await AuthController.currentToken(forcingRefresh: true)
+            },
+            pinnedTokenProvider: auth.makePinnedTokenProvider(),
+            pinnedGenerationProvider: { authSnapshot.current().generation }
+        )
+        let feedSync = FeedSyncClient(
+            database: database,
+            api: api,
+            auth: auth,
+            fetcher: RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
+        )
         let context = UIContext(
             database: database,
-            api: APIClient(
-                host: AppConfiguration.apiHost,
-                v2Host: AppConfiguration.v2APIHost,
-                client: HTTPClient(),
-                tokenProvider: {
-                    try await AuthController.currentToken(forcingRefresh: false)
-                },
-                forceRefreshTokenProvider: {
-                    try await AuthController.currentToken(forcingRefresh: true)
-                },
-                pinnedTokenProvider: auth.makePinnedTokenProvider(),
-                pinnedGenerationProvider: { authSnapshot.current().generation }
-            ),
+            api: api,
             paths: paths,
             playback: stack.playback,
             cacheStore: stack.cacheStore,
@@ -111,7 +118,8 @@ final class AppEnvironment {
             purchases: purchases,
             momentsSync: startup.momentsSync,
             momentsImportGate: startup.momentsImportGate,
-            listeningSync: startup.listeningSync
+            listeningSync: startup.listeningSync,
+            feedSync: feedSync
         )
         context.loginPrompt.context = context
         ShareHandoffCoordinator.register(on: context)

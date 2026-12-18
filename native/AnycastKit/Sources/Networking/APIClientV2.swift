@@ -953,7 +953,10 @@ extension APIClient {
         body: Data,
         retryAfterHeader: String? = nil
     ) -> V2Error {
-        let retryAfter = retryAfterHeader.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let retryAfter = retryAfterHeader.flatMap { raw -> Int? in
+            guard let seconds = Int(raw.trimmingCharacters(in: .whitespaces)) else { return nil }
+            return min(max(seconds, 0), 86_400)
+        }
         if let dto = try? JSONDecoder().decode(V2ErrorEnvelopeDTO.self, from: body) {
             return V2Error(
                 status: status,
@@ -984,11 +987,17 @@ extension APIClient {
         timeout: TimeInterval = 15,
         maxAttempts: Int = 2
     ) async throws -> HTTPClient.Response {
-        guard let token = try await tokenProvider() else {
-            return HTTPClient.Response(
-                status: 401,
-                body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
-            )
+        let token: String
+        do {
+            guard let value = try await tokenProvider() else {
+                return HTTPClient.Response(
+                    status: 401,
+                    body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
+                )
+            }
+            token = value
+        } catch {
+            throw APIError.credentialUnavailable
         }
 
         func makeRequest(token: String) -> HTTPClient.Request {
@@ -1031,13 +1040,21 @@ extension APIClient {
         maxAttempts: Int = 2
     ) async throws -> HTTPClient.Response {
         guard let pinnedTokenProvider else { throw APIError.uidMismatch }
-        guard let token = try await pinnedTokenProvider(
-            expectedUID, expectedGeneration, false
-        ) else {
-            return HTTPClient.Response(
-                status: 401,
-                body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
-            )
+        let token: String
+        do {
+            guard let value = try await pinnedTokenProvider(
+                expectedUID, expectedGeneration, false
+            ) else {
+                return HTTPClient.Response(
+                    status: 401,
+                    body: Data(#"{"error":{"code":"UNAUTHORIZED","message":"Authentication required","retryable":false}}"#.utf8)
+                )
+            }
+            token = value
+        } catch let error as APIError where error == .uidMismatch {
+            throw error
+        } catch {
+            throw APIError.credentialUnavailable
         }
 
         func makeRequest(token: String) -> HTTPClient.Request {
@@ -1080,10 +1097,18 @@ extension APIClient {
                 // Re-validate the immutable (UID, authGeneration) pin before
                 // every transport retry; a sign-out or A→B→A switch during
                 // backoff aborts instead of resending a stale request.
-                guard let retryToken = try await provider(
-                    expectedUIDValue, expectedGenerationValue, false
-                ), !retryToken.isEmpty else {
-                    throw APIError.uidMismatch
+                let retryToken: String
+                do {
+                    guard let value = try await provider(
+                        expectedUIDValue, expectedGenerationValue, false
+                    ), !value.isEmpty else {
+                        throw APIError.uidMismatch
+                    }
+                    retryToken = value
+                } catch let error as APIError where error == .uidMismatch {
+                    throw error
+                } catch {
+                    throw APIError.credentialUnavailable
                 }
                 return HTTPClient.Request(
                     url: url,
@@ -1111,7 +1136,7 @@ extension APIClient {
             } catch let error as APIError where error == .uidMismatch {
                 throw error
             } catch {
-                return first
+                throw APIError.credentialUnavailable
             }
             guard let refreshed, !refreshed.isEmpty else { return first }
             return try await client.sendOnce(makeRequest(token: refreshed))

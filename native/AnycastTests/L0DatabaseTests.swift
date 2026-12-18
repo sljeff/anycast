@@ -38,7 +38,7 @@ struct L0DatabaseTests {
             // metadata) are not part of the frozen v4 golden dumps.
             let comparison = try await G15.compare(
                 database: database, goldenBucket: bucket, sandbox: sandbox,
-                ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
+                ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath", "guid"]
             )
             if !comparison.mismatches.isEmpty {
                 Issue.record("\(bucket): \(comparison.mismatches.joined(separator: "; ").prefix(3000))")
@@ -166,7 +166,7 @@ struct L0DatabaseTests {
         // migration-added columns must be untouched (05 §2.1).
         let comparison = try await G15.compare(
             database: database, goldenBucket: "db_v3", sandbox: sandbox,
-            ignoringColumns: ["continuousPlaying", "lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
+            ignoringColumns: ["continuousPlaying", "lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath", "guid"]
         )
         #expect(comparison.mismatches.isEmpty)
     }
@@ -290,10 +290,10 @@ struct L0DatabaseTests {
         }
     }
 
-    @Test("Every frozen bucket and independent v5/v6/v7 listening fixture upgrades directly to schema v8 with exact parity")
-    func listeningV8UpgradeParity() async throws {
+    @Test("Every frozen bucket and independent v5/v6/v7 listening fixture upgrades directly to schema v9 with exact parity")
+    func listeningV9UpgradeParity() async throws {
         let freshDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("anycast-fresh-v8-\(UUID().uuidString)")
+            .appendingPathComponent("anycast-fresh-v9-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
         let fresh = try await AppDatabase.openAt(
             freshDirectory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
@@ -313,10 +313,10 @@ struct L0DatabaseTests {
             let version = try await database.queue.read { db in
                 try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             }
-            #expect(version == 8, "\(bucket): upgraded to v8")
+            #expect(version == Schema.version, "\(bucket): upgraded to v9")
             let snapshot = try await schemaSnapshot(database)
             if snapshot != freshSnapshot {
-                Issue.record("\(bucket): v8 schema differs from fresh install")
+                Issue.record("\(bucket): v9 schema differs from fresh install")
             }
             #expect(snapshot == freshSnapshot, "\(bucket): table/index/column parity")
 
@@ -348,7 +348,7 @@ struct L0DatabaseTests {
         }
     }
 
-    @Test("Populated v7 fixture preserves Moments, syncState and playback rows across v8 migration and reopens idempotently")
+    @Test("Populated v7 fixture preserves Moments, syncState and playback rows across v8/v9 migration and reopens idempotently")
     func populatedV7PreservationAndListeningReadWrite() async throws {
         let sandbox = try sandboxURL("listening/v7_populated")
         let url = sandbox.appendingPathComponent("anycast.db")
@@ -367,7 +367,7 @@ struct L0DatabaseTests {
         let version = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
-        #expect(version == 8)
+        #expect(version == Schema.version)
 
         // Moments: active dirty owner row, owner tombstone, signed-out row.
         let active = try await database.momentRepository().listActive(ownerScope: "uid-existing")
@@ -460,7 +460,7 @@ struct L0DatabaseTests {
         let reopenedVersion = try await reopened.queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
-        #expect(reopenedVersion == 8)
+        #expect(reopenedVersion == Schema.version)
         let reopenedRow = try #require(try await reopened.listeningSessionRepository().fetch(
             ownerScope: "uid-existing", id: id
         ))
@@ -645,7 +645,7 @@ struct L0DatabaseTests {
         defer { SandboxCleanup.remove(sandbox, closing: [database.queue]) }
         let comparison = try await G15.compare(
             database: database, goldenBucket: "db_crashed", sandbox: sandbox,
-            ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath"]
+            ignoringColumns: ["lastPlayedAt", "engine", "granularity", "payloadVersion", "wordPayloadPath", "guid"]
         )
         #expect(comparison.mismatches.isEmpty)
     }

@@ -31,6 +31,7 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
     struct Item {
         var title: String?
         var description: String?
+        var guid: String?
         var pubDateEpochMilliseconds: Int64?
         /// The first `<enclosure>` element's `url` attribute — nil both when
         /// the element is absent AND when it lacks a url. `hasEnclosure`
@@ -54,7 +55,7 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
         case channelCategory
         case imageURL
         case iTunesAuthor, iTunesOwnerEmail
-        case itemTitle, itemDescription, itemPubDate
+        case itemTitle, itemDescription, itemGuid, itemPubDate
         case iTunesSummary, iTunesDuration
     }
 
@@ -200,6 +201,8 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
                 beginText(.itemTitle)
             case "description" where first("description"):
                 beginText(.itemDescription)
+            case "guid" where first("guid"):
+                beginText(.itemGuid)
             case "pubDate" where first("pubDate"):
                 beginText(.itemPubDate)
             case "enclosure" where first("enclosure"):
@@ -305,6 +308,7 @@ final class RSSXMLParser: NSObject, XMLParserDelegate {
         case .iTunesOwnerEmail: feed.iTunesOwnerEmail = text
         case .itemTitle: currentItem?.title = text
         case .itemDescription: currentItem?.description = text
+        case .itemGuid: currentItem?.guid = text
         case .itemPubDate: currentItem?.pubDateEpochMilliseconds = RSSDate.parse(text)
         case .iTunesSummary: currentItem?.iTunesSummary = text
         case .iTunesDuration:
