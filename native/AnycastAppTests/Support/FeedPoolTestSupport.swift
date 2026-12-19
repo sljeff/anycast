@@ -307,7 +307,9 @@ struct FeedPoolContextBox {
 
 @MainActor
 extension FeedPoolTestSupport {
-    static func makeContext(enabled: Bool = true, signedIn: Bool = true) async throws -> FeedPoolContextBox {
+    static func makeContext(
+        enabled: Bool = true, signedIn: Bool = true, apiOverride: APIClient? = nil
+    ) async throws -> FeedPoolContextBox {
         let (database, dbURL) = try await makeDatabase()
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("feed-pool-context-\(UUID().uuidString)")
@@ -320,7 +322,7 @@ extension FeedPoolTestSupport {
         let auth = AuthController()
         if signedIn { auth.setCurrentUID("uid-a") }
         let (flags, defaults, suite) = makeFlags(enabled: enabled)
-        let api = makeAPI(auth: auth)
+        let api = apiOverride ?? makeAPI(auth: auth)
         let rss = RSSFetcher(
             client: HTTPClient(protocolClasses: [FeedPoolWire.self]),
             userAgent: "test"

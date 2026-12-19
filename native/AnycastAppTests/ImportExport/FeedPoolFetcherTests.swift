@@ -202,6 +202,105 @@ struct FeedPoolFetcherTests {
         }
     }
 
+    @Test("Import reports only entries that neither preview nor direct RSS could serve")
+    func mixedImportFailures() async throws {
+        let box = try await FeedPoolTestSupport.makeContext()
+        defer { box.close() }
+        let entries = (0..<4).map(entry)
+        let urls = entries.map(\.xmlURL)
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else { return .text(404, "unexpected") }
+            return .response(body: FeedPoolTestSupport.previewResponse([
+                FeedPoolTestSupport.previewAnswer(url: urls[0], status: "pending"),
+                FeedPoolTestSupport.previewOK(url: urls[1]),
+                FeedPoolTestSupport.previewAnswer(url: urls[2], status: "blocked"),
+                FeedPoolTestSupport.previewAnswer(url: urls[3], status: "unreachable"),
+            ]))
+        }
+        let direct = RecordingFallback(feeds: [directPodcast(url: urls[2], title: "Recovered")])
+        let importer = PodcastImporter(
+            database: box.context.database,
+            fetcher: FeedPoolFetcher(context: box.context, fallbackFetcher: direct)
+        )
+        let outcome = await importer.run(entries)
+        #expect(!outcome.cancelled && !outcome.writeFailed)
+        #expect(direct.requested.flatMap { $0 }.sorted() == [urls[0], urls[2], urls[3]])
+        #expect(outcome.imported.compactMap(\.rssFeedUrl).sorted() == [urls[1], urls[2]])
+        #expect(outcome.failedEntries.sorted { $0.xmlURL < $1.xmlURL } == [entries[0], entries[3]])
+    }
+
+    @Test("A missing token sends no preview or episode requests and never prompts for login",
+          arguments: [false, true])
+    func missingTokenUsesDirectRSS(signedIn: Bool) async throws {
+        // Also exercise a still-present UID whose token cannot be obtained.
+        let calls = FeedPoolLocked(0)
+        let api = APIClient(
+            client: HTTPClient(protocolClasses: [FeedPoolWire.self]),
+            tokenProvider: { calls.update { $0 + 1 }; return nil },
+            pinnedTokenProvider: { _, _, _ in calls.update { $0 + 1 }; return nil }
+        )
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: signedIn, apiOverride: api)
+        defer { box.close() }
+        try await checkDirectPaths(box)
+        if signedIn { #expect(calls.get() > 0, "exercise the nil token rather than just a missing UID") }
+    }
+
+    @Test("A missing preview key leaves import, show Follow and unresolved paste on direct RSS")
+    func missingPreviewKeyUsesDirectRSS() async throws {
+        let box = try await FeedPoolTestSupport.makeContext()
+        defer { box.close() }
+        box.flags.replace(["feed_pool_sync": true])
+        #expect(box.defaults.dictionary(forKey: FeatureFlags.storageKey)?["feed_pool_preview"] == nil)
+        try await checkDirectPaths(box)
+    }
+
+    private func checkDirectPaths(_ box: FeedPoolContextBox) async throws {
+        let prompts = FeedPoolLocked(0)
+        box.auth.onAuthRequired = { prompts.update { $0 + 1 } }
+        let imported = entry(1)
+        let show = "https://show.example/show.xml"
+        let paste = "https://paste.example/paste.xml"
+        let feeds = [imported.xmlURL, show, paste]
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/resolve" { return .text(503, "unavailable") }
+            guard record.method == "GET", feeds.contains(record.url.absoluteString) else {
+                return .text(404, "unexpected")
+            }
+            return .response(body: FeedPoolTestSupport.rssXML(
+                title: record.path, episodes: [("Direct episode", "https://cdn.example\(record.path).mp3")]
+            ))
+        }
+        let db = box.context.database
+        let outcome = await PodcastImporter(database: db, context: box.context).run([imported])
+        #expect(outcome.imported.compactMap(\.rssFeedUrl) == [imported.xmlURL])
+        let store = ChannelSessionStore()
+        let model = store.entry(context: box.context, rssFeedURL: show).model
+        await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Direct episode"])
+        let followed = await model.subscribe()
+        #expect(followed)
+        #expect(try await db.subscriptionRepository().get(byRSSFeedURL: show) != nil)
+        #expect(try await db.feedSyncStateRepository().listAll().isEmpty)
+
+        let page = SearchFeedAddressViewController(context: box.context)
+        page.loadViewIfNeeded()
+        page.load(address: paste)
+        for _ in 0..<100 where page.phase == .loading {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard case .loaded(let data) = page.phase else {
+            Issue.record("The pasted address should load from RSS when resolve is unavailable")
+            return
+        }
+        #expect(data.subscription.rssFeedUrl == paste)
+        #expect(data.feedId == nil)
+        let records = FeedPoolWire.records()
+        #expect(records.filter { $0.path == "/api/v2/discovery/resolve" }.count == 1)
+        #expect(FeedPoolWire.apiRecords().isEmpty)
+        #expect(records.filter { $0.method == "GET" }.map(\.url.absoluteString).sorted() == feeds.sorted())
+        #expect(prompts.get() == 0)
+    }
+
     @Test("OPML import commits pool episode, subscription and sync state once; sync cursor bumps lifecycle")
     func importAtomicPoolWrites() async throws {
         let env = makeEnvironment()
@@ -291,6 +390,7 @@ struct FeedPoolFetcherTests {
         defer { box.close() }
         let address = "https://paste.example/feed.xml"
         FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/resolve" { return .text(503, "unavailable") }
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
                     FeedPoolTestSupport.previewOK(
@@ -332,8 +432,13 @@ struct FeedPoolFetcherTests {
         #expect(try await box.context.database.feedRepository().list(byRSSFeedURL: address).count == 1)
         #expect(try await box.context.database.subscriptionRepository().get(byRSSFeedURL: address) != nil)
 
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/discovery/resolve" }.count == 1)
+        #expect(FeedPoolWire.apiRecords().map(\.path) == ["/api/v2/feeds/preview"])
+        #expect(!FeedPoolWire.records().contains { $0.url.absoluteString == address })
+
         let pendingAddress = "https://pending-paste.example/feed.xml"
         FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/resolve" { return .text(503, "unavailable") }
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
                     FeedPoolTestSupport.previewAnswer(url: pendingAddress, status: "pending"),
@@ -354,8 +459,10 @@ struct FeedPoolFetcherTests {
             Issue.record("expected direct fallback loaded")
             return
         }
-        #expect(FeedPoolWire.apiRecords().filter { $0.method == "GET" && $0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
-        #expect(FeedPoolWire.records().contains { !$0.path.hasPrefix("/api/v2/feeds/") })
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/discovery/resolve" }.count == 1)
+        #expect(FeedPoolWire.apiRecords().map(\.path) == ["/api/v2/feeds/preview"])
+        let direct = FeedPoolWire.records().filter { $0.url.absoluteString == pendingAddress }
+        #expect(direct.map(\.method) == ["GET"])
     }
 
     @Test("Paste Follow captures its load snapshot and is skipped after an account switch and new load")
@@ -934,8 +1041,9 @@ struct FeedPoolFetcherTests {
         #expect(!page.isFollowing)
     }
 
-    @Test("A failing sync-state write rolls the pool follow and import completely back")
-    func atomicRollback() async throws {
+    @Test("A failed episode, subscription or sync-state write rolls back both pool Follow and import",
+          arguments: ["feedEpisode", "subscription", "feedSyncState"])
+    func atomicRollback(table: String) async throws {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
@@ -946,7 +1054,7 @@ struct FeedPoolFetcherTests {
         let url = "https://rollback.example/feed.xml"
         try await database.queue.write { db in
             try db.execute(sql: """
-                CREATE TRIGGER fail_sync_state BEFORE INSERT ON feedSyncState
+                CREATE TRIGGER fail_pool_insert BEFORE INSERT ON \(table)
                 BEGIN SELECT RAISE(ABORT, 'injected'); END;
             """)
         }

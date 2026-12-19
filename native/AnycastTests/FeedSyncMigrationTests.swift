@@ -238,6 +238,52 @@ struct FeedSyncMigrationTests {
         ))
     }
 
+    @Test("A v5 guid conflict rolls back every intervening migration without replacing the file")
+    func schema5WithExistingGuidRollsBackAllSteps() async throws {
+        let directory = try makeDirectory("anycast-v5-guid-conflict")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("anycast.db")
+        try HistoricalSchema.createDatabase(at: url, version: 5)
+        let setup = try DatabaseQueue(path: url.path)
+        try await setup.write { db in
+            try db.execute(sql: "ALTER TABLE feedEpisode ADD COLUMN guid TEXT")
+            try db.execute(sql: "UPDATE feedEpisode SET guid = 'original-guid' WHERE id = 1")
+        }
+        // Compare the entire catalog: even the earlier subtitle ALTERs and
+        // Moments/Listening tables and indexes must disappear on rollback.
+        let catalogSQL = "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
+        let catalog = try await setup.read { try String.fetchAll($0, sql: catalogSQL) }
+        try setup.close()
+        let rows = try HistoricalSchema.snapshot(url: url, version: 5)
+        let files = FileManager.default
+        let inode = try #require(try files.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber)
+        let siblings = try files.contentsOfDirectory(atPath: directory.path).sorted()
+
+        await #expect(throws: (any Error).self) {
+            _ = try await AppDatabase.openAt(url, localeIdentifier: "en_US") { _, _ in
+                Issue.record("A migration conflict must not quarantine the database")
+            }
+        }
+
+        #expect(try files.contentsOfDirectory(atPath: directory.path).sorted() == siblings)
+        #expect(try files.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber == inode)
+        var config = Configuration()
+        config.readonly = true
+        let check = try DatabaseQueue(path: url.path, configuration: config)
+        defer { try? check.close() }
+        let (version, afterCatalog, guid) = try await check.read { db in
+            try (
+                Int.fetchOne(db, sql: "PRAGMA user_version"),
+                String.fetchAll(db, sql: catalogSQL),
+                String.fetchOne(db, sql: "SELECT guid FROM feedEpisode WHERE id = 1")
+            )
+        }
+        #expect(version == 5)
+        #expect(afterCatalog == catalog)
+        #expect(guid == "original-guid")
+        #expect(try HistoricalSchema.snapshot(url: url, version: 5) == rows)
+    }
+
     @Test("v8 database whose feedEpisode already has guid fails atomically and is not quarantined")
     func schema8WithExistingGuidFailsAtomically() async throws {
         let directory = try makeDirectory("anycast-feed-conflict")
