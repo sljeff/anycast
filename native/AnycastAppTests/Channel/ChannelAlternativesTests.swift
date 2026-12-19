@@ -318,8 +318,9 @@ struct ChannelAlternativesTests {
 
     // MARK: - UI
 
-    @Test("Failed empty show renders the dead-feed sentence and healthy alternatives section that opens with a full seed")
-    func alternativesSectionUI() async throws {
+    @Test("Opening an alternative passes the full seed and leaves subscriptions unchanged",
+          arguments: [false, true])
+    func alternativesSectionUI(alreadyFollowing: Bool) async throws {
         let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
         defer { box.close() }
         let seed = SubscriptionRow(
@@ -328,6 +329,19 @@ struct ChannelAlternativesTests {
             description: "Seed description",
             author: "Seed Author"
         )
+        let repository = box.context.database.subscriptionRepository()
+        if alreadyFollowing {
+            var original = seed
+            original.description = "Saved description distinct from the navigation seed"
+            original.imageUrl = "https://cdn.example/original.jpg"
+            original.link = "https://original.example/"
+            original.categories = "Culture,History"
+            original.email = "original@example.test"
+            original.lastUpdated = 1_700_000_000_000
+            try await repository.addMany([original])
+        }
+        let before = try await repository.listAll()
+        #expect(before.count == (alreadyFollowing ? 1 : 0))
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/discovery/podcasts/alternatives" {
                 return .response(body: Self.alternativesBody(channels: [
@@ -408,9 +422,9 @@ struct ChannelAlternativesTests {
         #expect(openedSeed.email == "one@example.test")
         #expect(openedSeed.id == nil)
 
-        // Opening a replacement never subscribes or edits the original show.
-        let subscriptions = try await box.context.database.subscriptionRepository().listAll()
-        #expect(subscriptions.isEmpty)
+        // SubscriptionRow's synthesized equality includes the database id,
+        // feed address, every saved metadata field and lastUpdated.
+        #expect(try await repository.listAll() == before)
         window.isHidden = true
     }
 
