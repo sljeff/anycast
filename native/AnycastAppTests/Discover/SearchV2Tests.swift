@@ -699,10 +699,149 @@ struct SearchV2Tests {
         #expect(calls.current.count == 5)
     }
 
+    @Test("Channels stop at 100 even if the server offers a sixth page")
+    func channelsStopAtHundred() async {
+        let calls = SearchV2Locked<[String?]>([])
+        let model = SearchPageViewModel(
+            searchText: "show", country: "US",
+            channelsV2: { _, _, cursor in
+                let offset = calls.withLock { requests in
+                    requests.append(cursor)
+                    return (requests.count - 1) * 20
+                }
+                return SearchChannelsPage(
+                    rows: (offset..<(offset + 20)).map { Self.channel($0) },
+                    nextCursor: "after-\(offset + 20)"
+                )
+            },
+            channelsV1: { _ in [] },
+            episodesV2: { _, _, _ in throw SearchV2Failure() },
+            episodesV1: { _ in [] }
+        )
+        model.activate(tab: 0)
+        await Self.waitUntil { model.channelsLoaded }
+        for total in [20, 40, 60, 80, 100] {
+            #expect(model.channels.map(\.title) == (0..<total).map { "Show \($0)" })
+            await model.loadMoreIfNeeded(tab: 0)
+        }
+        #expect(model.channels.count == 100)
+        #expect(model.channelsNextCursor == nil)
+        #expect(calls.current == [nil, "after-20", "after-40", "after-60", "after-80"])
+    }
+
+    @Test("Both tabs keep their own rows during cursor recovery and never request V1")
+    func independentCursorRestarts() async {
+        let channels = SearchV2Locked<[String?]>([])
+        let episodes = SearchV2Locked<[String?]>([])
+        let channelGate = SearchV2Gate()
+        let episodeGate = SearchV2Gate()
+        let oldChannels = (0..<20).map { Self.channel($0) }
+        let oldEpisodes = (0..<20).map { Self.episode($0) }
+        let model = SearchPageViewModel(
+            searchText: "both", country: "US",
+            channelsV2: { _, _, cursor in
+                let count = channels.withLock { $0.append(cursor); return $0.count }
+                if count == 1 { return SearchChannelsPage(rows: oldChannels, nextCursor: "c") }
+                if cursor != nil { throw V2Error(status: 400, code: "cursor_expired", message: "expired") }
+                await channelGate.wait()
+                return SearchChannelsPage(rows: [Self.channel(81)], nextCursor: nil)
+            },
+            channelsV1: { _ in Issue.record("Unexpected V1 channels"); return [] },
+            episodesV2: { _, _, cursor in
+                let count = episodes.withLock { $0.append(cursor); return $0.count }
+                if count == 1 { return SearchEpisodesPage(items: oldEpisodes, nextCursor: "e") }
+                if cursor != nil { throw V2Error(status: 400, code: "cursor_expired", message: "expired") }
+                await episodeGate.wait()
+                return SearchEpisodesPage(items: [Self.episode(92)], nextCursor: nil)
+            },
+            episodesV1: { _ in Issue.record("Unexpected V1 episodes"); return [] }
+        )
+        model.activate(tab: 0)
+        model.activate(tab: 1)
+        await Self.waitUntil { model.channelsLoaded && model.episodesLoaded }
+        let channelTask = Task { await model.loadMoreIfNeeded(tab: 0) }
+        let episodeTask = Task { await model.loadMoreIfNeeded(tab: 1) }
+        await Self.waitUntil { channels.current.count >= 3 && episodes.current.count >= 3 }
+        #expect(channels.current == [nil, "c", nil])
+        #expect(episodes.current == [nil, "e", nil])
+        #expect(model.channels == oldChannels)
+        #expect(model.episodes == oldEpisodes)
+        await episodeGate.open()
+        await episodeTask.value
+        #expect(model.episodes == [Self.episode(92)])
+        #expect(model.channels == oldChannels)
+        await channelGate.open()
+        await channelTask.value
+        #expect(model.channels == [Self.channel(81)])
+        #expect(model.episodes == [Self.episode(92)])
+        #expect(model.channelsNextCursor == nil && model.episodesNextCursor == nil)
+    }
+
+    @Test("Late next pages for a previous query cannot alter either new result tab")
+    func newQueryDiscardsBothLatePages() async throws {
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
+        defer { box.close() }
+        let gate = SearchV2Gate()
+        let pending = SearchV2Locked<Set<String>>([])
+        let page = SearchPageViewController(context: box.context, loadCategories: { [] })
+        page.setV2SearchTransport(
+            channelsV2: { query, _, cursor in
+                if query == "new" {
+                    #expect(cursor == nil)
+                    return SearchChannelsPage(rows: [Self.channel(101)], nextCursor: nil)
+                }
+                if cursor == nil {
+                    return SearchChannelsPage(rows: (0..<20).map { Self.channel($0) }, nextCursor: "old-c")
+                }
+                _ = pending.withLock { $0.insert("channels") }
+                await gate.wait()
+                return SearchChannelsPage(rows: [Self.channel(21)], nextCursor: "late-c")
+            },
+            channelsV1: { _ in Issue.record("Unexpected V1 channels"); return [] },
+            episodesV2: { query, _, cursor in
+                if query == "new" {
+                    #expect(cursor == nil)
+                    return SearchEpisodesPage(items: [Self.episode(102)], nextCursor: nil)
+                }
+                if cursor == nil {
+                    return SearchEpisodesPage(items: (0..<20).map { Self.episode($0) }, nextCursor: "old-e")
+                }
+                _ = pending.withLock { $0.insert("episodes") }
+                await gate.wait()
+                return SearchEpisodesPage(items: [Self.episode(22)], nextCursor: "late-e")
+            },
+            episodesV1: { _ in Issue.record("Unexpected V1 episodes"); return [] }
+        )
+        page.loadViewIfNeeded()
+        page.search("old")
+        page.selectSegmentForTests(1)
+        let old = page.searchViewModelForTests
+        await Self.waitUntil { old.channelsLoaded && old.episodesLoaded }
+        let channelTask = Task { await old.loadMoreIfNeeded(tab: 0) }
+        let episodeTask = Task { await old.loadMoreIfNeeded(tab: 1) }
+        await Self.waitUntil { pending.current.count == 2 }
+        #expect(pending.current == ["channels", "episodes"])
+        page.search("new")
+        page.selectSegmentForTests(1)
+        await Self.waitUntil {
+            page.searchViewModelForTests.channelsLoaded && page.searchViewModelForTests.episodesLoaded
+        }
+        #expect(page.searchViewModelForTests.channels == [Self.channel(101)])
+        #expect(page.searchViewModelForTests.episodes == [Self.episode(102)])
+        await gate.open()
+        await channelTask.value
+        await episodeTask.value
+        let current = page.searchViewModelForTests
+        #expect(current.channels == [Self.channel(101)])
+        #expect(current.episodes == [Self.episode(102)])
+        #expect(current.channelsNextCursor == nil && current.episodesNextCursor == nil)
+    }
+
     @Test("Each tab allows only one in-flight next-page request")
     func singleInFlightPerTab() async {
         let gate = SearchV2Gate()
         let channelCalls = SearchV2Locked<[String?]>([])
+        let episodeCalls = SearchV2Locked<[String?]>([])
         let model = SearchPageViewModel(
             searchText: "show", country: "US",
             channelsV2: { _, _, cursor in
@@ -716,21 +855,36 @@ struct SearchV2Tests {
                 return SearchChannelsPage(rows: [Self.channel(20)], nextCursor: nil)
             },
             channelsV1: { _ in [] },
-            episodesV2: { _, _, _ in SearchEpisodesPage(items: [], nextCursor: nil) },
+            episodesV2: { _, _, cursor in
+                episodeCalls.withLock { $0.append(cursor) }
+                if cursor == nil {
+                    return SearchEpisodesPage(items: (0..<20).map { Self.episode($0) }, nextCursor: "e1")
+                }
+                await gate.wait()
+                return SearchEpisodesPage(items: [Self.episode(20)], nextCursor: nil)
+            },
             episodesV1: { _ in [] }
         )
         model.activate(tab: 0)
-        await Self.waitUntil { model.channelsLoaded }
+        model.activate(tab: 1)
+        await Self.waitUntil { model.channelsLoaded && model.episodesLoaded }
         let first = Task { await model.loadMoreIfNeeded(tab: 0) }
-        await Self.waitUntil { model.channelsLoadingMore }
+        let episodes = Task { await model.loadMoreIfNeeded(tab: 1) }
+        await Self.waitUntil { channelCalls.current.count == 2 && episodeCalls.current.count == 2 }
         let second = Task { await model.loadMoreIfNeeded(tab: 0) }
+        let duplicate = Task { await model.loadMoreIfNeeded(tab: 1) }
         try? await Task.sleep(for: .milliseconds(50))
         #expect(channelCalls.current == [nil, "c1"], "a second call is ignored while in flight")
+        #expect(episodeCalls.current == [nil, "e1"])
         await gate.open()
         await first.value
         await second.value
+        await episodes.value
+        await duplicate.value
         #expect(model.channels.count == 21)
+        #expect(model.episodes.count == 21)
         #expect(channelCalls.current == [nil, "c1"])
+        #expect(episodeCalls.current == [nil, "e1"])
     }
 
     @Test("Later-page failures keep V2 rows and Retry retries the same cursor")
