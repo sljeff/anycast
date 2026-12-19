@@ -125,6 +125,44 @@ enum ChannelHeaderLogic {
 
 /// The Newest/Oldest OrderChooser ↔ isReversed mapping
 /// (channel.dart:71-92: Newest = !isReversed).
+/// Merges a successfully read feed subscription into the channel screen's
+/// seed. Existing artwork rule: without a seed image the fetched row replaces
+/// the seed metadata; with a seed image the seed stays. In both cases missing
+/// description/author/link/categories/email are filled from the feed, and an
+/// empty fetched value never erases a non-empty seed value.
+enum ChannelMetadataMerge {
+    private static func fill(_ preferred: String?, _ fallback: String?) -> String? {
+        if let preferred, !preferred.isEmpty { return preferred }
+        if let fallback, !fallback.isEmpty { return fallback }
+        return preferred ?? fallback
+    }
+
+    static func merged(seed: SubscriptionRow, fetched: SubscriptionRow) -> SubscriptionRow {
+        let seedHasArtwork = !(seed.imageUrl ?? "").isEmpty
+        var merged: SubscriptionRow
+        if seedHasArtwork {
+            merged = seed
+            merged.description = fill(seed.description, fetched.description)
+            merged.author = ChannelHeaderLogic.author(seed: seed.author, feed: fetched.author)
+            merged.link = fill(seed.link, fetched.link)
+            merged.categories = fill(seed.categories, fetched.categories)
+            merged.email = fill(seed.email, fetched.email)
+        } else {
+            merged = fetched
+            merged.rssFeedUrl = fetched.rssFeedUrl ?? seed.rssFeedUrl
+            merged.title = fill(fetched.title, seed.title)
+            merged.description = fill(fetched.description, seed.description)
+            merged.author = ChannelHeaderLogic.author(seed: fetched.author, feed: seed.author)
+            merged.imageUrl = fill(fetched.imageUrl, seed.imageUrl)
+            merged.link = fill(fetched.link, seed.link)
+            merged.categories = fill(fetched.categories, seed.categories)
+            merged.email = fill(fetched.email, seed.email)
+            merged.lastUpdated = fetched.lastUpdated ?? seed.lastUpdated
+        }
+        return merged
+    }
+}
+
 enum ChannelOrderMapping {
     static func isReversed(selectedIndex: Int) -> Bool { selectedIndex == 1 }
     static func selectedIndex(isReversed: Bool) -> Int { isReversed ? 1 : 0 }
@@ -219,6 +257,9 @@ final class ChannelViewModel {
     /// The last feed fetch returned nothing (offline, a dead address, a feed
     /// that does not parse). Distinct from a feed that loaded with no episodes.
     private(set) var fetchFailed = false
+    /// Healthy replacements for an empty failed show. Populated only after a
+    /// failed load; normal opens never request alternatives.
+    private(set) var alternatives: [SubscriptionRow] = []
     private(set) var subscribed = false
     /// Whether the local DB exists-check has settled — the subscription
     /// capsule can render before the network fetch finishes (it used to
@@ -246,6 +287,9 @@ final class ChannelViewModel {
     private let featureFlags: FeatureFlags
     private let contextID: ObjectIdentifier?
     private let nowEpochMilliseconds: () -> Int64
+    private let countryProvider: @MainActor () -> String
+    @ObservationIgnored private var alternativesTask: Task<Void, Never>?
+    @ObservationIgnored private var alternativesGeneration: UInt64 = 0
 
     @ObservationIgnored private var didPrepare = false
     @ObservationIgnored private var poolActive = false
@@ -312,7 +356,8 @@ final class ChannelViewModel {
         contextID: ObjectIdentifier? = nil,
         nowEpochMilliseconds: @escaping () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
-        }
+        },
+        countryProvider: (@MainActor () -> String)? = nil
     ) {
         self.rssFeedURL = rssFeedURL
         self.channel = seed
@@ -324,6 +369,7 @@ final class ChannelViewModel {
         self.featureFlags = featureFlags
         self.contextID = contextID
         self.nowEpochMilliseconds = nowEpochMilliseconds
+        self.countryProvider = countryProvider ?? { "US" }
     }
 
     convenience init(
@@ -344,7 +390,8 @@ final class ChannelViewModel {
             api: context.api,
             auth: context.auth,
             featureFlags: context.feedSync.featureFlags,
-            contextID: ObjectIdentifier(context)
+            contextID: ObjectIdentifier(context),
+            countryProvider: { [settingsBox = context.settingsBox] in settingsBox.current.countryCode }
         )
     }
 
@@ -454,6 +501,7 @@ final class ChannelViewModel {
         searchFillGeneration &+= 1
         searchResultsActive = false
         searchResultEpisodes = []
+        cancelAlternatives(clear: true)
         isLoading = false
         isLoadingMore = false
     }
@@ -475,6 +523,7 @@ final class ChannelViewModel {
         searchFillGeneration &+= 1
         searchResultsActive = false
         searchResultEpisodes = []
+        cancelAlternatives(clear: true)
         isLoading = false
         isLoadingMore = false
         let waiters = initialLoadWaiters
@@ -616,6 +665,7 @@ final class ChannelViewModel {
         searchResultEpisodes = []
         sessionInvalidated = false
         sessionInvalidation.reset()
+        cancelAlternatives(clear: true)
         loadAttemptToken &+= 1
         let token = loadAttemptToken
         initialLoadInProgress = true
@@ -736,12 +786,9 @@ final class ChannelViewModel {
         seenOldestCursors = []
         allEpisodesComplete = false
         completeNewestEpisodes = []
-        if (self.channel.imageUrl ?? "").isEmpty {
-            self.channel = mappedSubscription
-        }
-        self.channel.author = ChannelHeaderLogic.author(
-            seed: self.channel.author,
-            feed: mappedSubscription.author
+        self.channel = ChannelMetadataMerge.merged(
+            seed: self.channel,
+            fetched: mappedSubscription
         )
         self.channel.lastUpdated = mappedSubscription.lastUpdated
     }
@@ -946,20 +993,80 @@ final class ChannelViewModel {
         guard requireCurrentSession(pin) else { return false }
         if let podcast = podcasts.first {
             episodes = podcast.feedEpisodes
-            if (channel.imageUrl ?? "").isEmpty {
-                channel = podcast.subscription
-            }
-            channel.author = ChannelHeaderLogic.author(seed: channel.author, feed: podcast.subscription.author)
+            channel = ChannelMetadataMerge.merged(
+                seed: channel,
+                fetched: podcast.subscription
+            )
             if searchResultsActive {
                 searchResultEpisodes = podcast.feedEpisodes
             }
             fetchFailed = false
+            cancelAlternatives(clear: true)
         } else {
             fetchFailed = true
         }
         isLoading = false
         isLoadingMore = false
+        if fetchFailed { startAlternativesIfNeeded() }
         return podcasts.first != nil
+    }
+
+    /// After an empty failed show, asks for healthy alternatives without
+    /// blocking or changing the page's own Retry. Normal opens never call it.
+    private func startAlternativesIfNeeded() {
+        guard episodes.isEmpty, fetchFailed, let api,
+              !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
+        else { return }
+        let feedURL = rssFeedURL
+        let title = channel.title ?? ""
+        let author = channel.author ?? ""
+        let country = countryProvider()
+        guard let pin = activeSessionPin else { return }
+        alternativesGeneration &+= 1
+        let generation = alternativesGeneration
+        alternativesTask?.cancel()
+        alternatives = []
+        alternativesTask = Task { [weak self] in
+            var rows: [SubscriptionRow] = []
+            do {
+                let response = try await api.discoveryAlternativesV2(
+                    feedURL: feedURL, title: title, author: author, country: country
+                )
+                if response.status.isData, let channels = response.channels {
+                    var seen = Set<String>()
+                    rows = channels.compactMap { channel in
+                        guard channel.health == .healthy else { return nil }
+                        let row = channel.subscriptionRow
+                        guard let url = row.rssFeedUrl, !url.isEmpty,
+                              seen.insert(url).inserted else { return nil }
+                        return row
+                    }
+                }
+            } catch {
+                rows = []
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.alternativesGeneration == generation,
+                  self.fetchFailed, self.episodes.isEmpty,
+                  self.sessionMatches(pin) else {
+                if self.alternativesGeneration == generation {
+                    self.alternativesTask = nil
+                }
+                return
+            }
+            self.alternatives = rows
+            self.alternativesTask = nil
+        }
+    }
+
+    /// Cancels an in-flight alternatives request (retry, leaving the page,
+    /// session invalidation). Already loaded alternatives stay unless
+    /// `clear` is requested.
+    func cancelAlternatives(clear: Bool) {
+        alternativesGeneration &+= 1
+        alternativesTask?.cancel()
+        alternativesTask = nil
+        if clear { alternatives = [] }
     }
 
     private func startHistoryDirectFallback(
@@ -1001,14 +1108,15 @@ final class ChannelViewModel {
         directFallbackFailed = false
         fallbackTrustedPreview = nil
         episodes = podcast.feedEpisodes
-        if (channel.imageUrl ?? "").isEmpty {
-            channel = podcast.subscription
-        }
-        channel.author = ChannelHeaderLogic.author(seed: channel.author, feed: podcast.subscription.author)
+        channel = ChannelMetadataMerge.merged(
+            seed: channel,
+            fetched: podcast.subscription
+        )
         if searchResultsActive {
             searchResultEpisodes = podcast.feedEpisodes
         }
         fetchFailed = false
+        cancelAlternatives(clear: true)
         isLoading = false
         isLoadingMore = false
     }
@@ -1458,6 +1566,7 @@ extension ChannelViewModel {
         isLoading = false
         isLoadingMore = false
         fetchFailed = false
+        cancelAlternatives(clear: true)
         subscriptionChecked = true
         shortShareFetchStarted = true
     }
@@ -1540,7 +1649,8 @@ final class ChannelSessionStore {
                 api: context.api,
                 auth: context.auth,
                 featureFlags: context.feedSync.featureFlags,
-                contextID: ObjectIdentifier(context)
+                contextID: ObjectIdentifier(context),
+                countryProvider: { [settingsBox = context.settingsBox] in settingsBox.current.countryCode }
             )
         }
         cache[rssFeedURL] = model

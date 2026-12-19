@@ -102,6 +102,10 @@ final class DetailViewController: UIViewController {
     }
 
     var openChannel: ((ChannelReference) -> Void)?
+    /// Only episodes with a real RSS feed can open a channel page.
+    private var canOpenChannel: Bool {
+        !episode.rssFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     /// Resolves the canonical short share link through `POST /api/v2/shares`;
     /// nil or a nil result degrades to the original URL.
     var shareLink: ((_ rssFeedURL: String, _ enclosureURL: String) async -> URL?)?
@@ -674,7 +678,7 @@ final class DetailViewController: UIViewController {
         }
         hostButton.configuration = hostConfig
         hostButton.contentHorizontalAlignment = .leading
-        hostButton.accessibilityLabel = "Open channel \(episode.channelTitle)"
+        applyChannelButtonState()
         hostButton.addAction(UIAction { [weak self] _ in self?.channelTapped() }, for: .touchUpInside)
 
         let meta = UILabel()
@@ -939,7 +943,7 @@ final class DetailViewController: UIViewController {
             honorLineHeight: true
         )
         channelBlock.isHidden = false
-        channelBlock.isUserInteractionEnabled = true
+        channelBlock.isUserInteractionEnabled = canOpenChannel
         if channelButton.superview !== channelBlock {
             NSLayoutConstraint.deactivate(channelHitPins)
             channelButton.removeFromSuperview()
@@ -964,8 +968,19 @@ final class DetailViewController: UIViewController {
         channelButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
         channelButton.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         channelButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        channelButton.accessibilityLabel = "Open channel \(episode.channelTitle)"
-        channelButton.accessibilityTraits.insert(.button)
+        applyChannelButtonState()
+    }
+
+    private func applyChannelButtonState() {
+        let canOpen = canOpenChannel
+        channelButton.isEnabled = canOpen
+        channelButton.accessibilityLabel = canOpen
+            ? "Open channel \(episode.channelTitle)" : episode.channelTitle
+        if canOpen {
+            channelButton.accessibilityTraits.insert(.button)
+        } else {
+            channelButton.accessibilityTraits.remove(.button)
+        }
         channelButton.isAccessibilityElement = true
     }
 
@@ -995,9 +1010,7 @@ final class DetailViewController: UIViewController {
         }
         channelButton.configuration = config
         channelButton.contentHorizontalAlignment = .leading
-        channelButton.accessibilityLabel = "Open channel \(episode.channelTitle)"
-        channelButton.accessibilityTraits.insert(.button)
-        channelButton.isAccessibilityElement = true
+        applyChannelButtonState()
     }
 
     /// Height of the medium detent at an accessibility size: the header, the
@@ -1333,6 +1346,7 @@ final class DetailViewController: UIViewController {
     }
 
     private func channelTapped() {
+        guard canOpenChannel else { return }
         // 03 §10.1: present the Channel sheet ON TOP; Detail stays open.
         openChannel?(ChannelReference(rssFeedURL: episode.rssFeedURL, title: episode.channelTitle))
     }

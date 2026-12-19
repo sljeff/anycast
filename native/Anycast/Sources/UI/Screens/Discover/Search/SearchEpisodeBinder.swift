@@ -226,7 +226,9 @@ final class SearchEpisodeBinder {
             actions: detailActions(for: item),
             htmlRenderer: htmlRenderer,
             openChannel: { [weak self] reference in
-                guard let self else { return }
+                guard let self,
+                      !reference.rssFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { return }
                 // Detail stays open; the channel stacks on top (03 §10.1).
                 let seed = SubscriptionRow(
                     rssFeedUrl: reference.rssFeedURL,
@@ -240,7 +242,10 @@ final class SearchEpisodeBinder {
                 )
             },
             shareLink: { [weak self] rssFeedURL, enclosureURL in
-                await self?.context.api.createEpisodeShareV2(
+                guard !rssFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                return await self?.context.api.createEpisodeShareV2(
                     rssFeedURL: rssFeedURL, enclosureURL: enclosureURL
                 )
             },

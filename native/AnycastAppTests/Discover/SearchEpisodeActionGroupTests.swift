@@ -94,6 +94,93 @@ struct SearchEpisodeActionGroupTests {
         #expect(page.actionController.selectedID == nil)
     }
 
+    @Test("A feed-less episode keeps Play, Add, and Details but cannot open a channel or follow")
+    func feedlessEpisodeActionsAndDetail() async throws {
+        let (context, directory) = try await ShowListTestContext.make()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let enclosure = "https://example.invalid/feedless.mp3"
+        let feedless = APIClient.EpisodeWithChannel(
+            episode: FeedEpisodeRow(
+                title: "Feedless Episode", duration: 1_800_000,
+                enclosureUrl: enclosure, channelTitle: "Feedless Show"
+            ),
+            channel: SubscriptionRow(rssFeedUrl: nil, title: "Feedless Show")
+        )
+        let results = Results()
+        results.items = [feedless]
+        let model = SearchPageViewModel(
+            searchText: "q", fetchChannels: { _ in [] },
+            fetchEpisodes: { _ in await MainActor.run { results.items } }
+        )
+        let page = SearchEpisodesPageViewController(context: context, viewModel: model)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = page
+        window.isHidden = false
+        page.loadViewIfNeeded()
+        defer {
+            page.dismiss(animated: false)
+            page.actionController.close(animated: false)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        let collection = try #require(page.edgeScrollView as? ListActionCollectionView)
+        model.activate(tab: 1)
+        for _ in 0..<40 where page.displayedEpisodes.count != 1 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        window.layoutIfNeeded()
+        collection.layoutIfNeeded()
+        let card = try #require(collection.cellForItem(at: IndexPath(item: 0, section: 0)) as? EpisodeCardCell)
+        card.onCardTap?()
+        try await settle(window, collection) {
+            page.actionController.selectedID == enclosure
+        }
+        #expect(page.actionController.groupView.circles.map(\.actionID) == ["play", "add", "details"])
+
+        // Add keeps working and stores no RSS address that could pose as audio.
+        let add = try #require(page.actionController.groupView.button(for: "add"))
+        add.sendActions(for: .touchUpInside)
+        let playlist = context.database.playlistRepository()
+        for _ in 0..<40 where (try? await playlist.episode(byEnclosureURL: enclosure)) == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let added = try #require(try await playlist.episode(byEnclosureURL: enclosure))
+        #expect(added.title == "Feedless Episode")
+        #expect(added.enclosureUrl == enclosure)
+        #expect(added.channelTitle == "Feedless Show")
+        #expect(added.rssFeedUrl == nil)
+        #expect(added.rssFeedUrl != enclosure)
+
+        // Play stays working for the feed-less row.
+        let play = try #require(page.actionController.groupView.button(for: "play"))
+        play.sendActions(for: .touchUpInside)
+        try await settle(window, collection)
+        context.playback.pause()
+
+        // Details still opens; its channel control is disabled because there
+        // is no RSS address, so no channel page or Follow can start.
+        let details = try #require(page.actionController.groupView.button(for: "details"))
+        details.sendActions(for: .touchUpInside)
+        for _ in 0..<40 where page.presentedViewController == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let detail = try #require(page.presentedViewController as? DetailViewController)
+        detail.view.layoutIfNeeded()
+        let channelButton = try #require(Self.subviews(in: detail.view).compactMap { $0 as? UIButton }.first {
+            $0.configuration?.title == "Feedless Show" || $0.accessibilityLabel == "Feedless Show"
+        })
+        #expect(!channelButton.isEnabled)
+        #expect(channelButton.accessibilityLabel == "Feedless Show")
+        #expect(!channelButton.accessibilityTraits.contains(.button))
+        channelButton.sendActions(for: .touchUpInside)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(detail.presentedViewController == nil, "a feed-less episode must not open its channel")
+    }
+
+    private static func subviews(in root: UIView) -> [UIView] {
+        [root] + root.subviews.flatMap { subviews(in: $0) }
+    }
+
     private func settle(
         _ window: UIWindow, _ collection: UICollectionView, until condition: () -> Bool = { true }
     ) async throws {

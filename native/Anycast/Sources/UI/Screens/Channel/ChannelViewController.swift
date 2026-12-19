@@ -13,6 +13,8 @@ final class ChannelViewController: UIViewController {
         case header, tools
         case episode(String)
         case state(StateKind)
+        case alternativesHeader
+        case alternative(String)
     }
 
     private let context: UIContext
@@ -32,6 +34,10 @@ final class ChannelViewController: UIViewController {
     private(set) var displayedEpisodes: [FeedEpisodeRow] = []
     private var episodesByID: [String: FeedEpisodeRow] = [:]
     private var actionableIDs: Set<String> = []
+    private var alternativesByID: [String: SubscriptionRow] = [:]
+    private var renderedAlternativesByID: [String: SubscriptionRow] = [:]
+    /// The seed handed to the last opened replacement show (tests and UI).
+    private(set) var lastOpenedAlternativeSeed: SubscriptionRow?
     private struct FallbackKey: Hashable {
         var title: String?
         var date: Int64?
@@ -77,6 +83,10 @@ final class ChannelViewController: UIViewController {
     /// Replaces the system presentation of the share panel (tests: the
     /// simulator test host does not present activity controllers).
     var activityPresenter: ((UIActivityViewController) -> Void)?
+    /// Tests that do not want the background short-share request can turn it off.
+    var prefetchesShortShareURL = true
+    /// Tests can observe an opened replacement instead of presenting its sheet.
+    var alternativeOpener: ((String, SubscriptionRow) -> Void)?
 
     init(context: UIContext) {
         self.context = context
@@ -143,6 +153,7 @@ final class ChannelViewController: UIViewController {
             _ = model.subscribed
             _ = model.subscriptionChecked
             _ = model.isLoadingMore
+            _ = model.alternatives
         }, onChange: { [weak self] in self?.render() })
         playbackObservation.track(read: { [weak self] in
             _ = self?.context.playback.currentEpisodeContent
@@ -157,7 +168,7 @@ final class ChannelViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         binder?.refreshPlaylistMembership()
-        if let model = viewModel {
+        if prefetchesShortShareURL, let model = viewModel {
             let api = context.api
             let rssFeedURL = model.rssFeedURL
             model.prefetchShortShareURL { await api.createChannelShareV2(rssFeedURL: rssFeedURL) }
@@ -207,6 +218,8 @@ final class ChannelViewController: UIViewController {
         collectionView.register(ChannelHeaderCell.self, forCellWithReuseIdentifier: ChannelHeaderCell.reuseIdentifier)
         collectionView.register(ChannelToolsCell.self, forCellWithReuseIdentifier: ChannelToolsCell.reuseIdentifier)
         collectionView.register(ChannelStateCell.self, forCellWithReuseIdentifier: ChannelStateCell.reuseIdentifier)
+        collectionView.register(ChannelAlternativesHeaderCell.self, forCellWithReuseIdentifier: ChannelAlternativesHeaderCell.reuseIdentifier)
+        collectionView.register(ChannelAlternativeCell.self, forCellWithReuseIdentifier: ChannelAlternativeCell.reuseIdentifier)
         collectionView.register(EpisodeCardCell.self, forCellWithReuseIdentifier: EpisodeCardCell.reuseIdentifier)
     }
 
@@ -263,6 +276,25 @@ final class ChannelViewController: UIViewController {
                 ), subitems: [header, tools])
                 return NSCollectionLayoutSection(group: group)
             }
+            if sectionIndex == 2 {
+                let header = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1), heightDimension: .estimated(40)
+                ))
+                let group = NSCollectionLayoutGroup.horizontal(layoutSize: header.layoutSize, subitems: [header])
+                let section = NSCollectionLayoutSection(group: group)
+                section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+                return section
+            }
+            if sectionIndex == 3 {
+                let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1), heightDimension: .estimated(72)
+                ))
+                let group = NSCollectionLayoutGroup.horizontal(layoutSize: item.layoutSize, subitems: [item])
+                let section = NSCollectionLayoutSection(group: group)
+                section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 24, trailing: 16)
+                section.interGroupSpacing = Spacing.sm
+                return section
+            }
             let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1), heightDimension: .estimated(EpisodeCardCell.showRowHeight)
             ))
@@ -318,6 +350,18 @@ final class ChannelViewController: UIViewController {
                     Task { await model.retryFetch() }
                 }
                 return cell
+            case .alternativesHeader:
+                return collection.dequeueReusableCell(
+                    withReuseIdentifier: ChannelAlternativesHeaderCell.reuseIdentifier, for: path
+                )
+            case .alternative(let id):
+                let cell = collection.dequeueReusableCell(
+                    withReuseIdentifier: ChannelAlternativeCell.reuseIdentifier, for: path
+                ) as! ChannelAlternativeCell
+                if let row = self.alternativesByID[id] {
+                    cell.configure(row: row)
+                }
+                return cell
             }
         }
     }
@@ -334,6 +378,39 @@ final class ChannelViewController: UIViewController {
     }
 
     /// Reconfigures only the header item, and only when the primary title changes.
+    private func orderedAlternatives(_ rows: [SubscriptionRow]) -> [(String, SubscriptionRow)] {
+        var seen = Set<String>()
+        return rows.compactMap { row in
+            guard let url = row.rssFeedUrl, !url.isEmpty, seen.insert(url).inserted else {
+                return nil
+            }
+            return (url, row)
+        }
+    }
+
+    /// Opens a healthy replacement with the complete replacement row as its
+    /// seed. The original show and its subscription stay untouched.
+    func openAlternative(feedURL: String) {
+        guard let row = renderedAlternativesByID[feedURL] ?? alternativesByID[feedURL],
+              let url = row.rssFeedUrl, !url.isEmpty else { return }
+        viewModel?.cancelAlternatives(clear: false)
+        var seed = row
+        seed.rssFeedUrl = url
+        lastOpenedAlternativeSeed = seed
+        if let alternativeOpener {
+            alternativeOpener(url, seed)
+            return
+        }
+        ChannelViewController.present(
+            from: self, context: context, rssFeedURL: url, seed: seed
+        )
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        viewModel?.cancelAlternatives(clear: false)
+    }
+
     private func refreshPrimaryTitle() {
         guard let dataSource, renderedHeader != nil else { return }
         let resumes = latestResumes
@@ -413,6 +490,13 @@ final class ChannelViewController: UIViewController {
             } else { states = [.noChannel] }
             snapshot.appendItems(states.map { .state($0) }, toSection: 1)
         }
+        let alternativeRows = orderedAlternatives(viewModel?.alternatives ?? [])
+        let alternativeMap = Dictionary(uniqueKeysWithValues: alternativeRows)
+        if !alternativeRows.isEmpty {
+            snapshot.appendSections([2, 3])
+            snapshot.appendItems([.alternativesHeader], toSection: 2)
+            snapshot.appendItems(alternativeRows.map { .alternative($0.0) }, toSection: 3)
+        }
         let oldSnapshot = dataSource.snapshot()
         let old = Set(oldSnapshot.itemIdentifiers)
         let newRows = Dictionary(uniqueKeysWithValues: rows)
@@ -430,6 +514,9 @@ final class ChannelViewController: UIViewController {
                 return episodesByID[id] != newRows[id] || categoryChanged || cardDefaultsChanged
                     || actionableIDs.contains(id) != newActionableIDs.contains(id)
             case .state: return categoryChanged
+            case .alternativesHeader: return false
+            case .alternative(let id):
+                return renderedAlternativesByID[id] != alternativeMap[id] || categoryChanged
             }
         }
         snapshot.reconfigureItems(changed)
@@ -439,6 +526,8 @@ final class ChannelViewController: UIViewController {
             self.displayedEpisodes = rows.map(\.1)
             self.episodesByID = newRows
             self.actionableIDs = newActionableIDs
+            self.alternativesByID = alternativeMap
+            self.renderedAlternativesByID = alternativeMap
             self.dataSource.apply(snapshot, animatingDifferences: false, completion: completion)
         }
         if oldSnapshot.itemIdentifiers != snapshot.itemIdentifiers || !changed.isEmpty {
@@ -752,7 +841,16 @@ final class ChannelViewController: UIViewController {
 
 
 extension ChannelViewController: UICollectionViewDelegate {
-    func collectionView(_ collectionView: UICollectionView, shouldHighlightItemAt indexPath: IndexPath) -> Bool { false }
+    func collectionView(_ collectionView: UICollectionView, shouldHighlightItemAt indexPath: IndexPath) -> Bool {
+        if case .alternative = dataSource.itemIdentifier(for: indexPath) { return true }
+        return false
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        guard case .alternative(let feedURL) = dataSource.itemIdentifier(for: indexPath) else { return }
+        collectionView.deselectItem(at: indexPath, animated: true)
+        openAlternative(feedURL: feedURL)
+    }
 
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {

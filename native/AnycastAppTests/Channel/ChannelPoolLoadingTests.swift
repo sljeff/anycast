@@ -1624,4 +1624,165 @@ struct ChannelPoolLoadingTests {
         #expect(search.displayedEpisodes.map(\.title) == ["Ep3"])
     }
 
+    @Test("Preview fills missing channel metadata while keeping seed artwork and existing values")
+    func previewFillsMissingMetadataWithArtwork() async throws {
+        let harness = try await makeHarness()
+        defer { cleanup(harness) }
+        let seedArtwork = "https://seed.example/art.jpg"
+        let seed = SubscriptionRow(
+            rssFeedUrl: harness.url, title: "Seed Show", imageUrl: seedArtwork
+        )
+        let model = ChannelViewModel(
+            rssFeedURL: harness.url,
+            seed: seed,
+            fetcher: harness.rss,
+            subscriptions: harness.database.subscriptionRepository(),
+            feeds: harness.database.feedRepository(),
+            api: harness.api,
+            auth: harness.auth,
+            featureFlags: harness.flags
+        )
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(
+                        url: harness.url,
+                        channel: [
+                            "title": "Feed Title",
+                            "description": "Full feed description\nwith a second line",
+                            "image_url": "https://feed.example/art.jpg",
+                            "link": "https://feed.example/show",
+                            "categories": ["Tech", "Science"],
+                            "author": "Feed Author",
+                            "email": "feed@example.test",
+                        ]
+                    ),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse([], nextCursor: nil))
+            }
+            return .text(500, "unexpected")
+        }
+        await model.prepare()
+        #expect(model.channel.imageUrl == seedArtwork, "existing artwork rule keeps seed artwork")
+        #expect(model.channel.title == "Seed Show")
+        #expect(model.channel.description == "Full feed description\nwith a second line")
+        #expect(model.channel.author == "Feed Author")
+        #expect(model.channel.link == "https://feed.example/show")
+        #expect(model.channel.categories == "Tech,Science")
+        #expect(model.channel.email == "feed@example.test")
+        #expect(model.channel.lastUpdated == 1_765_022_400_000)
+
+        // A non-empty seed value is never replaced by an empty feed value.
+        let fullSeed = SubscriptionRow(
+            rssFeedUrl: harness.url,
+            title: "Seed Show",
+            description: "Seed description",
+            imageUrl: seedArtwork,
+            link: "https://seed.example/link",
+            categories: "SeedCat",
+            author: "Seed Author",
+            email: "seed@example.test"
+        )
+        let preserved = ChannelViewModel(
+            rssFeedURL: harness.url,
+            seed: fullSeed,
+            fetcher: harness.rss,
+            subscriptions: harness.database.subscriptionRepository(),
+            feeds: harness.database.feedRepository(),
+            api: harness.api,
+            auth: harness.auth,
+            featureFlags: harness.flags
+        )
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(
+                        url: harness.url,
+                        channel: [
+                            "title": "Feed Title",
+                            "description": "",
+                            "image_url": "https://feed.example/art.jpg",
+                            "link": "",
+                            "categories": [],
+                            "author": "",
+                            "email": "",
+                        ]
+                    ),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse([], nextCursor: nil))
+            }
+            return .text(500, "unexpected")
+        }
+        await preserved.prepare()
+        #expect(preserved.channel.imageUrl == seedArtwork)
+        #expect(preserved.channel.title == "Seed Show")
+        #expect(preserved.channel.description == "Seed description")
+        #expect(preserved.channel.author == "Seed Author")
+        #expect(preserved.channel.link == "https://seed.example/link")
+        #expect(preserved.channel.categories == "SeedCat")
+        #expect(preserved.channel.email == "seed@example.test")
+    }
+
+    @Test("Direct RSS fallback fills missing channel metadata while keeping seed artwork")
+    func directRSSFillsMissingMetadataWithArtwork() async throws {
+        let harness = try await makeHarness()
+        defer { cleanup(harness) }
+        let seedArtwork = "https://seed.example/art.jpg"
+        let model = ChannelViewModel(
+            rssFeedURL: harness.url,
+            seed: SubscriptionRow(
+                rssFeedUrl: harness.url, title: "Seed Show", imageUrl: seedArtwork
+            ),
+            fetcher: harness.rss,
+            subscriptions: harness.database.subscriptionRepository(),
+            feeds: harness.database.feedRepository(),
+            api: harness.api,
+            auth: harness.auth,
+            featureFlags: harness.flags
+        )
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+        <channel>
+          <title>Direct Feed Show</title>
+          <description>Direct feed channel notes</description>
+          <link>https://direct.example/show</link>
+          <category>News</category>
+          <category>Tech</category>
+          <itunes:author>Direct Author</itunes:author>
+          <itunes:owner><itunes:email>direct@example.test</itunes:email></itunes:owner>
+          <image><url>https://direct.example/art.jpg</url></image>
+          <item>
+            <title>Direct Episode</title>
+            <description>Episode notes</description>
+            <enclosure url="https://direct.example/ep.mp3" length="1" type="audio/mpeg"/>
+            <pubDate>Tue, 14 Nov 2023 22:13:20 GMT</pubDate>
+          </item>
+        </channel>
+        </rss>
+        """
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .text(503, "pool down")
+            }
+            return .response(
+                body: Data(xml.utf8),
+                headers: ["Content-Type": "application/rss+xml"]
+            )
+        }
+        await model.prepare()
+        #expect(model.channel.imageUrl == seedArtwork)
+        #expect(model.channel.title == "Seed Show")
+        #expect(model.channel.description == "Direct feed channel notes")
+        #expect(model.channel.author == "Direct Author")
+        #expect(model.channel.link == "https://direct.example/show")
+        #expect(model.channel.categories == "News,Tech")
+        #expect(model.channel.email == "direct@example.test")
+        #expect(model.episodes.map(\.title) == ["Direct Episode"])
+    }
+
 }

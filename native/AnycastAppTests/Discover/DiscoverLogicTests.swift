@@ -80,8 +80,8 @@ struct DiscoverLogicTests {
         // Two categories: selecting 0 materializes pages 0 and 1, but only
         // page 0 has ever DISPLAYED (loaded).
         viewModel.categories = [
-            APIClient.Category(name: "A", id: "a", imageURL: "", nightImageURL: ""),
-            APIClient.Category(name: "B", id: "b", imageURL: "", nightImageURL: ""),
+            DiscoverCategoryModel(id: "a", name: "A"),
+            DiscoverCategoryModel(id: "b", name: "B"),
         ]
         _ = viewModel.selectCategory(0)
         viewModel.pages[0]?.loadIfNeeded(country: "US")
@@ -104,7 +104,7 @@ struct DiscoverLogicTests {
             countryProvider: { "US" }
         )
         viewModel.categories = (0..<3).map {
-            APIClient.Category(name: "C\($0)", id: "c\($0)", imageURL: "", nightImageURL: "")
+            DiscoverCategoryModel(id: "c\($0)", name: "C\($0)")
         }
         // Visit page 0, then page 2 — both displayed, selection rests on 2.
         _ = viewModel.selectCategory(0)

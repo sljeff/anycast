@@ -416,7 +416,7 @@ struct FeedPoolFetcherTests {
         #expect(try await box.context.database.subscriptionRepository().listAll().isEmpty)
         #expect(await (try? box.context.database.feedRepository().count()) == 0)
         #expect(try await box.context.database.feedSyncStateRepository().listAll().isEmpty)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty)
     }
 
     @Test("Paste Follow load token rejects an old follow after the same account starts a new load")
@@ -471,7 +471,7 @@ struct FeedPoolFetcherTests {
         #expect(try await box.context.database.subscriptionRepository().listAll().isEmpty)
         #expect(await (try? box.context.database.feedRepository().count()) == 0)
         #expect(try await box.context.database.feedSyncStateRepository().listAll().isEmpty)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty)
     }
 
     @Test("Paste preview result is rejected when the preview flag turns off before Follow")
@@ -506,7 +506,7 @@ struct FeedPoolFetcherTests {
         #expect(try await box.context.database.subscriptionRepository().listAll().isEmpty)
         #expect(await (try? box.context.database.feedRepository().count()) == 0)
         #expect(try await box.context.database.feedSyncStateRepository().listAll().isEmpty)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty,
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty,
                 "no direct RSS retry when rejecting the stale pool result")
     }
 
@@ -897,7 +897,7 @@ struct FeedPoolFetcherTests {
             try? await Task.sleep(for: .milliseconds(20))
         }
         #expect(page.phase == .notAFeed)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty)
         #expect(try await box.context.database.subscriptionRepository().listAll().isEmpty)
         #expect(try await box.context.database.feedSyncStateRepository().listAll().isEmpty)
     }
