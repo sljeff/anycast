@@ -351,7 +351,7 @@ struct SearchFeedAddressTests {
             },
             followed: { [] },
             subscribe: { _ in true },
-            resolve: { _, _ in Self.resolveStatus("disabled") },
+            resolve: { _, _ in Self.resolveStatus("failed") },
             appleLookup: { id, country in
                 lookupCalls.withLock { $0.append((id, country)) }
                 return DiscoveryAppleLookupPodcast(
@@ -378,8 +378,8 @@ struct SearchFeedAddressTests {
         plate?.sendActions(for: .touchUpInside)
         #expect(page.lastOpenedShow?.rssFeedURL == feedURL)
 
-        // A network/not_found/disabled/failed resolve outcome does the same lookup.
-        for outcome in ["not_found", "failed", "disabled", "network"] {
+        // A network/not_found/failed resolve outcome does the same lookup.
+        for outcome in ["not_found", "failed", "network"] {
             let calls = AddressLocked<[Int64]>([])
             let fallback = SearchFeedAddressViewController(
                 context: nil,
@@ -458,7 +458,7 @@ struct SearchFeedAddressTests {
 
     @Test("Xiaoyuzhou unresolved outcomes show the exact prompt and never fetch the page or run Lookup")
     func xiaoyuzhouUnresolvedPrompt() async {
-        for outcome in ["not_found", "disabled", "failed", "network"] {
+        for outcome in ["not_found", "failed", "network"] {
             let fetchCalls = AddressLocked(0)
             let lookupCalls = AddressLocked(0)
             let page = SearchFeedAddressViewController(
@@ -591,7 +591,7 @@ struct SearchFeedAddressTests {
 
     @Test("Resolved and direct results write subscription without sync state; pool data writes it atomically")
     func followWritesSyncStateOnlyForPoolData() async throws {
-        let resolvedBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let resolvedBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { resolvedBox.close() }
         let resolvedURL = "https://feeds.example/resolved.xml"
         let resolvedPage = SearchFeedAddressViewController(
@@ -618,7 +618,7 @@ struct SearchFeedAddressTests {
             .get(rssFeedURL: resolvedURL)
         #expect(resolvedState == nil, "discovery-resolved follow writes no sync state")
 
-        let directBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let directBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { directBox.close() }
         let directURL = "https://direct.example/feed.xml"
         let directPage = SearchFeedAddressViewController(
@@ -642,7 +642,7 @@ struct SearchFeedAddressTests {
         #expect(try await directBox.context.database.feedSyncStateRepository()
             .get(rssFeedURL: directURL) == nil, "direct follow writes no sync state")
 
-        let poolBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let poolBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { poolBox.close() }
         let poolURL = "https://pool.example/feed.xml"
         let poolPage = SearchFeedAddressViewController(
@@ -683,7 +683,7 @@ struct SearchFeedAddressTests {
             "http://user:pass@example.com/feed.xml",
         ]
         for signedIn in [false, true] {
-            let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: signedIn)
+            let box = try await FeedPoolTestSupport.makeContext(signedIn: signedIn)
             for address in addresses {
                 FeedPoolWire.reset { record in
                     if record.path == "/feed.xml" {
@@ -715,7 +715,7 @@ struct SearchFeedAddressTests {
         }
 
         // A failed boundary read still makes no discovery or pool request.
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { box.close() }
         FeedPoolWire.reset { record in
             if record.path == "/missing.xml" { return .text(404, "missing") }
@@ -739,7 +739,7 @@ struct SearchFeedAddressTests {
 
         // Server resolve returns the pasted Apple directory page as feed_url:
         // decoding rejects it and Apple falls back to device Lookup.
-        let appleBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let appleBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { appleBox.close() }
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/discovery/resolve" {
@@ -791,7 +791,7 @@ struct SearchFeedAddressTests {
 
         // Server resolve returns the pasted Xiaoyuzhou page: decoding rejects
         // it and the page shows the unresolved prompt without fetching.
-        let xyzBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let xyzBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { xyzBox.close() }
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/discovery/resolve" {
@@ -826,7 +826,7 @@ struct SearchFeedAddressTests {
 
         // Server resolve returns an invalid directory feed_url for a plain
         // RSS link: fallback reads the pasted RSS address, never the returned page.
-        let rssBox = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: true)
+        let rssBox = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { rssBox.close() }
         let rssAddress = "https://feeds.example/show.xml"
         FeedPoolWire.reset { record in
@@ -938,7 +938,7 @@ struct SearchFeedAddressTests {
 
     nonisolated private static func resolveStatus(_ status: String) -> DiscoveryResolveResponse {
         var object: [String: Any] = ["status": status]
-        if status == "disabled" || status == "failed" {
+        if status == "failed" {
             object["retry_after_ms"] = 60_000
         }
         return try! JSONDecoder().decode(

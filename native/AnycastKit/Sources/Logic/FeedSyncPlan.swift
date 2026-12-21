@@ -93,11 +93,8 @@ public struct FeedSyncPlan: Equatable, Sendable {
     public var invalidURLs: [String]
     /// Updated-with-more and page-budget answers only, in answer order.
     public var continuationURLs: [String]
-    public var featureFlags: [String: Bool]
-    public var isDisabled: Bool
     /// True when an HTTP 200 `ok` payload failed response-shape validation.
-    /// Malformed payloads do not update flags, merge rows or trigger direct
-    /// fetches.
+    /// Malformed payloads do not merge rows or trigger direct fetches.
     public var isMalformed: Bool
 
     public init(
@@ -109,8 +106,6 @@ public struct FeedSyncPlan: Equatable, Sendable {
         deferredCapacityURLs: [String] = [],
         invalidURLs: [String] = [],
         continuationURLs: [String] = [],
-        featureFlags: [String: Bool] = [:],
-        isDisabled: Bool = false,
         isMalformed: Bool = false
     ) {
         self.merges = merges
@@ -121,8 +116,6 @@ public struct FeedSyncPlan: Equatable, Sendable {
         self.deferredCapacityURLs = deferredCapacityURLs
         self.invalidURLs = invalidURLs
         self.continuationURLs = continuationURLs
-        self.featureFlags = featureFlags
-        self.isDisabled = isDisabled
         self.isMalformed = isMalformed
     }
 
@@ -139,19 +132,6 @@ public struct FeedSyncPlan: Equatable, Sendable {
         existingLifecycleTokens: [String: UInt64] = [:],
         nowEpochMilliseconds: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> FeedSyncPlan {
-        if response.status == .disabled {
-            var allURLs: [String] = []
-            for subscription in subscriptions {
-                guard let url = subscription.rssFeedUrl, !url.isEmpty else { continue }
-                appendUnique(url, to: &allURLs)
-            }
-            return FeedSyncPlan(
-                directFetchURLs: allURLs,
-                featureFlags: response.features,
-                isDisabled: true
-            )
-        }
-
         var requestedUnique: [String] = []
         for url in requestedURLs where !url.isEmpty {
             appendUnique(url, to: &requestedUnique)
@@ -163,7 +143,7 @@ public struct FeedSyncPlan: Equatable, Sendable {
             && answerURLs.count == answerSet.count
             && answerSet == requestedSet
         guard coverageValid else {
-            return FeedSyncPlan(featureFlags: [:], isMalformed: true)
+            return FeedSyncPlan(isMalformed: true)
         }
 
         var localByURL: [String: SubscriptionRow] = [:]
@@ -287,8 +267,7 @@ public struct FeedSyncPlan: Equatable, Sendable {
             deferredPageBudgetURLs: deferredPageBudgetURLs,
             deferredCapacityURLs: deferredCapacityURLs,
             invalidURLs: invalidURLs,
-            continuationURLs: continuationURLs,
-            featureFlags: response.features
+            continuationURLs: continuationURLs
         )
     }
 

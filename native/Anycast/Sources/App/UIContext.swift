@@ -82,7 +82,7 @@ final class UIContext {
     let momentsSync: MomentsSyncController?
     /// App-level listening session collector/sync coordinator.
     let listeningSync: ListeningSyncController?
-    /// Shared Inbox feed-sync client and cached feature flags.
+    /// Shared Inbox feed-sync client.
     let feedSync: FeedSyncClient
 
     // Navigation.

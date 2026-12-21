@@ -27,9 +27,6 @@ struct ChannelAlternativesTests {
         let database: AppDatabase
         let dbURL: URL
         let auth: AuthController
-        let flags: FeatureFlags
-        let defaults: UserDefaults
-        let suite: String
         let api: APIClient
         let rss: RSSFetcher
         let url: String
@@ -37,18 +34,15 @@ struct ChannelAlternativesTests {
 
     private func makeHarness(
         url: String = FeedPoolTestSupport.rssURL,
-        enabled: Bool = true,
         signedIn: Bool = false
     ) async throws -> Harness {
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         let auth = AuthController()
         if signedIn { auth.setCurrentUID("uid-a") }
-        let (flags, defaults, suite) = FeedPoolTestSupport.makeFlags(enabled: enabled)
         let api = FeedPoolTestSupport.makeAPI(auth: auth)
         let http = HTTPClient(protocolClasses: [FeedPoolWire.self])
         return Harness(
             database: database, dbURL: dbURL, auth: auth,
-            flags: flags, defaults: defaults, suite: suite,
             api: api,
             rss: RSSFetcher(client: http, userAgent: "test"),
             url: url
@@ -56,7 +50,6 @@ struct ChannelAlternativesTests {
     }
 
     private func cleanup(_ harness: Harness) {
-        harness.defaults.removePersistentDomain(forName: harness.suite)
         try? harness.database.queue.close()
         try? FileManager.default.removeItem(at: harness.dbURL)
     }
@@ -77,7 +70,6 @@ struct ChannelAlternativesTests {
             feeds: harness.database.feedRepository(),
             api: harness.api,
             auth: harness.auth,
-            featureFlags: harness.flags,
             countryProvider: { country }
         )
     }
@@ -321,7 +313,7 @@ struct ChannelAlternativesTests {
     @Test("Opening an alternative passes the full seed and leaves subscriptions unchanged",
           arguments: [false, true])
     func alternativesSectionUI(alreadyFollowing: Bool) async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         let seed = SubscriptionRow(
             rssFeedUrl: FeedPoolTestSupport.rssURL,
@@ -430,7 +422,7 @@ struct ChannelAlternativesTests {
 
     @Test("No alternatives keeps the error page without the Other sources section")
     func emptyAlternativesSectionHiddenUI() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/discovery/podcasts/alternatives" {
@@ -508,7 +500,7 @@ struct ChannelAlternativesTests {
         // Boundary failure pages keep the Retry affordance and never render
         // the alternatives section, signed in or signed out.
         for signedIn in [false, true] {
-            let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: signedIn)
+            let box = try await FeedPoolTestSupport.makeContext(signedIn: signedIn)
             FeedPoolWire.reset { record in
                 if record.path == "/api/v2/discovery/podcasts/alternatives" {
                     return .response(body: Self.alternativesBody(channels: [
@@ -549,7 +541,7 @@ struct ChannelAlternativesTests {
 
     @Test("Production session store passes the live country and Retry after a country switch uses it")
     func productionSessionStoreDynamicCountry() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer {
             ChannelSessionStore.shared.remove(rssFeedURL: FeedPoolTestSupport.rssURL)
             box.close()

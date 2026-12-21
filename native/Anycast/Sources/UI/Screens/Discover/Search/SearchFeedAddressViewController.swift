@@ -108,10 +108,9 @@ nonisolated enum FeedAddressPhase: Equatable {
     case message(String)
 }
 
-/// One immutable load identity: account uid/generation, the preview flag at
-/// load start, and a monotonically increasing load token. Follow captures the
-/// whole snapshot synchronously at tap time and revalidates it before and
-/// inside the database transaction.
+/// One immutable load identity: account uid/generation and a monotonically
+/// increasing load token. Follow captures the whole snapshot synchronously at
+/// tap time and revalidates it before and inside the database transaction.
 nonisolated struct SearchLoadSnapshot: Equatable, Sendable {
     let pin: FeedPoolSessionPin
     let loadToken: UInt64
@@ -246,7 +245,6 @@ final class SearchFeedAddressViewController: UIViewController {
         messageLabel.text = Self.notAFeedText
         let pin = makeFeedPoolSessionPin(
             auth: context?.auth,
-            featureFlags: context?.feedSync.featureFlags,
             contextID: context.map { ObjectIdentifier($0) }
         )
         let snapshot = SearchLoadSnapshot(pin: pin, loadToken: loadGate.begin())
@@ -419,8 +417,7 @@ final class SearchFeedAddressViewController: UIViewController {
         guard let context else { return true }
         return feedPoolSessionMatches(
             auth: context.auth,
-            pin: pin,
-            featureFlags: context.feedSync.featureFlags
+            pin: pin
         )
     }
 
@@ -431,13 +428,11 @@ final class SearchFeedAddressViewController: UIViewController {
     ) async -> PodcastImportData? {
         if let context {
             let sessionPin = pin ?? makeFeedPoolSessionPin(
-                auth: context.auth,
-                featureFlags: context.feedSync.featureFlags
+                auth: context.auth
             )
             let matches = makeFeedPoolSessionGuard(
                 auth: context.auth,
-                pin: sessionPin,
-                featureFlags: context.feedSync.featureFlags
+                pin: sessionPin
             )
             guard matches() else { return nil }
             let fetcher = RSSFetcher(
@@ -463,13 +458,11 @@ final class SearchFeedAddressViewController: UIViewController {
     ) async -> PodcastImportData? {
         if let context {
             let sessionPin = pin ?? makeFeedPoolSessionPin(
-                auth: context.auth,
-                featureFlags: context.feedSync.featureFlags
+                auth: context.auth
             )
             let matches = makeFeedPoolSessionGuard(
                 auth: context.auth,
-                pin: sessionPin,
-                featureFlags: context.feedSync.featureFlags
+                pin: sessionPin
             )
             guard matches() else { return nil }
             let fetcher = FeedPoolFetcher(context: context)
@@ -493,13 +486,11 @@ final class SearchFeedAddressViewController: UIViewController {
     ) async -> Bool {
         guard let context else { return false }
         let sessionPin = pin ?? makeFeedPoolSessionPin(
-            auth: context.auth,
-            featureFlags: context.feedSync.featureFlags
+            auth: context.auth
         )
         let identityGuard = makeFeedPoolSessionGuard(
             auth: context.auth,
-            pin: sessionPin,
-            featureFlags: context.feedSync.featureFlags
+            pin: sessionPin
         )
         let guardSession: @Sendable () -> Bool = {
             (authGuard?() ?? true) && identityGuard()
@@ -515,10 +506,8 @@ final class SearchFeedAddressViewController: UIViewController {
         let hasPoolMetadata = feedId != nil || cursor != nil
         let syncState: FeedSyncStateRow?
         if hasPoolMetadata {
-            guard sessionPin.previewEnabled == true,
-                  let url = channel.rssFeedUrl, !url.isEmpty,
-                  let feedId, let cursor,
-                  context.feedSync.featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
+            guard let url = channel.rssFeedUrl, !url.isEmpty,
+                  let feedId, let cursor
             else { return false }
             syncState = FeedSyncStateRow(
                 rssFeedUrl: url,
@@ -550,8 +539,7 @@ final class SearchFeedAddressViewController: UIViewController {
         if let context {
             let identityGuard = makeFeedPoolSessionGuard(
                 auth: context.auth,
-                pin: snapshot.pin,
-                featureFlags: context.feedSync.featureFlags
+                pin: snapshot.pin
             )
             return { gate.isCurrent(token) && identityGuard() }
         }

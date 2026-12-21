@@ -137,7 +137,7 @@ struct FeedPoolMappingTests {
         #expect(empty.subscription.lastUpdated == 555)
     }
 
-    @Test("Decoding rejects missing required preview fields and accepts disabled")
+    @Test("Decoding rejects missing required preview fields and the removed disabled status")
     func strictPreviewDecoding() throws {
         for missing in ["feed_id", "identity_mode", "channel", "newest_episode", "history_complete", "sync_cursor"] {
             var answer: [String: Any] = FeedPoolTestSupport.previewOK(url: "https://example.test/f")
@@ -155,12 +155,18 @@ struct FeedPoolMappingTests {
         #expect(throws: Error.self) {
             _ = try JSONDecoder().decode(FeedPoolPreviewResponse.self, from: badData)
         }
-        let disabled = try JSONDecoder().decode(
-            FeedPoolPreviewResponse.self,
-            from: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8)
-        )
-        #expect(disabled.status == .disabled)
-        #expect(disabled.retryAfterMs == 60_000)
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(
+                FeedPoolPreviewResponse.self,
+                from: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8)
+            )
+        }
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(
+                FeedPoolEpisodesResponse.self,
+                from: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8)
+            )
+        }
 
         let emptyCursor = Data(#"{"status":"ok","episodes":[],"next_cursor":"","history_complete":true}"#.utf8)
         #expect(throws: (any Error).self) {

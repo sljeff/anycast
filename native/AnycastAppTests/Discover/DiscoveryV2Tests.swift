@@ -179,13 +179,6 @@ struct DiscoveryV2Tests {
             #expect(decoded[index].v1CategoryID == expected.2)
         }
 
-        let disabledCategories = try JSONDecoder().decode(
-            DiscoveryCategoriesResponse.self,
-            from: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8)
-        )
-        #expect(disabledCategories.status == .disabled)
-        #expect(disabledCategories.categories == nil)
-        #expect(disabledCategories.retryAfterMs == 60_000)
         let failedCategories = try JSONDecoder().decode(
             DiscoveryCategoriesResponse.self,
             from: Data(#"{"status":"failed","retry_after_ms":1234}"#.utf8)
@@ -205,7 +198,7 @@ struct DiscoveryV2Tests {
             #"{"status":"ok","categories":[{"id":0,"name":"Arts","v1_category_id":"10021"}]}"#,
             #"{"status":"ok","categories":[{"id":1301,"name":"","v1_category_id":"10021"}]}"#,
             #"{"status":"ok","categories":[{"id":1301,"name":"Arts","v1_category_id":""}]}"#,
-            #"{"status":"disabled"}"#,
+            #"{"status":"disabled","retry_after_ms":60000}"#,
             #"{"status":"failed","retry_after_ms":-1}"#,
         ] {
             #expect(throws: Error.self) {
@@ -305,18 +298,15 @@ struct DiscoveryV2Tests {
         #expect(emptyOK.channels?.isEmpty == true)
         #expect(emptyOK.nextCursor == nil)
 
-        for raw in [
-            #"{"status":"disabled","retry_after_ms":60000}"#,
-            #"{"status":"failed","retry_after_ms":9000}"#,
-        ] {
-            let decodedError = try JSONDecoder().decode(
-                DiscoveryChartsResponse.self, from: Data(raw.utf8)
-            )
-            #expect(decodedError.status.isData == false)
-            #expect(decodedError.channels == nil)
-            #expect(decodedError.nextCursor == nil)
-            #expect((decodedError.retryAfterMs ?? 0) > 0)
-        }
+        let decodedFailed = try JSONDecoder().decode(
+            DiscoveryChartsResponse.self,
+            from: Data(#"{"status":"failed","retry_after_ms":9000}"#.utf8)
+        )
+        #expect(decodedFailed.status == .failed)
+        #expect(decodedFailed.status.isData == false)
+        #expect(decodedFailed.channels == nil)
+        #expect(decodedFailed.nextCursor == nil)
+        #expect(decodedFailed.retryAfterMs == 9000)
 
         let noCursorKey = try JSONSerialization.data(withJSONObject: [
             "status": "ok",
@@ -348,7 +338,8 @@ struct DiscoveryV2Tests {
         for invalid in [
             Data(#"{"status":"weird","channels":[],"next_cursor":null}"#.utf8),
             Data(#"{"status":"ok","next_cursor":null}"#.utf8),
-            Data(#"{"status":"disabled","retry_after_ms":-1}"#.utf8),
+            Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8),
+            Data(#"{"status":"failed","retry_after_ms":-1}"#.utf8),
             noCursorKey,
             emptyCursor,
             missingChannelField,
@@ -463,11 +454,11 @@ struct DiscoveryV2Tests {
         }
 
         FeedPoolWire.reset { _ in
-            .response(body: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8))
+            .response(body: Data(#"{"status":"failed","retry_after_ms":60000}"#.utf8))
         }
-        let disabled = try await api.discoveryCategoriesV2()
-        #expect(disabled.status == .disabled)
-        #expect(disabled.retryAfterMs == 60_000)
+        let failed = try await api.discoveryCategoriesV2()
+        #expect(failed.status == .failed)
+        #expect(failed.retryAfterMs == 60_000)
         Self.assertNoAuthorization(FeedPoolWire.records())
     }
 
@@ -540,17 +531,13 @@ struct DiscoveryV2Tests {
 
     @Test("V2 category failure, empty list or malformed payload falls back wholly to V1")
     func v2CategoryFailureFallsBackToV1() async throws {
-        enum Failure { case disabled, malformed, http, empty, failed }
-        for failure in [Failure.disabled, .malformed, .http, .empty, .failed] {
+        enum Failure { case malformed, http, empty, failed }
+        for failure in [Failure.malformed, .http, .empty, .failed] {
             let (cache, directory) = Self.makeCache()
             defer { try? FileManager.default.removeItem(at: directory) }
             FeedPoolWire.reset { record in
                 if record.path == "/api/v2/discovery/categories" {
                     switch failure {
-                    case .disabled:
-                        return .response(body: Data(
-                            #"{"status":"disabled","retry_after_ms":60000}"#.utf8
-                        ))
                     case .malformed:
                         return .response(body: Data("not-json".utf8))
                     case .http:
@@ -653,19 +640,15 @@ struct DiscoveryV2Tests {
         }
     }
 
-    @Test("First V2 chart disabled, malformed or HTTP failure falls back through the legacy id")
+    @Test("First V2 chart malformed or HTTP failure falls back through the legacy id")
     func firstChartFailureUsesLegacyID() async throws {
-        enum Failure { case disabled, malformed, http }
-        for failure in [Failure.disabled, .malformed, .http] {
+        enum Failure { case malformed, http }
+        for failure in [Failure.malformed, .http] {
             let (cache, directory) = Self.makeCache()
             defer { try? FileManager.default.removeItem(at: directory) }
             FeedPoolWire.reset { record in
                 if record.path == "/api/v2/discovery/charts" {
                     switch failure {
-                    case .disabled:
-                        return .response(body: Data(
-                            #"{"status":"disabled","retry_after_ms":60000}"#.utf8
-                        ))
                     case .malformed:
                         return .response(body: Data("broken".utf8))
                     case .http:
@@ -1412,7 +1395,7 @@ struct DiscoveryV2Tests {
 
     @Test("Same-URL same-order refresh updates model, visible cell and tap seed")
     func sameURLRefreshUpdatesVisibleCellAndSeed() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let (cache, directory) = Self.makeCache()
         let feedURL = "https://feeds.example.test/same-url.xml"
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -1513,7 +1496,7 @@ struct DiscoveryV2Tests {
 
     @Test("Cross-source same-order refresh updates visible rows and keeps source caches separate")
     func crossSourceSameOrderRefreshUpdatesVisibleRows() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let (cache, directory) = Self.makeCache()
         let feedURL = "https://feeds.example.test/cross-source.xml"
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
@@ -1694,7 +1677,7 @@ struct DiscoveryV2Tests {
 
     @Test("Equal-length multi-row replacement reloads cells and ignores vanished-URL taps")
     func equalLengthReplacementReloadsAndIgnoresVanishedURL() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let (cache, directory) = Self.makeCache()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 420))
         defer {

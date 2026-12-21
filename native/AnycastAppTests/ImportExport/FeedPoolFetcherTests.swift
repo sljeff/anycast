@@ -68,14 +68,14 @@ struct FeedPoolFetcherTests {
         return PodcastImportData(subscription: subscription, feedEpisodes: [episode])
     }
 
-    private func makeEnvironment(enabled: Bool = true, signedIn: Bool = true) -> (
-        api: APIClient, auth: AuthController, flags: FeatureFlags, defaults: UserDefaults, suite: String
+    private func makeEnvironment(signedIn: Bool = true) -> (
+        api: APIClient, auth: AuthController, suite: String
     ) {
         let auth = AuthController()
         if signedIn { auth.setCurrentUID("uid-a") }
-        let (flags, defaults, suite) = FeedPoolTestSupport.makeFlags(enabled: enabled)
+        let suite = "feed-pool-fetcher-\(UUID().uuidString)"
         let api = FeedPoolTestSupport.makeAPI(auth: auth)
-        return (api, auth, flags, defaults, suite)
+        return (api, auth, suite)
     }
 
     private func entry(_ index: Int) -> OPMLParser.Entry {
@@ -85,7 +85,7 @@ struct FeedPoolFetcherTests {
     @Test("45 OPML addresses use preview batches of at most 20 and at most 2 in flight")
     func batchesAndConcurrency() async throws {
         let env = makeEnvironment()
-        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
         FeedPoolWire.reset { record in
             guard record.path == "/api/v2/feeds/preview" else { return .text(404, "no") }
             let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
@@ -98,7 +98,7 @@ struct FeedPoolFetcherTests {
         }
         let fallback = RecordingFallback()
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let urls = (0..<45).map { entry($0).xmlURL }
@@ -127,10 +127,34 @@ struct FeedPoolFetcherTests {
         #expect(fallback.requested.isEmpty)
     }
 
-    @Test("Every non-ok preview status and transport/disabled failure falls back to direct RSS")
+    @Test("First signed-in batch run previews directly without a sync round")
+    func firstSignedInRunPreviewsWithoutSync() async throws {
+        let env = makeEnvironment()
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
+        let url = "https://first.example/feed.xml"
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else { return .text(404, "unexpected") }
+            return .response(body: FeedPoolTestSupport.previewResponse([
+                FeedPoolTestSupport.previewOK(
+                    url: url, feedId: "feed-first", syncCursor: "cursor-first"
+                ),
+            ]))
+        }
+        let fetcher = FeedPoolFetcher(
+            api: env.api, auth: env.auth, fallbackFetcher: RecordingFallback()
+        )
+        let got = await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: true)
+        #expect(got.count == 1)
+        #expect(got.first?.feedId == "feed-first")
+        #expect(got.first?.syncCursor == "cursor-first")
+        #expect(FeedPoolWire.records().map(\.path) == ["/api/v2/feeds/preview"])
+        #expect(!FeedPoolWire.records().contains { $0.path == "/api/v2/feeds/sync" })
+    }
+
+    @Test("Every non-ok preview status and transport or malformed payload failure falls back to direct RSS")
     func fallbackForAllStatuses() async throws {
         let env = makeEnvironment()
-        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
         let statuses = ["pending", "unreachable", "not_a_feed", "blocked", "limited"]
         let urls: [String] = statuses.enumerated().map { index, _ in
             "https://fallback\(index).example/feed.xml"
@@ -150,7 +174,7 @@ struct FeedPoolFetcherTests {
         let fallback = RecordingFallback(feeds: allURLs.map { directPodcast(url: $0, title: "Direct") })
         fallback.poolIDToInject = ("stale-feed", "stale-cursor")
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let results = await fetcher.fetchPodcasts(urls: allURLs, onlyFirstEpisode: true)
@@ -166,15 +190,15 @@ struct FeedPoolFetcherTests {
             #expect(direct.syncCursor == nil)
         }
 
-        // HTTP 503 and a top-level disabled answer both fall back to RSS.
+        // HTTP 503 and a malformed payload both fall back to RSS.
         for outcome in [
             FeedPoolWire.Outcome.text(503, "unavailable"),
-            .response(body: Data(#"{"status":"disabled","retry_after_ms":60000}"#.utf8)),
+            .text(200, "not-json"),
         ] {
             FeedPoolWire.reset { _ in outcome }
             let fallback2 = RecordingFallback(feeds: [directPodcast(url: allURLs[0], title: "Direct")])
             let fetcher2 = FeedPoolFetcher(
-                api: env.api, auth: env.auth, featureFlags: env.flags,
+                api: env.api, auth: env.auth,
                 fallbackFetcher: fallback2
             )
             let got = await fetcher2.fetchPodcasts(urls: [allURLs[0]], onlyFirstEpisode: true)
@@ -184,22 +208,20 @@ struct FeedPoolFetcherTests {
         }
     }
 
-    @Test("Feature flag off or signed out makes zero preview requests and uses direct RSS")
-    func gateOff() async throws {
-        for (enabled, signedIn) in [(false, true), (true, false)] {
-            let env = makeEnvironment(enabled: enabled, signedIn: signedIn)
-            defer { env.defaults.removePersistentDomain(forName: env.suite) }
-            FeedPoolWire.reset { _ in .text(500, "must not be called") }
-            let fallback = RecordingFallback(feeds: [directPodcast(url: "https://a.example/f", title: "A")])
-            let fetcher = FeedPoolFetcher(
-                api: env.api, auth: env.auth, featureFlags: env.flags,
-                fallbackFetcher: fallback
-            )
-            let got = await fetcher.fetchPodcasts(urls: ["https://a.example/f"], onlyFirstEpisode: true)
-            #expect(got.count == 1)
-            #expect(FeedPoolWire.apiRecords().isEmpty)
-            #expect(fallback.requested == [["https://a.example/f"]])
-        }
+    @Test("Signed out makes zero preview requests and uses direct RSS")
+    func signedOutUsesDirectRSS() async throws {
+        let env = makeEnvironment(signedIn: false)
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
+        FeedPoolWire.reset { _ in .text(500, "must not be called") }
+        let fallback = RecordingFallback(feeds: [directPodcast(url: "https://a.example/f", title: "A")])
+        let fetcher = FeedPoolFetcher(
+            api: env.api, auth: env.auth,
+            fallbackFetcher: fallback
+        )
+        let got = await fetcher.fetchPodcasts(urls: ["https://a.example/f"], onlyFirstEpisode: true)
+        #expect(got.count == 1)
+        #expect(FeedPoolWire.apiRecords().isEmpty)
+        #expect(fallback.requested == [["https://a.example/f"]])
     }
 
     @Test("Import reports only entries that neither preview nor direct RSS could serve")
@@ -243,15 +265,6 @@ struct FeedPoolFetcherTests {
         defer { box.close() }
         try await checkDirectPaths(box)
         if signedIn { #expect(calls.get() > 0, "exercise the nil token rather than just a missing UID") }
-    }
-
-    @Test("A missing preview key leaves import, show Follow and unresolved paste on direct RSS")
-    func missingPreviewKeyUsesDirectRSS() async throws {
-        let box = try await FeedPoolTestSupport.makeContext()
-        defer { box.close() }
-        box.flags.replace(["feed_pool_sync": true])
-        #expect(box.defaults.dictionary(forKey: FeatureFlags.storageKey)?["feed_pool_preview"] == nil)
-        try await checkDirectPaths(box)
     }
 
     private func checkDirectPaths(_ box: FeedPoolContextBox) async throws {
@@ -306,7 +319,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }
@@ -318,7 +331,7 @@ struct FeedPoolFetcherTests {
         }
         let fallback = RecordingFallback()
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let importer = PodcastImporter(database: database, fetcher: fetcher)
@@ -343,7 +356,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }
@@ -355,7 +368,7 @@ struct FeedPoolFetcherTests {
         }
         let fallback = RecordingFallback(feeds: [directPodcast(url: directURL, title: "Direct")])
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let importer = PodcastImporter(database: database, fetcher: fetcher)
@@ -386,7 +399,7 @@ struct FeedPoolFetcherTests {
 
     @Test("Paste address default flow follows pool preview and writes sync state; pending answer falls back to RSS")
     func pasteAddressPoolAndPending() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let address = "https://paste.example/feed.xml"
         FeedPoolWire.reset { record in
@@ -467,7 +480,7 @@ struct FeedPoolFetcherTests {
 
     @Test("Paste Follow captures its load snapshot and is skipped after an account switch and new load")
     func pasteFollowStaleSnapshotSkipped() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let addressA = "https://snapshot-a.example/feed.xml"
         let addressB = "https://snapshot-b.example/feed.xml"
@@ -498,7 +511,6 @@ struct FeedPoolFetcherTests {
         // Before the Follow task starts running, switch to B and start a new
         // load; A's captured snapshot/load token is now stale.
         box.auth.setCurrentUID("uid-b")
-        box.flags.replace(["feed_pool_preview": true])
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -528,7 +540,7 @@ struct FeedPoolFetcherTests {
 
     @Test("Paste Follow load token rejects an old follow after the same account starts a new load")
     func pasteFollowStaleLoadTokenSkipped() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let addressA = "https://token-a.example/feed.xml"
         let addressB = "https://token-b.example/feed.xml"
@@ -581,42 +593,6 @@ struct FeedPoolFetcherTests {
         #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty)
     }
 
-    @Test("Paste preview result is rejected when the preview flag turns off before Follow")
-    func pastePreviewFlagOffRejectsPoolFollow() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
-        defer { box.close() }
-        let address = "https://flag-off-paste.example/feed.xml"
-        FeedPoolWire.reset { record in
-            if record.path == "/api/v2/feeds/preview" {
-                return .response(body: FeedPoolTestSupport.previewResponse([
-                    FeedPoolTestSupport.previewOK(
-                        url: address, feedId: "feed-stale", syncCursor: "cursor-stale"
-                    ),
-                ]))
-            }
-            return .text(500, "unexpected direct or page request")
-        }
-        let page = SearchFeedAddressViewController(context: box.context)
-        page.loadViewIfNeeded()
-        page.load(address: address)
-        for _ in 0..<100 where page.phase == .loading {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        guard case .loaded = page.phase else {
-            Issue.record("expected loaded preview result")
-            return
-        }
-        box.flags.replace(["feed_pool_preview": false])
-        Self.button("search-feed-follow", in: page.view)?.sendActions(for: .touchUpInside)
-        try? await Task.sleep(for: .milliseconds(150))
-        #expect(!page.isFollowing)
-        #expect(try await box.context.database.subscriptionRepository().listAll().isEmpty)
-        #expect(await (try? box.context.database.feedRepository().count()) == 0)
-        #expect(try await box.context.database.feedSyncStateRepository().listAll().isEmpty)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") && $0.path != "/api/v2/discovery/resolve" }.isEmpty,
-                "no direct RSS retry when rejecting the stale pool result")
-    }
-
     private static func button(_ identifier: String, in view: UIView) -> UIButton? {
         if let button = view as? UIButton, button.accessibilityIdentifier == identifier { return button }
         for subview in view.subviews {
@@ -632,7 +608,7 @@ struct FeedPoolFetcherTests {
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
         let env = makeEnvironment()
-        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse(
@@ -645,7 +621,7 @@ struct FeedPoolFetcherTests {
             feeds: request.map { directPodcast(url: $0, title: "Direct") }
         )
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let results = await fetcher.fetchPodcasts(urls: request, onlyFirstEpisode: true)
@@ -688,8 +664,6 @@ struct FeedPoolFetcherTests {
         auth.setCurrentUID("uid-a")
         let authRequired = FeedPoolLocked(0)
         auth.onAuthRequired = { authRequired.update { $0 + 1 } }
-        let (flags, defaults, suite) = FeedPoolTestSupport.makeFlags(enabled: true)
-        defer { defaults.removePersistentDomain(forName: suite) }
         let pinnedCalls = FeedPoolLocked<[(uid: String, generation: UInt64, force: Bool)]>([])
         let refreshCalls = FeedPoolLocked(0)
         let initialGeneration = auth.authGeneration
@@ -718,7 +692,7 @@ struct FeedPoolFetcherTests {
             ))
         }
         let fetcher = FeedPoolFetcher(
-            api: api, auth: auth, featureFlags: flags
+            api: api, auth: auth
         )
         let results = await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: true)
         #expect(results.count == 1)
@@ -740,7 +714,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }
@@ -755,7 +729,7 @@ struct FeedPoolFetcherTests {
         }
         let fallback = RecordingFallback()
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let importer = PodcastImporter(
@@ -788,7 +762,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }
@@ -909,7 +883,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }
@@ -946,7 +920,7 @@ struct FeedPoolFetcherTests {
         }
         let fallback = RecordingFallback()
         let fetcher = FeedPoolFetcher(
-            api: env.api, auth: env.auth, featureFlags: env.flags,
+            api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
         let importer = PodcastImporter(database: database, fetcher: fetcher)
@@ -979,7 +953,7 @@ struct FeedPoolFetcherTests {
 
     @Test("Paste load discards a gated pool result after an account switch")
     func pasteLoadIdentitySwitchDiscards() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let address = "https://switch-load.example/feed.xml"
         let gate = DispatchSemaphore(value: 0)
@@ -1011,7 +985,7 @@ struct FeedPoolFetcherTests {
 
     @Test("Paste follow rejects stale identity before any database write")
     func pasteFollowStaleIdentityBlocked() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let address = "https://stale-paste.example/feed.xml"
         FeedPoolWire.reset { record in
@@ -1047,7 +1021,7 @@ struct FeedPoolFetcherTests {
         let env = makeEnvironment()
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         defer {
-            env.defaults.removePersistentDomain(forName: env.suite)
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
             try? database.queue.close()
             try? FileManager.default.removeItem(at: dbURL)
         }

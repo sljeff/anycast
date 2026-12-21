@@ -11,9 +11,6 @@ struct ChannelPoolLoadingTests {
         let database: AppDatabase
         let dbURL: URL
         let auth: AuthController
-        let flags: FeatureFlags
-        let defaults: UserDefaults
-        let suite: String
         let api: APIClient
         let rss: RSSFetcher
         let url: String
@@ -21,18 +18,15 @@ struct ChannelPoolLoadingTests {
 
     private func makeHarness(
         url: String = FeedPoolTestSupport.rssURL,
-        enabled: Bool = true,
         signedIn: Bool = true
     ) async throws -> Harness {
         let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
         let auth = AuthController()
         if signedIn { auth.setCurrentUID("uid-a") }
-        let (flags, defaults, suite) = FeedPoolTestSupport.makeFlags(enabled: enabled)
         let api = FeedPoolTestSupport.makeAPI(auth: auth)
         let http = HTTPClient(protocolClasses: [FeedPoolWire.self])
         return Harness(
             database: database, dbURL: dbURL, auth: auth,
-            flags: flags, defaults: defaults, suite: suite,
             api: api,
             rss: RSSFetcher(client: http, userAgent: "test"),
             url: url
@@ -40,7 +34,6 @@ struct ChannelPoolLoadingTests {
     }
 
     private func cleanup(_ harness: Harness) {
-        harness.defaults.removePersistentDomain(forName: harness.suite)
         try? harness.database.queue.close()
         try? FileManager.default.removeItem(at: harness.dbURL)
     }
@@ -60,7 +53,6 @@ struct ChannelPoolLoadingTests {
             feeds: harness.database.feedRepository(),
             api: harness.api,
             auth: harness.auth,
-            featureFlags: harness.flags
         )
     }
 
@@ -130,6 +122,34 @@ struct ChannelPoolLoadingTests {
         #expect(pageRecord.token == nil)
         #expect(pageRecord.queryItems.isEmpty)
         #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+    }
+
+    @Test("First signed-in channel run loads preview directly without waiting for a sync round")
+    func firstSignedInRunUsesPoolWithoutSync() async throws {
+        let harness = try await makeHarness()
+        defer { cleanup(harness) }
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(url: harness.url),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse([], nextCursor: nil))
+            }
+            if record.path == "/api/v2/feeds/sync" {
+                return .text(500, "sync is not needed before opening a channel")
+            }
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness)
+        await model.prepare()
+        #expect(model.episodes.isEmpty)
+        #expect(FeedPoolWire.apiRecords().map(\.path) == [
+            "/api/v2/feeds/preview",
+            "/api/v2/feeds/feed-1/episodes",
+        ])
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/sync" }.isEmpty)
     }
 
     @Test("Scrolling to the bottom fetches the next newest page with cursor; next failure falls back to RSS")
@@ -516,13 +536,16 @@ struct ChannelPoolLoadingTests {
         #expect(stateNull.syncCursor == "cursor-null")
     }
 
-    @Test("Follow after direct fallback writes episode and subscription but no sync state; flag gates preview off")
-    func directFollowAndFlagOff() async throws {
-        let harness = try await makeHarness(enabled: false)
+    @Test("Follow after direct fallback writes episode and subscription but no sync state")
+    func directFollowAfterFallbackWritesNoSyncState() async throws {
+        let harness = try await makeHarness()
         defer { cleanup(harness) }
         FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .text(503, "unavailable")
+            }
             if record.path.hasPrefix("/api/v2/feeds/") {
-                return .text(500, "preview must not be called")
+                return .text(500, "unexpected pool page")
             }
             return .response(body: FeedPoolTestSupport.rssXML(
                 title: "Direct Show",
@@ -531,7 +554,7 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
-        #expect(FeedPoolWire.apiRecords().isEmpty)
+        #expect(FeedPoolWire.apiRecords().map(\.path) == ["/api/v2/feeds/preview"])
         #expect(model.episodes.map(\.title) == ["Direct Ep"])
         let inserted = await model.subscribe()
         #expect(inserted)
@@ -540,9 +563,9 @@ struct ChannelPoolLoadingTests {
         #expect(try await harness.database.subscriptionRepository().listAll().count == 1)
     }
 
-    @Test("Cached pool view stops all further page/order/search GETs after logout, switch or flag off")
+    @Test("Cached pool view stops all further page/order/search GETs after logout or account switch")
     func cachedSessionCutsRequests() async throws {
-        for change in ["flag", "logout", "aba"] {
+        for change in ["logout", "aba"] {
             let harness = try await makeHarness()
             defer { cleanup(harness) }
             FeedPoolWire.reset { record in
@@ -567,8 +590,6 @@ struct ChannelPoolLoadingTests {
             let baseline = FeedPoolWire.records().count
             #expect(baseline == 2)
             switch change {
-            case "flag":
-                harness.flags.replace(["feed_pool_preview": false])
             case "logout":
                 harness.auth.setCurrentUID(nil)
             default:
@@ -1040,9 +1061,9 @@ struct ChannelPoolLoadingTests {
         #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
     }
 
-    @Test("ChannelSessionStore isolates context, UID, generation and preview flag")
+    @Test("ChannelSessionStore isolates context, UID and auth generation")
     func sessionStoreIdentityIsolation() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         defer { box.close() }
         let url = "https://store.example/feed.xml"
         FeedPoolWire.reset { record in
@@ -1087,17 +1108,9 @@ struct ChannelPoolLoadingTests {
         box.auth.setCurrentUID("uid-a")
         let switchedBack = store.entry(context: box.context, rssFeedURL: url)
         #expect(switchedBack.isNew, "A→B→A generation differs")
-
-        // Re-enable the flag after the account switch (which clears the
-        // cached flag dictionary), then toggle it off to verify key isolation.
-        box.flags.replace(["feed_pool_preview": true])
-        let reEnabled = store.entry(context: box.context, rssFeedURL: url)
-        #expect(reEnabled.isNew, "preview flag differs")
-        box.flags.replace(["feed_pool_preview": false])
-        #expect(box.flags.isEnabled("feed_pool_preview") == false, "flags helper false")
-        #expect(box.context.feedSync.featureFlags.isEnabled("feed_pool_preview") == false, "context flags false")
-        let flagOff = store.entry(context: box.context, rssFeedURL: url)
-        #expect(flagOff.isNew)
+        let cachedAgain = store.entry(context: box.context, rssFeedURL: url)
+        #expect(!cachedAgain.isNew)
+        #expect(cachedAgain.model === switchedBack.model)
         #expect(FeedPoolWire.records().count == baseline)
     }
 
@@ -1430,7 +1443,7 @@ struct ChannelPoolLoadingTests {
 
     @Test("Closing search does not cancel the shared direct fallback already taking over the channel")
     func closingSearchKeepsSharedDirectFallback() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let url = "https://search-takeover.example/feed.xml"
         defer {
             ChannelSessionStore.shared.remove(rssFeedURL: url)
@@ -1488,7 +1501,7 @@ struct ChannelPoolLoadingTests {
 
     @Test("Closing search clears display state so Oldest loads after failed background direct fallback")
     func closingSearchReleasesOldestLoading() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let url = "https://search-exit.example/feed.xml"
         defer {
             ChannelSessionStore.shared.remove(rssFeedURL: url)
@@ -1560,7 +1573,7 @@ struct ChannelPoolLoadingTests {
 
     @Test("ChannelSearchViewController in Oldest mode displays newest search pages and ignores late Oldest")
     func searchControllerOldestMode() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true)
+        let box = try await FeedPoolTestSupport.makeContext()
         let url = "https://search-controller.example/feed.xml"
         defer {
             ChannelSessionStore.shared.remove(rssFeedURL: url)
@@ -1640,7 +1653,6 @@ struct ChannelPoolLoadingTests {
             feeds: harness.database.feedRepository(),
             api: harness.api,
             auth: harness.auth,
-            featureFlags: harness.flags
         )
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
@@ -1693,7 +1705,6 @@ struct ChannelPoolLoadingTests {
             feeds: harness.database.feedRepository(),
             api: harness.api,
             auth: harness.auth,
-            featureFlags: harness.flags
         )
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
@@ -1742,7 +1753,6 @@ struct ChannelPoolLoadingTests {
             feeds: harness.database.feedRepository(),
             api: harness.api,
             auth: harness.auth,
-            featureFlags: harness.flags
         )
         let xml = """
         <?xml version="1.0" encoding="UTF-8"?>

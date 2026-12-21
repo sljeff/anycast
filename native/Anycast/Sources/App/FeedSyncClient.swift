@@ -65,7 +65,6 @@ final class FeedSyncClient {
 
     private struct QueueBatch {
         let urls: [String]
-        let isFeaturesOnly: Bool
     }
 
     private struct QueueRunResult {
@@ -73,7 +72,6 @@ final class FeedSyncClient {
         var activeSnapshots: [String: FeedSyncSubscriptionSnapshot]
         var directOnlyURLs: [String] = []
         var pendingURLs: [String] = []
-        var disabledResponse: FeedSyncResponse?
         var openedAvailabilityCircuit = false
         var stoppedWithError = false
         var cancelledOrStale = false
@@ -88,7 +86,6 @@ final class FeedSyncClient {
     let api: APIClient
     let auth: AuthController
     let fetcher: RSSFetcher
-    let featureFlags: FeatureFlags
     let appVersion: String
     private let now: @MainActor () -> Date
     private let foregroundProvider: @MainActor () -> Bool
@@ -99,7 +96,6 @@ final class FeedSyncClient {
     private let pendingRecheckDelays: [TimeInterval]
 
     private var uidObserverToken: UUID?
-    private var observedUID: String?
     private var mainSyncInFlight = false
     private var availabilityFailures = 0
     private var circuitOpenUntilMs: Int64?
@@ -133,7 +129,6 @@ final class FeedSyncClient {
         api: APIClient,
         auth: AuthController,
         fetcher: RSSFetcher,
-        featureFlags: FeatureFlags = FeatureFlags(),
         appVersion: String = FeedSyncRequest.currentAppVersion,
         now: @escaping @MainActor () -> Date = Date.init,
         foregroundProvider: @escaping @MainActor () -> Bool = {
@@ -149,7 +144,6 @@ final class FeedSyncClient {
         self.api = api
         self.auth = auth
         self.fetcher = fetcher
-        self.featureFlags = featureFlags
         self.appVersion = appVersion
         self.now = now
         self.foregroundProvider = foregroundProvider
@@ -158,9 +152,8 @@ final class FeedSyncClient {
         self.availabilityFailureThreshold = max(1, availabilityFailureThreshold)
         self.availabilityCooldownSeconds = availabilityCooldownSeconds
         self.pendingRecheckDelays = pendingRecheckDelays
-        self.observedUID = auth.currentUID
-        self.uidObserverToken = auth.addUIDObserver { [weak self] uid in
-            self?.handleIdentityChange(uid: uid)
+        self.uidObserverToken = auth.addUIDObserver { [weak self] _ in
+            self?.handleIdentityChange()
         }
     }
 
@@ -216,14 +209,7 @@ final class FeedSyncClient {
         pendingRoundID = nil
     }
 
-    private func handleIdentityChange(uid: String?) {
-        let previous = observedUID
-        observedUID = uid
-        if uid == nil || (previous != nil && previous != uid) {
-            featureFlags.clear()
-        } else {
-            featureFlags.handleIdentityChange(uid: uid)
-        }
+    private func handleIdentityChange() {
         cancelPendingRechecks()
         invalidateAllRounds()
         availabilityFailures = 0
@@ -399,7 +385,7 @@ final class FeedSyncClient {
         pendingRoundID = roundID
         defer { finishRound(roundID) }
         let batches = chunk(activeURLs, size: FeedSyncRequest.maxFeedsPerRequest).map {
-            QueueBatch(urls: $0, isFeaturesOnly: false)
+            QueueBatch(urls: $0)
         }
         let run = await processQueue(
             initialBatches: batches,
@@ -413,12 +399,6 @@ final class FeedSyncClient {
             pageLimit: maxPagesPerRound,
             durationLimit: maxRoundDuration
         )
-        if run.disabledResponse != nil {
-            // Pending short rechecks only refresh feature flags and stop.
-            // The normal disabled fallback for the full library belongs to
-            // the next main round, never to this pending-only probe.
-            return PendingRecheckResult(remainingPendingURLs: [], subscriptions: activeURLs)
-        }
         guard !run.cancelledOrStale, isCurrent(pin), !Task.isCancelled,
               roundValidity.isValid
         else {
@@ -503,14 +483,9 @@ final class FeedSyncClient {
             }
         }
 
-        let initialBatches: [QueueBatch]
-        if syncURLs.isEmpty {
-            initialBatches = [QueueBatch(urls: [], isFeaturesOnly: true)]
-        } else {
-            initialBatches = chunk(syncURLs, size: FeedSyncRequest.maxFeedsPerRequest).map {
-                QueueBatch(urls: $0, isFeaturesOnly: false)
-            }
-        }
+        let initialBatches: [QueueBatch] = chunk(
+            syncURLs, size: FeedSyncRequest.maxFeedsPerRequest
+        ).map { QueueBatch(urls: $0) }
         let run = await processQueue(
             initialBatches: initialBatches,
             initialSnapshots: snapshotMap,
@@ -527,26 +502,7 @@ final class FeedSyncClient {
         var didWholeRoundDirect = false
 
         if !run.cancelledOrStale, isCurrent(pin), !Task.isCancelled, roundValidity.isValid {
-            if run.disabledResponse != nil {
-                let pendingSet = Set(run.pendingURLs)
-                let direct = await directFallbackAll(
-                    snapshots: run.activeSnapshots,
-                    orderedURLs: snapshots.compactMap(snapshotURL)
-                        .filter { run.activeSnapshots[$0] != nil && !pendingSet.contains($0) },
-                    authPin: pin,
-                    roundValidity: roundValidity,
-                    responseReceived: true
-                )
-                guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else {
-                    return outcome
-                }
-                outcome.changed = outcome.changed || direct.changed
-                outcome.subscriptionsChanged = outcome.subscriptionsChanged
-                    || direct.subscriptionsChanged
-                outcome.usedDirectFetch = outcome.usedDirectFetch || direct.usedDirectFetch
-                outcome.responseReceived = outcome.responseReceived || direct.responseReceived
-                didWholeRoundDirect = true
-            } else if run.openedAvailabilityCircuit {
+            if run.openedAvailabilityCircuit {
                 let direct = await directFallbackAll(
                     snapshots: run.activeSnapshots,
                     orderedURLs: snapshots.compactMap(snapshotURL)
@@ -647,25 +603,18 @@ final class FeedSyncClient {
                 break
             }
             let batch = queue.removeFirst()
-            let requestedURLs: [String]
-            let requestFeeds: [FeedSyncRequestFeed]
-            if batch.isFeaturesOnly {
-                requestedURLs = []
-                requestFeeds = []
-            } else {
-                let activeURLs = batch.urls.filter { activeSnapshots[$0] != nil }
-                guard !activeURLs.isEmpty else { continue }
-                requestFeeds = activeURLs.compactMap { url in
-                    guard let snapshot = activeSnapshots[url] else { return nil }
-                    return FeedSyncRequestFeed(
-                        url: url,
-                        syncCursor: snapshot.syncCursor,
-                        sincePubDateMs: snapshot.subscription.lastUpdated
-                    )
-                }
-                requestedURLs = requestFeeds.map(\.url)
-                guard !requestedURLs.isEmpty else { continue }
+            let activeURLs = batch.urls.filter { activeSnapshots[$0] != nil }
+            guard !activeURLs.isEmpty else { continue }
+            let requestFeeds: [FeedSyncRequestFeed] = activeURLs.compactMap { url in
+                guard let snapshot = activeSnapshots[url] else { return nil }
+                return FeedSyncRequestFeed(
+                    url: url,
+                    syncCursor: snapshot.syncCursor,
+                    sincePubDateMs: snapshot.subscription.lastUpdated
+                )
             }
+            let requestedURLs = requestFeeds.map(\.url)
+            guard !requestedURLs.isEmpty else { continue }
             let requestSnapshots: [String: FeedSyncSubscriptionSnapshot] = Dictionary(
                 uniqueKeysWithValues: requestedURLs.compactMap { url in
                     activeSnapshots[url].map { (url, $0) }
@@ -697,17 +646,13 @@ final class FeedSyncClient {
                 break
             }
             if page.isPayloadTooLarge {
-                if batch.isFeaturesOnly || requestedURLs.isEmpty {
-                    result.stoppedWithError = true
-                    break
-                }
                 if requestedURLs.count > 1 {
                     let half = max(1, requestedURLs.count / 2)
                     let left = Array(requestedURLs[..<half])
                     let right = Array(requestedURLs[half...])
                     queue.insert(contentsOf: [
-                        QueueBatch(urls: left, isFeaturesOnly: false),
-                        QueueBatch(urls: right, isFeaturesOnly: false),
+                        QueueBatch(urls: left),
+                        QueueBatch(urls: right),
                     ], at: 0)
                 } else {
                     // A single source whose URL alone exceeds the request cap
@@ -726,19 +671,6 @@ final class FeedSyncClient {
                 break
             }
             let response = page.response!
-            if response.status == .disabled {
-                guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else {
-                    result.stoppedWithError = true
-                    result.cancelledOrStale = true
-                    break
-                }
-                featureFlags.replace(response.features, ownerUID: uid)
-                result.outcome.responseReceived = true
-                result.disabledResponse = response
-                result.stoppedWithError = true
-                break
-            }
-
             let identities = (try? await database.feedRepository().identityKeys()) ?? .empty
             if hooksEnabled {
                 await afterIdentityReadHookForTesting?()
@@ -772,7 +704,6 @@ final class FeedSyncClient {
                 result.stoppedWithError = true
                 break
             }
-            featureFlags.replace(plan.featureFlags, ownerUID: uid)
             result.outcome.responseReceived = true
             for url in plan.directFetchURLs where !result.directOnlyURLs.contains(url) {
                 result.directOnlyURLs.append(url)
@@ -873,11 +804,11 @@ final class FeedSyncClient {
                 let left = Array(continuation[..<half])
                 let right = Array(continuation[half...])
                 queue.insert(contentsOf: [
-                    QueueBatch(urls: left, isFeaturesOnly: false),
-                    QueueBatch(urls: right, isFeaturesOnly: false),
+                    QueueBatch(urls: left),
+                    QueueBatch(urls: right),
                 ], at: 0)
             } else {
-                queue.insert(QueueBatch(urls: continuation, isFeaturesOnly: false), at: 0)
+                queue.insert(QueueBatch(urls: continuation), at: 0)
             }
         }
         result.activeSnapshots = activeSnapshots

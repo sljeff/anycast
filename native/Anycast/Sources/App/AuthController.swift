@@ -208,12 +208,6 @@ final class AuthController {
         if changed {
             currentUID = uid
             authGeneration &+= 1
-            let flags = FeatureFlags()
-            if uid == nil || (previous != nil && previous != uid) {
-                flags.clear()
-            } else {
-                flags.handleIdentityChange(uid: uid)
-            }
         }
         requestSnapshot.update(uid: currentUID, generation: authGeneration)
         guard changed else { return }

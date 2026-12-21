@@ -265,17 +265,6 @@ nonisolated enum FeedPoolTestSupport {
         return (database, url)
     }
 
-    static func makeFlags(enabled: Bool = true) -> (FeatureFlags, UserDefaults, String) {
-        let suite = "feed-pool-flags-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        let flags = FeatureFlags(defaults: defaults)
-        flags.replace(["feed_pool_preview": enabled]) // replaced by caller if needed
-        // FeatureFlags.replace takes a dictionary; reset properly below.
-        defaults.set(["feed_pool_preview": enabled], forKey: FeatureFlags.storageKey)
-        return (flags, defaults, suite)
-    }
-
     @MainActor
     static func makeAPI(auth: AuthController) -> APIClient {
         _ = auth
@@ -296,7 +285,6 @@ struct FeedPoolContextBox {
     let defaults: UserDefaults
     let suite: String
     let auth: AuthController
-    let flags: FeatureFlags
 
     func close() {
         defaults.removePersistentDomain(forName: suite)
@@ -308,7 +296,7 @@ struct FeedPoolContextBox {
 @MainActor
 extension FeedPoolTestSupport {
     static func makeContext(
-        enabled: Bool = true, signedIn: Bool = true, apiOverride: APIClient? = nil
+        signedIn: Bool = true, apiOverride: APIClient? = nil
     ) async throws -> FeedPoolContextBox {
         let (database, dbURL) = try await makeDatabase()
         let directory = FileManager.default.temporaryDirectory
@@ -321,7 +309,9 @@ extension FeedPoolTestSupport {
         let settings = AppSettings.defaults(localeIdentifier: "en_US")
         let auth = AuthController()
         if signedIn { auth.setCurrentUID("uid-a") }
-        let (flags, defaults, suite) = makeFlags(enabled: enabled)
+        let suite = "feed-pool-context-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
         let api = apiOverride ?? makeAPI(auth: auth)
         let rss = RSSFetcher(
             client: HTTPClient(protocolClasses: [FeedPoolWire.self]),
@@ -344,7 +334,7 @@ extension FeedPoolTestSupport {
         )
         let subtitles = SubtitlePollController(api: api, subtitles: database.subtitleRepository())
         let feedSync = FeedSyncClient(
-            database: database, api: api, auth: auth, fetcher: rss, featureFlags: flags
+            database: database, api: api, auth: auth, fetcher: rss
         )
         let context = UIContext(
             database: database,
@@ -369,7 +359,7 @@ extension FeedPoolTestSupport {
         _ = dbURL
         return FeedPoolContextBox(
             context: context, directory: directory,
-            defaults: defaults, suite: suite, auth: auth, flags: flags
+            defaults: defaults, suite: suite, auth: auth
         )
     }
 }

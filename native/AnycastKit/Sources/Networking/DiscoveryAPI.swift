@@ -6,7 +6,6 @@ import Foundation
 public enum DiscoveryStatus: String, Decodable, Equatable, Sendable {
     case ok
     case degraded
-    case disabled
     case failed
 
     /// `ok` and `degraded` both carry usable rows; `degraded` is shown as-is.
@@ -172,7 +171,7 @@ public struct DiscoveryCategoriesResponse: Decodable, Equatable, Sendable {
             }
             categories = decoded
             retryAfterMs = nil
-        case .disabled, .failed:
+        case .failed:
             let retry = try values.decode(Int64.self, forKey: .retryAfterMs)
             guard retry >= 0 else {
                 throw DecodingError.dataCorruptedError(
@@ -261,7 +260,7 @@ public struct DiscoveryChartsResponse: Decodable, Equatable, Sendable {
             channels = decodedChannels
             nextCursor = decodedCursor
             retryAfterMs = nil
-        case .disabled, .failed:
+        case .failed:
             let retry = try values.decode(Int64.self, forKey: .retryAfterMs)
             guard retry >= 0 else {
                 throw DecodingError.dataCorruptedError(
@@ -708,7 +707,7 @@ public struct DiscoverySearchPodcastsResponse: Decodable, Equatable, Sendable {
             channels = decodedChannels
             nextCursor = decodedCursor
             retryAfterMs = nil
-        case .disabled, .failed:
+        case .failed:
             let retry = try values.decode(Int64.self, forKey: .retryAfterMs)
             guard retry >= 0 else {
                 throw DecodingError.dataCorruptedError(
@@ -789,7 +788,7 @@ public struct DiscoverySearchEpisodesResponse: Decodable, Equatable, Sendable {
             episodes = decodedEpisodes
             nextCursor = decodedCursor
             retryAfterMs = nil
-        case .disabled, .failed:
+        case .failed:
             let retry = try values.decode(Int64.self, forKey: .retryAfterMs)
             guard retry >= 0 else {
                 throw DecodingError.dataCorruptedError(
@@ -846,7 +845,6 @@ public enum DiscoveryResolveStatus: String, Decodable, Equatable, Sendable {
     case ok
     case notFound = "not_found"
     case notAFeed = "not_a_feed"
-    case disabled
     case failed
 }
 
@@ -967,7 +965,7 @@ public struct DiscoveryResolveResponse: Decodable, Equatable, Sendable {
             channel = nil
             newestEpisode = nil
             retryAfterMs = nil
-        case .disabled, .failed:
+        case .failed:
             let retry = try values.decode(Int64.self, forKey: .retryAfterMs)
             guard retry >= 0 else {
                 throw DecodingError.dataCorruptedError(
