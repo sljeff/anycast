@@ -282,7 +282,11 @@ public enum Schema {
         let normalized = identifier.replacingOccurrences(of: "-", with: "_")
         let parts = normalized.split(separator: "_", omittingEmptySubsequences: false).map(String.init)
         guard parts.count > 1 else { return ("en", "US") }
-        return (parts[0], parts[parts.count - 1])
+        let last = parts[parts.count - 1]
+        let isRegionCode = last.utf8.count == 2 && last.utf8.allSatisfy {
+            ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122)
+        }
+        return (parts[0], isRegionCode ? last.uppercased() : "US")
     }
 
     /// The default settings row exactly as the Dart creator inserts it

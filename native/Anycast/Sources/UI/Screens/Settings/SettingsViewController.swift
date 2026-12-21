@@ -861,7 +861,7 @@ final class SettingsViewController: UIViewController {
         let sheet = SettingsOptionSheetViewController(
             title: SettingsPageModel.title(for: .country),
             options: SettingsPageModel.sortedCountries().map { ($0.name, $0.code) },
-            selectedCode: settings.countryCode
+            selectedCode: SettingsCodec.discoveryCountryCode(for: settings.countryCode)
         )
         sheet.onSelect = { [weak self] code in
             guard let self else { return }

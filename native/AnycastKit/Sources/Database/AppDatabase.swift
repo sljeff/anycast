@@ -47,9 +47,7 @@ public final class AppDatabase: Sendable {
         localeIdentifier: String? = nil,
         onQuarantine: QuarantineHandler? = nil
     ) async throws -> AppDatabase {
-        let locale = localeIdentifier
-            ?? Locale.preferredLanguages.first
-            ?? "en_US"
+        let locale = localeIdentifier ?? defaultLocaleIdentifier()
 
         do {
             let queue = try await performOpen(url: url, localeIdentifier: locale)
@@ -129,14 +127,40 @@ public final class AppDatabase: Sendable {
         return queue
     }
 
+    /// Resolve the fresh-install locale: language from the first preferred
+    /// language, with the current device region filling in when that language
+    /// has no 2-letter region subtag (for example `zh-Hant`). The resolved
+    /// country is normalized to the supported Discovery whitelist.
+    static func defaultLocaleIdentifier(
+        preferredLanguage: String? = Locale.preferredLanguages.first,
+        currentRegion: String? = Locale.current.region?.identifier
+    ) -> String {
+        let preferred = preferredLanguage ?? "en_US"
+        let (language, preferredCountry) = Schema.localeComponents(
+            fromLocaleIdentifier: preferred
+        )
+        let normalized = preferred.replacingOccurrences(of: "-", with: "_")
+        let parts = normalized.split(separator: "_", omittingEmptySubsequences: false)
+        let last = parts.count > 1 ? String(parts[parts.count - 1]) : ""
+        let hasRegion = last.utf8.count == 2 && last.utf8.allSatisfy {
+            ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122)
+        }
+        let region = hasRegion ? preferredCountry : (currentRegion ?? "US")
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: region)
+        return "\(language)_\(canonicalCountry)"
+    }
+
     private static func createFreshSchema(in db: Database, localeIdentifier: String) throws {
         for creatorSQL in Schema.tableCreators {
             try db.execute(sql: creatorSQL)
         }
         let (language, country) = Schema.localeComponents(fromLocaleIdentifier: localeIdentifier)
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         try db.execute(sql: Schema.defaultPlaylistInsertSQL)
         try db.execute(sql: Schema.defaultPlayerInsertSQL)
-        try db.execute(sql: Schema.defaultSettingsInsertSQL(country: country, language: language))
+        try db.execute(
+            sql: Schema.defaultSettingsInsertSQL(country: canonicalCountry, language: language)
+        )
     }
 
     private static func applyMigrations(in db: Database, from oldVersion: Int) throws {
@@ -149,9 +173,12 @@ public final class AppDatabase: Sendable {
 
     private static func insertDefaultRows(in db: Database, localeIdentifier: String) throws {
         let (language, country) = Schema.localeComponents(fromLocaleIdentifier: localeIdentifier)
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         try db.execute(sql: Schema.defaultPlaylistInsertSQL)
         try db.execute(sql: Schema.defaultPlayerInsertSQL)
-        try db.execute(sql: Schema.defaultSettingsInsertSQL(country: country, language: language))
+        try db.execute(
+            sql: Schema.defaultSettingsInsertSQL(country: canonicalCountry, language: language)
+        )
     }
 
     private static func setVersion(_ db: Database, to version: Int) throws {

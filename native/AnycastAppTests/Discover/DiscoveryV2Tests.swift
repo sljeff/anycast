@@ -462,6 +462,74 @@ struct DiscoveryV2Tests {
         Self.assertNoAuthorization(FeedPoolWire.records())
     }
 
+    @Test("Discovery V2 charts and Discover models canonicalize unsupported country codes")
+    func countryCanonicalization() async throws {
+        let (cache, directory) = Self.makeCache()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/categories" {
+                return .response(body: Self.categoriesData())
+            }
+            if record.path == "/api/v2/discovery/charts" {
+                return .response(body: Self.chartData(
+                    channels: [Self.channelJSON(
+                        feedUrl: "https://feeds.example.test/canonical.xml",
+                        title: "Canonical Show"
+                    )],
+                    nextCursor: nil
+                ))
+            }
+            return .text(500, "unexpected")
+        }
+        let api = Self.makeAPI()
+        for input in ["Hant", "Hans", "TW", "", " us "] {
+            _ = try await api.discoveryChartsV2(categoryID: 1301, country: input)
+        }
+        let directRecords = Self.chartRecords()
+        #expect(directRecords.count == 5)
+        for record in directRecords {
+            #expect(record.queryItems.first { $0.name == "country" }?.value == "US")
+        }
+
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/categories" {
+                return .response(body: Self.categoriesData())
+            }
+            if record.path == "/api/v2/discovery/charts" {
+                return .response(body: Self.chartData(
+                    channels: [Self.channelJSON(
+                        feedUrl: "https://feeds.example.test/model.xml",
+                        title: "Model Show"
+                    )],
+                    nextCursor: nil
+                ))
+            }
+            return .text(500, "unexpected")
+        }
+        let viewModel = DiscoverViewModel(
+            api: api, countryProvider: { "Hant" }, cache: cache
+        )
+        viewModel.loadCategories()
+        await waitUntil {
+            guard let page = viewModel.pages[0] else { return false }
+            return !viewModel.categoriesLoading && page.hasLoaded && !page.isFetching && !page.isLoading
+        }
+        let page = try #require(viewModel.pages[0])
+        #expect(page.channels.map(\.title) == ["Model Show"])
+        #expect(Self.chartRecords().last?.queryItems.first { $0.name == "country" }?.value == "US")
+        #expect(cache.load(categoryID: "1301", country: "US", source: .v2)?.count == 1)
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(files.contains("v2_1301_US.json"))
+
+        let direct = DiscoverCategoryPageModel(
+            categoryID: "1301", v1CategoryID: "10021", source: .v2, api: api, cache: cache
+        )
+        direct.load(country: "TW")
+        await waitUntil { direct.hasLoaded && !direct.isFetching && !direct.isLoading }
+        #expect(Self.chartRecords().last?.queryItems.first { $0.name == "country" }?.value == "US")
+        #expect(cache.load(categoryID: "1301", country: "US", source: .v2)?.count == 1)
+    }
+
     // MARK: - Categories and charts integration
 
     @Test("V2 categories retain legacy ids and degraded charts render without any V1 request")
@@ -1492,6 +1560,166 @@ struct DiscoveryV2Tests {
         #expect(seed.link == "https://new.example.test/show")
         #expect(seed.author == "New Author")
         #expect(seed.imageUrl == "https://cdn.example.test/same.jpg")
+    }
+
+    @Test("V2 chart cards show trimmed author when description is empty and keep the empty tap seed")
+    func chartCardAuthorFallback() async throws {
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
+        let (cache, directory) = Self.makeCache()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            box.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let emptyDescriptionFeed = "https://feeds.example.test/npr.xml"
+        let describedFeed = "https://feeds.example.test/described.xml"
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/discovery/charts" else {
+                return .text(500, "unexpected")
+            }
+            return .response(body: Self.chartData(
+                channels: [
+                    Self.channelJSON(
+                        feedUrl: emptyDescriptionFeed,
+                        title: "NPR Show",
+                        description: "",
+                        author: "  NPR  "
+                    ),
+                    Self.channelJSON(
+                        feedUrl: describedFeed,
+                        title: "Described Show",
+                        description: "Full description",
+                        author: "Author Name"
+                    ),
+                ],
+                nextCursor: nil
+            ))
+        }
+        let model = DiscoverCategoryPageModel(
+            categoryID: "1301", v1CategoryID: "10021", source: .v2,
+            api: Self.makeAPI(), cache: cache
+        )
+        model.load(country: "US")
+        await waitUntil { model.hasLoaded && !model.isFetching && !model.isLoading }
+        let controller = DiscoverCategoryPageViewController(context: box.context, model: model)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.loadViewIfNeeded()
+        controller.view.frame = window.bounds
+        controller.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        let collectionView = try #require(
+            controller.view.subviews.compactMap { $0 as? UICollectionView }.first
+        )
+        await waitUntil {
+            collectionView.layoutIfNeeded()
+            return self.visibleLabelTexts(in: collectionView).contains("NPR")
+        }
+        let texts = visibleLabelTexts(in: collectionView)
+        #expect(texts.contains("NPR Show"))
+        #expect(texts.contains("NPR"))
+        #expect(!texts.contains("  NPR  "))
+        #expect(texts.contains("Described Show"))
+        #expect(texts.contains("Full description"))
+        #expect(!texts.contains("Author Name"))
+
+        let emptyContent = PodcastCardContent(
+            rssFeedURL: emptyDescriptionFeed,
+            title: "NPR Show",
+            description: "NPR",
+            imageURL: nil
+        )
+        let emptySeed = try #require(controller.seedForTappedCard(emptyContent))
+        #expect(emptySeed.description == "")
+        #expect(emptySeed.author == "  NPR  ")
+
+        let describedContent = PodcastCardContent(
+            rssFeedURL: describedFeed,
+            title: "Described Show",
+            description: "Full description",
+            imageURL: nil
+        )
+        let describedSeed = try #require(controller.seedForTappedCard(describedContent))
+        #expect(describedSeed.description == "Full description")
+        #expect(describedSeed.author == "Author Name")
+    }
+
+    @Test("Whitespace-only chart description falls back to trimmed author and updates on author-only refresh")
+    func chartCardWhitespaceDescriptionAuthorRefresh() async throws {
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
+        let (cache, directory) = Self.makeCache()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            box.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let feedURL = "https://feeds.example.test/whitespace-author.xml"
+        let calls = FeedPoolLocked(0)
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/discovery/charts" else {
+                return .text(500, "unexpected")
+            }
+            let call = calls.get()
+            calls.set(call + 1)
+            return .response(body: Self.chartData(
+                channels: [Self.channelJSON(
+                    feedUrl: feedURL,
+                    title: "Whitespace Show",
+                    description: "  \n",
+                    author: call == 0 ? "  First Author  " : "  Second Author  "
+                )],
+                nextCursor: nil
+            ))
+        }
+        let model = DiscoverCategoryPageModel(
+            categoryID: "1301", v1CategoryID: "10021", source: .v2,
+            api: Self.makeAPI(), cache: cache
+        )
+        model.load(country: "US")
+        await waitUntil { model.hasLoaded && !model.isFetching && !model.isLoading }
+        let controller = DiscoverCategoryPageViewController(context: box.context, model: model)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.loadViewIfNeeded()
+        controller.view.frame = window.bounds
+        controller.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        let collectionView = try #require(
+            controller.view.subviews.compactMap { $0 as? UICollectionView }.first
+        )
+        await waitUntil {
+            collectionView.layoutIfNeeded()
+            let texts = self.visibleLabelTexts(in: collectionView)
+            return texts.contains("Whitespace Show") && texts.contains("First Author")
+        }
+        let initialTexts = visibleLabelTexts(in: collectionView)
+        #expect(initialTexts.contains("First Author"))
+        #expect(!initialTexts.contains("  First Author  "))
+        let initialSeed = try #require(controller.seedForTappedCard(PodcastCardContent(
+            rssFeedURL: feedURL,
+            title: "Whitespace Show",
+            description: "First Author",
+            imageURL: nil
+        )))
+        #expect(initialSeed.description == "  \n")
+
+        model.load(country: "US")
+        await waitUntil {
+            model.channels.first?.author == "  Second Author  " && !model.isFetching && !model.isLoading
+        }
+        await waitUntil {
+            collectionView.layoutIfNeeded()
+            let texts = self.visibleLabelTexts(in: collectionView)
+            return texts.contains("Second Author") && !texts.contains("First Author")
+        }
+        let refreshedTexts = visibleLabelTexts(in: collectionView)
+        #expect(refreshedTexts.contains("Whitespace Show"))
+        #expect(refreshedTexts.contains("Second Author"))
+        #expect(!refreshedTexts.contains("First Author"))
     }
 
     @Test("Cross-source same-order refresh updates visible rows and keeps source caches separate")

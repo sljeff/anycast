@@ -727,6 +727,84 @@ struct L0DatabaseTests {
         #expect(settings3.countryCode == "US" && settings3.targetLanguage == "en")
     }
 
+    @Test("Locale parsing rejects script subtags and fresh defaults normalize unsupported countries")
+    func localeCountryCanonicalization() async throws {
+        let parsedCases: [(identifier: String, language: String, country: String)] = [
+            ("en_US", "en", "US"),
+            ("zh_Hans_CN", "zh", "CN"),
+            ("zh_CN", "zh", "CN"),
+            ("fr_FR", "fr", "FR"),
+            ("zh-Hans-CN", "zh", "CN"),
+            ("zh-Hant", "zh", "US"),
+            ("zh-Hans", "zh", "US"),
+            ("zh-Hant-TW", "zh", "TW"),
+            ("zh-Hant-HK", "zh", "HK"),
+            ("en", "en", "US"),
+            ("en_", "en", "US"),
+        ]
+        for entry in parsedCases {
+            let parsed = Schema.localeComponents(fromLocaleIdentifier: entry.identifier)
+            #expect(parsed.language == entry.language, "\(entry.identifier): language")
+            #expect(parsed.country == entry.country, "\(entry.identifier): country")
+        }
+
+        #expect(AppSettings.defaults(localeIdentifier: "zh-Hant").countryCode == "US")
+        #expect(AppSettings.defaults(localeIdentifier: "zh-Hant-TW").countryCode == "US")
+        #expect(AppSettings.defaults(localeIdentifier: "zh-Hans-CN").countryCode == "CN")
+
+        let fallbackCN = Schema.localeComponents(
+            fromLocaleIdentifier: AppDatabase.defaultLocaleIdentifier(
+                preferredLanguage: "zh-Hant", currentRegion: "CN"
+            )
+        )
+        #expect(fallbackCN.language == "zh")
+        #expect(fallbackCN.country == "CN")
+        let fallbackTW = Schema.localeComponents(
+            fromLocaleIdentifier: AppDatabase.defaultLocaleIdentifier(
+                preferredLanguage: "zh-Hant", currentRegion: "TW"
+            )
+        )
+        #expect(fallbackTW.language == "zh")
+        #expect(fallbackTW.country == "US")
+        let explicitRegion = Schema.localeComponents(
+            fromLocaleIdentifier: AppDatabase.defaultLocaleIdentifier(
+                preferredLanguage: "zh-Hant-CN", currentRegion: "TW"
+            )
+        )
+        #expect(explicitRegion.language == "zh")
+        #expect(explicitRegion.country == "CN")
+
+        let freshCases: [(identifier: String, language: String, country: String)] = [
+            ("zh-Hant", "zh", "US"),
+            ("zh-Hans", "zh", "US"),
+            ("zh-Hant-TW", "zh", "US"),
+            ("zh-Hant-HK", "zh", "US"),
+            ("zh-Hans-CN", "zh", "CN"),
+            ("zh_Hans_CN", "zh", "CN"),
+            ("en_US", "en", "US"),
+            ("fr_FR", "fr", "FR"),
+        ]
+        var opened: [(URL, AppDatabase)] = []
+        defer {
+            for (directory, database) in opened {
+                SandboxCleanup.remove(directory, closing: [database.queue])
+            }
+        }
+        for entry in freshCases {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("anycast-locale-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let database = try await AppDatabase.openAt(
+                directory.appendingPathComponent("anycast.db"),
+                localeIdentifier: entry.identifier
+            )
+            opened.append((directory, database))
+            let settings = try await database.settingsRepository().load()
+            #expect(settings.targetLanguage == entry.language, "\(entry.identifier): language")
+            #expect(settings.countryCode == entry.country, "\(entry.identifier): country")
+        }
+    }
+
     // MARK: - §2.2 semantic traps
 
     @Test("JSON columns decode to double-second segments; summary NULL reads clean; sqlite_sequence readable")

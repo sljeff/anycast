@@ -313,13 +313,12 @@ nonisolated enum SettingsPageModel {
     /// settings.dart targetLangList).
     static let languages: [(name: String, code: String)] = SettingsCodec.targetLanguages
 
-    /// Display name for a code; unknown codes fall back to the first entry,
-    /// matching the picker's `elements[0]` fallback (country_code_picker
-    /// createState/firstWhere).
+    /// Display name for a canonical Discovery country code; unknown or
+    /// unsupported codes normalize to the United States fallback.
     static func countryName(forCode code: String, locale: Locale = .current) -> String {
-        let upper = code.uppercased()
+        let canonical = SettingsCodec.discoveryCountryCode(for: code)
         let countries = sortedCountries(locale: locale)
-        return countries.first { $0.code.uppercased() == upper }?.name ?? countries[0].name
+        return countries.first { $0.code == canonical }?.name ?? countries[0].name
     }
 
     static func languageName(forCode code: String) -> String {

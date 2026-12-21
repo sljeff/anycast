@@ -57,10 +57,7 @@ public struct DiscoveryAppleLookupClient: Sendable {
         country: String
     ) async throws -> DiscoveryAppleLookupPodcast? {
         guard appleID > 0 else { throw DiscoveryAppleLookupError.invalidRequest }
-        let countryCode = country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard countryCode.range(of: #"^[A-Z]{2}$"#, options: .regularExpression) != nil else {
-            throw DiscoveryAppleLookupError.invalidRequest
-        }
+        let countryCode = SettingsCodec.discoveryCountryCode(for: country)
         guard var components = URLComponents(string: "https://itunes.apple.com/lookup") else {
             throw DiscoveryAppleLookupError.invalidRequest
         }

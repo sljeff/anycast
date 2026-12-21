@@ -55,7 +55,7 @@ final class DiscoverViewController: UIViewController {
         viewModel = DiscoverViewModel(
             api: context.api,
             countryProvider: { [settingsBox = context.settingsBox] in
-                settingsBox.current.countryCode
+                SettingsCodec.discoveryCountryCode(for: settingsBox.current.countryCode)
             }
         )
 

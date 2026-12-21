@@ -286,8 +286,9 @@ public struct APIClient: Sendable {
     /// GET /api/top-channels?category_id=&country= — bare GET; `data: null`
     /// is a VALID empty answer (02 §1.2).
     public func listChannels(categoryID: String, country: String) async throws -> [SubscriptionRow] {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         let url = try queryURL(path: "api/top-channels", query: [
-            ("category_id", categoryID), ("country", country),
+            ("category_id", categoryID), ("country", canonicalCountry),
         ])
         let request = HTTPClient.Request(url: url)
         let response = try await client.sendOnce(request)

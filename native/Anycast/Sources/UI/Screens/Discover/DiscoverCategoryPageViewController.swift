@@ -130,7 +130,7 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
         retry.accessibilityIdentifier = "discover-retry"
         retry.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.model.load(country: self.context.settingsBox.current.countryCode)
+            self.model.load(country: self.canonicalCountryCode)
         }, for: .touchUpInside)
         retryBar.axis = .horizontal
         retryBar.alignment = .center
@@ -152,6 +152,10 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
         ])
     }
 
+    private var canonicalCountryCode: String {
+        SettingsCodec.discoveryCountryCode(for: context.settingsBox.current.countryCode)
+    }
+
     /// A failed load and a genuinely empty category read differently; only
     /// the failure offers Retry.
     private func configureErrorState() {
@@ -162,11 +166,11 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
             retry.accessibilityIdentifier = "discover-load-retry"
             retry.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
-                self.model.load(country: self.context.settingsBox.current.countryCode)
+                self.model.load(country: self.canonicalCountryCode)
             }, for: .touchUpInside)
             errorState.configure(.init(title: "Couldn’t load Discover.", actions: [retry]))
         } else {
-            let code = context.settingsBox.current.countryCode
+            let code = canonicalCountryCode
             let region = Locale.current.localizedString(forRegionCode: code) ?? code
             errorState.configure(.init(title: "No shows here for \(region)."))
         }
@@ -250,11 +254,20 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
         cell.setPosition(
             isFirst: indexPath.item == 0, isLast: indexPath.item == model.channels.count - 1
         )
+        let rawDescription = channel.description ?? ""
+        let trimmedDescription = rawDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardDescription: String
+        if trimmedDescription.isEmpty {
+            cardDescription = (channel.author ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            cardDescription = rawDescription
+        }
         cell.configure(
             PodcastCardContent(
                 rssFeedURL: channel.rssFeedUrl ?? "",
                 title: channel.title ?? "",
-                description: channel.description ?? "",
+                description: cardDescription,
                 imageURL: channel.imageUrl
             )
         )

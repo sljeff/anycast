@@ -64,4 +64,12 @@ public enum SettingsCodec {
         guard SettingsCodec.countdownMinutes.indices.contains(index) else { return nil }
         return SettingsCodec.countdownMinutes[index]
     }
+
+    /// Canonical Discovery country code: trimmed, uppercased, and restricted
+    /// to the supported whitelist, with `US` for nil/unknown/malformed input.
+    public static func discoveryCountryCode(for raw: String?) -> String {
+        guard let raw else { return "US" }
+        let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return countries.contains { $0.code == code } ? code : "US"
+    }
 }

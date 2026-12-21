@@ -251,7 +251,7 @@ final class SearchFeedAddressViewController: UIViewController {
         if isViewLoaded { render() }
         loadTask = Task { [weak self] in
             guard let self, !Task.isCancelled, self.loadGate.isCurrent(snapshot.loadToken) else { return }
-            let country = self.countryProvider()
+            let country = SettingsCodec.discoveryCountryCode(for: self.countryProvider())
             let kind = FeedAddress.kind(of: address)
             let directOnly = FeedSyncURLBoundary.requiresDirectFetch(address)
             let outcome = directOnly
