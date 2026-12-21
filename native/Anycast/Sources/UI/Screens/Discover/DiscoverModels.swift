@@ -451,7 +451,7 @@ final class DiscoverCategoryPageModel {
                     rawChannels, nextCursor: response.nextCursor, country: country,
                     generation: requestGeneration
                 )
-            case .disabled, .failed:
+            case .failed:
                 finishNextPageFailure(requestGeneration)
             }
         } catch let error as V2Error where error.code == "cursor_expired" && error.status == 400 {
@@ -500,7 +500,7 @@ final class DiscoverCategoryPageModel {
                     rawChannels, nextCursor: response.nextCursor, country: country,
                     generation: generation
                 )
-            case .disabled, .failed:
+            case .failed:
                 await handleInitialV2Failure(country: country, generation: generation)
             }
         } catch {
@@ -695,7 +695,7 @@ final class DiscoverCategoryPageModel {
                     rawChannels, nextCursor: response.nextCursor, country: country,
                     generation: recoveryGeneration
                 )
-            case .disabled, .failed:
+            case .failed:
                 finishRecoveryFailure(generation: recoveryGeneration)
             }
         } catch {
@@ -782,8 +782,8 @@ final class DiscoverViewModel {
 
     var currentCountry: String { countryProvider() }
 
-    /// V2 categories first, without requiring sign-in; a missing, disabled,
-    /// malformed or failed V2 answer falls back to the whole V1 category list.
+    /// V2 categories first, without requiring sign-in; a missing, malformed
+    /// or failed V2 answer falls back to the whole V1 category list.
     /// The shell prewarms the tab at launch, so this fires from viewDidLoad.
     func loadCategories() {
         categoriesLoading = true

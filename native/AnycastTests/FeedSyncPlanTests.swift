@@ -87,7 +87,6 @@ struct FeedSyncPlanTests {
         let response = FeedSyncResponse(
             status: .ok,
             hasMore: true,
-            features: ["feed_pool_sync": true],
             feeds: [
                 .updated(
                     url: feedURL,
@@ -125,7 +124,6 @@ struct FeedSyncPlanTests {
             nowEpochMilliseconds: 2_000_000
         )
         #expect(!plan.isMalformed)
-        #expect(plan.featureFlags == ["feed_pool_sync": true])
         #expect(plan.moreFeedURLs == [feedURL])
         #expect(plan.continuationURLs == [feedURL])
         #expect(plan.directFetchURLs.isEmpty)
@@ -284,7 +282,6 @@ struct FeedSyncPlanTests {
         let response = FeedSyncResponse(
             status: .ok,
             hasMore: true,
-            features: ["feed_pool_sync": true, "other": false],
             feeds: [
                 .unchanged(url: urls[0]),
                 .updated(
@@ -335,7 +332,6 @@ struct FeedSyncPlanTests {
         let localSubset = FeedSyncResponse(
             status: .ok,
             hasMore: false,
-            features: ["feed_pool_sync": true],
             feeds: [.unchanged(url: b)]
         )
         let valid = FeedSyncPlan.plan(
@@ -345,7 +341,6 @@ struct FeedSyncPlanTests {
             existingEnclosureURLs: []
         )
         #expect(!valid.isMalformed)
-        #expect(valid.featureFlags == ["feed_pool_sync": true])
 
         let invalidCases: [[FeedSyncAnswer]] = [
             [],
@@ -358,7 +353,7 @@ struct FeedSyncPlanTests {
             let plan = FeedSyncPlan.plan(
                 response: FeedSyncResponse(
                     status: .ok, hasMore: false,
-                    features: ["feed_pool_sync": true], feeds: answers
+                    feeds: answers
                 ),
                 requestedURLs: [b],
                 subscriptions: subs,
@@ -368,29 +363,7 @@ struct FeedSyncPlanTests {
             #expect(plan.isMalformed)
             #expect(plan.merges.isEmpty)
             #expect(plan.directFetchURLs.isEmpty)
-            #expect(plan.featureFlags.isEmpty, "malformed response must not overwrite flags")
         }
-    }
-
-    @Test("Disabled response keeps features and routes all subscriptions to direct fetch")
-    func disabledPlan() {
-        let a = "https://a.example/feed.xml"
-        let b = "https://b.example/feed.xml"
-        let plan = FeedSyncPlan.plan(
-            response: FeedSyncResponse(
-                status: .disabled,
-                hasMore: false,
-                features: ["feed_pool_sync": false]
-            ),
-            requestedURLs: [a, b],
-            subscriptions: [subscription(a, id: 1), subscription(b, id: 2)],
-            existingEnclosureURLs: []
-        )
-        #expect(plan.isDisabled)
-        #expect(!plan.isMalformed)
-        #expect(plan.featureFlags == ["feed_pool_sync": false])
-        #expect(plan.merges.isEmpty)
-        #expect(plan.directFetchURLs == [a, b])
     }
 
     // MARK: - Wire contract decoding
@@ -398,7 +371,7 @@ struct FeedSyncPlanTests {
     @Test("New wire contract decodes all answer variants and rejects missing updated fields")
     func wireContractDecoding() throws {
         let body = """
-            {"status":"ok","has_more":true,"features":{"feed_pool_sync":true},"feeds":[
+            {"status":"ok","has_more":true,"feeds":[
               {"url":"https://a.example/feed.xml","status":"unchanged"},
               {"url":"https://b.example/feed.xml","status":"updated","feed_id":"f1",
                "identity_mode":"enclosure",
@@ -414,7 +387,6 @@ struct FeedSyncPlanTests {
         let decoded = try JSONDecoder().decode(FeedSyncResponse.self, from: Data(body.utf8))
         #expect(decoded.status == .ok)
         #expect(decoded.hasMore)
-        #expect(decoded.features == ["feed_pool_sync": true])
         #expect(decoded.feeds.count == 6)
         if case let .updated(url, feedId, mode, channel, episodes, cursor, hasMore) = decoded.feeds[1] {
             #expect(url == "https://b.example/feed.xml")
@@ -432,13 +404,12 @@ struct FeedSyncPlanTests {
         #expect(decoded.feeds[4] == .directOnly(url: "https://e.example/feed.xml", reason: "private_network"))
         #expect(decoded.feeds[5] == .invalid(url: "https://f.example/feed.xml"))
 
-        let disabled = try JSONDecoder().decode(
-            FeedSyncResponse.self,
-            from: Data(#"{"status":"disabled","features":{"feed_pool_sync":false}}"#.utf8)
-        )
-        #expect(disabled.status == .disabled)
-        #expect(disabled.features == ["feed_pool_sync": false])
-        #expect(disabled.feeds.isEmpty)
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(
+                FeedSyncResponse.self,
+                from: Data(#"{"status":"disabled"}"#.utf8)
+            )
+        }
 
         let completeChannel = """
             {"title":"","description":"","image_url":"","link":"","categories":[],"author":"","email":""}
@@ -461,18 +432,17 @@ struct FeedSyncPlanTests {
                  "identity_mode":"guid","channel":\(completeChannel),"episodes":[],"sync_cursor":"c1"}
                 """.utf8))
         }
-        #expect(throws: (any Error).self) {
-            _ = try JSONDecoder().decode(
-                FeedSyncResponse.self,
-                from: Data(#"{"status":"ok","features":{},"feeds":[]}"#.utf8)
-            )
-        }
-        // `features` is required and non-null for both ok and disabled.
+        let minimal = try JSONDecoder().decode(
+            FeedSyncResponse.self,
+            from: Data(#"{"status":"ok","has_more":false,"feeds":[]}"#.utf8)
+        )
+        #expect(minimal.status == .ok)
+        #expect(!minimal.hasMore)
+        #expect(minimal.feeds.isEmpty)
         for body in [
-            #"{"status":"ok","has_more":false,"feeds":[]}"#,
-            #"{"status":"ok","has_more":false,"features":null,"feeds":[]}"#,
+            #"{"status":"ok","feeds":[]}"#,
             #"{"status":"disabled"}"#,
-            #"{"status":"disabled","features":null}"#,
+            #"{"status":"disabled","has_more":false,"feeds":[]}"#,
         ] {
             #expect(throws: (any Error).self) {
                 _ = try JSONDecoder().decode(FeedSyncResponse.self, from: Data(body.utf8))

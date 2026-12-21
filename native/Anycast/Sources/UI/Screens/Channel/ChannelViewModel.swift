@@ -284,7 +284,6 @@ final class ChannelViewModel {
     private let feeds: FeedRepository
     private let api: APIClient?
     private let auth: AuthController?
-    private let featureFlags: FeatureFlags
     private let contextID: ObjectIdentifier?
     private let nowEpochMilliseconds: () -> Int64
     private let countryProvider: @MainActor () -> String
@@ -352,7 +351,6 @@ final class ChannelViewModel {
         feeds: FeedRepository,
         api: APIClient? = nil,
         auth: AuthController? = nil,
-        featureFlags: FeatureFlags = FeatureFlags(),
         contextID: ObjectIdentifier? = nil,
         nowEpochMilliseconds: @escaping () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
@@ -366,7 +364,6 @@ final class ChannelViewModel {
         self.feeds = feeds
         self.api = api
         self.auth = auth
-        self.featureFlags = featureFlags
         self.contextID = contextID
         self.nowEpochMilliseconds = nowEpochMilliseconds
         self.countryProvider = countryProvider ?? { "US" }
@@ -389,7 +386,6 @@ final class ChannelViewModel {
             feeds: context.database.feedRepository(),
             api: context.api,
             auth: context.auth,
-            featureFlags: context.feedSync.featureFlags,
             contextID: ObjectIdentifier(context),
             countryProvider: { [settingsBox = context.settingsBox] in settingsBox.current.countryCode }
         )
@@ -403,7 +399,6 @@ final class ChannelViewModel {
         feeds: FeedRepository,
         api: APIClient? = nil,
         auth: AuthController? = nil,
-        featureFlags: FeatureFlags = FeatureFlags(),
         now: @escaping @MainActor () -> Date
     ) {
         self.init(
@@ -414,7 +409,6 @@ final class ChannelViewModel {
             feeds: feeds,
             api: api,
             auth: auth,
-            featureFlags: featureFlags,
             nowEpochMilliseconds: {
                 Int64((now().timeIntervalSince1970 * 1_000).rounded())
             }
@@ -439,20 +433,9 @@ final class ChannelViewModel {
         searchResultsActive ? searchResultEpisodes : showEpisodes
     }
 
-    private var poolGateOpen: Bool {
-        guard api != nil,
-              let auth,
-              let uid = auth.currentUID,
-              !uid.isEmpty,
-              featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
-        else { return false }
-        return !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
-    }
-
     private func captureSessionPin() -> FeedPoolSessionPin {
         makeFeedPoolSessionPin(
             auth: auth,
-            featureFlags: featureFlags,
             contextID: contextID
         )
     }
@@ -461,16 +444,14 @@ final class ChannelViewModel {
         guard activeSessionPin == pin, !sessionInvalidated else { return false }
         return feedPoolSessionMatches(
             auth: auth,
-            pin: pin,
-            featureFlags: featureFlags
+            pin: pin
         )
     }
 
     private func makeSessionGuard(_ pin: FeedPoolSessionPin) -> @Sendable () -> Bool {
         let identityGuard = makeFeedPoolSessionGuard(
             auth: auth,
-            pin: pin,
-            featureFlags: featureFlags
+            pin: pin
         )
         let invalidation = sessionInvalidation
         return {
@@ -594,8 +575,8 @@ final class ChannelViewModel {
     }
 
     /// onInit → load(): exists-check, then the shared feed pool first page
-    /// when enabled (preview → newest page) with direct RSS fallback, or the
-    /// original direct RSS fetch when disabled.
+    /// for a signed-in non-local address (preview → newest page) with direct
+    /// RSS fallback, or the direct RSS fetch otherwise.
     func prepare() async {
         if didPrepare {
             await waitForInitialLoad()
@@ -705,8 +686,7 @@ final class ChannelViewModel {
     private func loadInitial(generation: UInt64, pin: FeedPoolSessionPin) async {
         guard loadGeneration == generation, !Task.isCancelled else { return }
         guard requireCurrentSession(pin) else { return }
-        let poolAllowed = pin.previewEnabled == true
-            && pin.uid != nil
+        let poolAllowed = pin.uid != nil
             && api != nil
             && !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
         guard poolAllowed, let api else {
@@ -722,8 +702,7 @@ final class ChannelViewModel {
             )
             guard !Task.isCancelled, loadGeneration == generation else { return }
             guard requireCurrentSession(pin) else { return }
-            guard response.status == .ok,
-                  let feeds = response.feeds,
+            guard let feeds = response.feeds,
                   feeds.count == 1,
                   let answer = feeds.first,
                   answer.url == rssFeedURL,
@@ -881,8 +860,7 @@ final class ChannelViewModel {
             )
             guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
             guard requireCurrentSession(pin) else { return }
-            guard response.status == .ok,
-                  let wireEpisodes = response.episodes,
+            guard let wireEpisodes = response.episodes,
                   let pageHistoryComplete = response.historyComplete
             else {
                 await fallbackDirect(generation: generation, pin: pin)
@@ -928,7 +906,7 @@ final class ChannelViewModel {
         guard loadGeneration == generation, !Task.isCancelled else { return }
         guard requireCurrentSession(pin) else { return }
         let trusted: TrustedPoolPreview? = {
-            guard poolActive, pin.previewEnabled == true,
+            guard poolActive,
                   let feedId = poolFeedId, let syncCursor = poolSyncCursor
             else { return nil }
             return TrustedPoolPreview(
@@ -1172,8 +1150,7 @@ final class ChannelViewModel {
             guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
             guard requireCurrentSession(pin) else { return }
             guard !allEpisodesComplete, !searchResultsActive else { return }
-            guard response.status == .ok,
-                  let wireEpisodes = response.episodes,
+            guard let wireEpisodes = response.episodes,
                   let pageHistoryComplete = response.historyComplete
             else {
                 await fallbackDirect(generation: generation, pin: pin)
@@ -1258,8 +1235,7 @@ final class ChannelViewModel {
             guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
             guard requireCurrentSession(pin) else { return }
             guard !allEpisodesComplete else { return }
-            guard response.status == .ok,
-                  let wireEpisodes = response.episodes,
+            guard let wireEpisodes = response.episodes,
                   let pageHistoryComplete = response.historyComplete
             else {
                 await fallbackDirect(generation: generation, pin: pin)
@@ -1326,8 +1302,7 @@ final class ChannelViewModel {
             guard !Task.isCancelled, loadGeneration == generation, poolActive else { return }
             guard requireCurrentSession(pin) else { return }
             guard !allEpisodesComplete, !searchResultsActive else { return }
-            guard response.status == .ok,
-                  let wireEpisodes = response.episodes,
+            guard let wireEpisodes = response.episodes,
                   let pageHistoryComplete = response.historyComplete
             else {
                 await fallbackDirect(generation: generation, pin: pin)
@@ -1483,7 +1458,7 @@ final class ChannelViewModel {
                 return false
             }
             trustedPreview = trusted
-        } else if poolActive, pin.previewEnabled == true,
+        } else if poolActive,
                   let feedId = poolFeedId, let cursor = poolSyncCursor {
             trustedPreview = TrustedPoolPreview(
                 feedId: feedId,
@@ -1590,7 +1565,6 @@ final class ChannelSessionStore {
         let contextID: ObjectIdentifier
         let uid: String
         let generation: UInt64
-        let previewEnabled: Bool
     }
 
     private var cache: [String: ChannelViewModel] = [:]
@@ -1605,8 +1579,7 @@ final class ChannelSessionStore {
         SessionKey(
             contextID: ObjectIdentifier(context),
             uid: context.auth.currentUID ?? "",
-            generation: context.auth.authGeneration,
-            previewEnabled: context.feedSync.featureFlags.isEnabled(FeedPoolFetcher.featureFlag)
+            generation: context.auth.authGeneration
         )
     }
 
@@ -1620,9 +1593,9 @@ final class ChannelSessionStore {
     /// Production entry: returns the cached model (isNew = false, NO
     /// prepare — no refetch on same-session reopen) or constructs the live
     /// one through the injected context (isNew = true — the caller drives
-    /// `prepare()`). The cache is scoped to the exact context, account UID,
-    /// auth generation and preview flag; any change cancels old models and
-    /// clears stale entries before constructing a fresh one.
+    /// `prepare()`). The cache is scoped to the exact context, account UID
+    /// and auth generation; any change cancels old models and clears stale
+    /// entries before constructing a fresh one.
     func entry(
         context: UIContext,
         rssFeedURL: String,
@@ -1648,7 +1621,6 @@ final class ChannelSessionStore {
                 feeds: context.database.feedRepository(),
                 api: context.api,
                 auth: context.auth,
-                featureFlags: context.feedSync.featureFlags,
                 contextID: ObjectIdentifier(context),
                 countryProvider: { [settingsBox = context.settingsBox] in settingsBox.current.countryCode }
             )

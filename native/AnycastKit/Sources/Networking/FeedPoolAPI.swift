@@ -238,28 +238,23 @@ public struct FeedPoolPreviewAnswer: Codable, Equatable, Sendable {
 
 public enum FeedPoolResponseStatus: String, Equatable, Sendable {
     case ok
-    case disabled
 }
 
 /// Response of `POST /api/v2/feeds/preview`.
 public struct FeedPoolPreviewResponse: Codable, Equatable, Sendable {
     public var status: FeedPoolResponseStatus
     public var feeds: [FeedPoolPreviewAnswer]?
-    public var retryAfterMs: Int64?
 
     enum CodingKeys: String, CodingKey {
         case status, feeds
-        case retryAfterMs = "retry_after_ms"
     }
 
     public init(
         status: FeedPoolResponseStatus,
-        feeds: [FeedPoolPreviewAnswer]? = nil,
-        retryAfterMs: Int64? = nil
+        feeds: [FeedPoolPreviewAnswer]? = nil
     ) {
         self.status = status
         self.feeds = feeds
-        self.retryAfterMs = retryAfterMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -275,10 +270,6 @@ public struct FeedPoolPreviewResponse: Codable, Equatable, Sendable {
         switch decodedStatus {
         case .ok:
             feeds = try values.decode([FeedPoolPreviewAnswer].self, forKey: .feeds)
-            retryAfterMs = nil
-        case .disabled:
-            retryAfterMs = try values.decode(Int64.self, forKey: .retryAfterMs)
-            feeds = nil
         }
     }
 
@@ -288,8 +279,6 @@ public struct FeedPoolPreviewResponse: Codable, Equatable, Sendable {
         switch status {
         case .ok:
             try container.encode(feeds ?? [], forKey: .feeds)
-        case .disabled:
-            try container.encode(retryAfterMs ?? 0, forKey: .retryAfterMs)
         }
     }
 }
@@ -300,27 +289,23 @@ public struct FeedPoolEpisodesResponse: Codable, Equatable, Sendable {
     public var episodes: [FeedPoolEpisode]?
     public var nextCursor: String?
     public var historyComplete: Bool?
-    public var retryAfterMs: Int64?
 
     enum CodingKeys: String, CodingKey {
         case status, episodes
         case nextCursor = "next_cursor"
         case historyComplete = "history_complete"
-        case retryAfterMs = "retry_after_ms"
     }
 
     public init(
         status: FeedPoolResponseStatus,
         episodes: [FeedPoolEpisode]? = nil,
         nextCursor: String? = nil,
-        historyComplete: Bool? = nil,
-        retryAfterMs: Int64? = nil
+        historyComplete: Bool? = nil
     ) {
         self.status = status
         self.episodes = episodes
         self.nextCursor = nextCursor
         self.historyComplete = historyComplete
-        self.retryAfterMs = retryAfterMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -355,12 +340,6 @@ public struct FeedPoolEpisodesResponse: Codable, Equatable, Sendable {
                 nextCursor = cursor
             }
             historyComplete = try values.decode(Bool.self, forKey: .historyComplete)
-            retryAfterMs = nil
-        case .disabled:
-            retryAfterMs = try values.decode(Int64.self, forKey: .retryAfterMs)
-            episodes = nil
-            nextCursor = nil
-            historyComplete = nil
         }
     }
 
@@ -376,8 +355,6 @@ public struct FeedPoolEpisodesResponse: Codable, Equatable, Sendable {
                 try container.encodeNil(forKey: .nextCursor)
             }
             try container.encode(historyComplete ?? true, forKey: .historyComplete)
-        case .disabled:
-            try container.encode(retryAfterMs ?? 0, forKey: .retryAfterMs)
         }
     }
 }

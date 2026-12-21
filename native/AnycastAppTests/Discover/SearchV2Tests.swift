@@ -1381,7 +1381,7 @@ struct SearchV2Tests {
 
     @Test("Search page keeps V2 rows and shows its Retry bar after a later-page failure")
     func searchPageRetryBarUI() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         let calls = SearchV2Locked<[String?]>([])
         let phase = SearchV2Locked(0)
@@ -1443,7 +1443,7 @@ struct SearchV2Tests {
 
     @Test("Search page updates both tabs' country from the Charts country notification")
     func searchPageCountryNotification() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(enabled: true, signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         let channelCountries = SearchV2Locked<[String]>([])
         let episodeCountries = SearchV2Locked<[String]>([])

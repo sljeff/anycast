@@ -343,53 +343,39 @@ extension FeedSyncAnswer: Codable {
 public struct FeedSyncResponse: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Equatable, Sendable {
         case ok
-        case disabled
     }
 
     public var status: Status
     public var hasMore: Bool
-    public var features: [String: Bool]
     public var feeds: [FeedSyncAnswer]
 
     enum CodingKeys: String, CodingKey {
-        case status, features, feeds
+        case status, feeds
         case hasMore = "has_more"
     }
 
     public init(
         status: Status = .ok,
         hasMore: Bool = false,
-        features: [String: Bool] = [:],
         feeds: [FeedSyncAnswer] = []
     ) {
         self.status = status
         self.hasMore = hasMore
-        self.features = features
         self.feeds = feeds
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         status = try values.decode(Status.self, forKey: .status)
-        features = try values.decode([String: Bool].self, forKey: .features)
-        switch status {
-        case .ok:
-            hasMore = try values.decode(Bool.self, forKey: .hasMore)
-            feeds = try values.decode([FeedSyncAnswer].self, forKey: .feeds)
-        case .disabled:
-            hasMore = false
-            feeds = []
-        }
+        hasMore = try values.decode(Bool.self, forKey: .hasMore)
+        feeds = try values.decode([FeedSyncAnswer].self, forKey: .feeds)
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(status, forKey: .status)
-        try container.encode(features, forKey: .features)
-        if status == .ok {
-            try container.encode(hasMore, forKey: .hasMore)
-            try container.encode(feeds, forKey: .feeds)
-        }
+        try container.encode(hasMore, forKey: .hasMore)
+        try container.encode(feeds, forKey: .feeds)
     }
 }
 

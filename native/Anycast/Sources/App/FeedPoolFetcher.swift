@@ -7,20 +7,15 @@ import AnycastKit
 nonisolated struct FeedPoolSessionPin: Equatable, Sendable {
     let uid: String?
     let generation: UInt64
-    /// Non-nil only for cached channel page loads that also pin the feature
-    /// flag alongside the account identity.
-    let previewEnabled: Bool?
     let contextID: ObjectIdentifier?
 
     init(
         uid: String?,
         generation: UInt64,
-        previewEnabled: Bool? = nil,
         contextID: ObjectIdentifier? = nil
     ) {
         self.uid = uid
         self.generation = generation
-        self.previewEnabled = previewEnabled
         self.contextID = contextID
     }
 }
@@ -55,14 +50,12 @@ nonisolated final class FeedPoolSessionInvalidation: @unchecked Sendable {
 @MainActor
 func makeFeedPoolSessionPin(
     auth: AuthController?,
-    featureFlags: FeatureFlags? = nil,
     contextID: ObjectIdentifier? = nil
 ) -> FeedPoolSessionPin {
     let uid = auth?.currentUID.flatMap { $0.isEmpty ? nil : $0 }
     return FeedPoolSessionPin(
         uid: uid,
         generation: auth?.authGeneration ?? 0,
-        previewEnabled: featureFlags.map { $0.isEnabled(FeedPoolFetcher.featureFlag) },
         contextID: contextID
     )
 }
@@ -72,14 +65,11 @@ func makeFeedPoolSessionPin(
 /// MainActor-isolated property.
 func makeFeedPoolSessionGuard(
     auth: AuthController?,
-    pin: FeedPoolSessionPin,
-    featureFlags: FeatureFlags? = nil
+    pin: FeedPoolSessionPin
 ) -> @Sendable () -> Bool {
     let snapshot = auth?.requestSnapshot
-    let flags = featureFlags
     let expectedUID = pin.uid
     let expectedGeneration = pin.generation
-    let expectedPreview = pin.previewEnabled
     return {
         let currentUID: String?
         let currentGeneration: UInt64
@@ -91,35 +81,25 @@ func makeFeedPoolSessionGuard(
             currentUID = nil
             currentGeneration = 0
         }
-        guard currentUID == expectedUID, currentGeneration == expectedGeneration else {
-            return false
-        }
-        if let expectedPreview {
-            let currentPreview = flags?.isEnabled(FeedPoolFetcher.featureFlag) ?? false
-            guard currentPreview == expectedPreview else { return false }
-        }
-        return true
+        return currentUID == expectedUID && currentGeneration == expectedGeneration
     }
 }
 
 @MainActor
 func feedPoolSessionMatches(
     auth: AuthController?,
-    pin: FeedPoolSessionPin,
-    featureFlags: FeatureFlags? = nil
+    pin: FeedPoolSessionPin
 ) -> Bool {
-    makeFeedPoolSessionGuard(auth: auth, pin: pin, featureFlags: featureFlags)()
+    makeFeedPoolSessionGuard(auth: auth, pin: pin)()
 }
 
-/// Batch feed reader for pasted addresses and OPML imports. While the
-/// shared feed pool preview flag is enabled and a user is signed in, public
-/// addresses are batched (at most 20 per request, 2 batches in flight) to the
-/// preview endpoint; every non-ok answer, disabled/error response, local or
-/// credentialed address falls back to the direct RSS reader.
+/// Batch feed reader for pasted addresses and OPML imports. When a user is
+/// signed in, public addresses are batched (at most 20 per request, 2 batches
+/// in flight) to the preview endpoint; every non-ok answer, error response,
+/// local or credentialed address falls back to the direct RSS reader.
 @MainActor
 final class FeedPoolFetcher: PodcastFetchProviding {
 
-    nonisolated static let featureFlag = "feed_pool_preview"
     static let maxURLsPerPreviewBatch = 20
     static let maxConcurrentPreviewBatches = 2
 
@@ -151,14 +131,12 @@ final class FeedPoolFetcher: PodcastFetchProviding {
 
     let api: APIClient?
     let auth: AuthController?
-    let featureFlags: FeatureFlags
     let fallbackFetcher: any PodcastFetchProviding
     let nowEpochMilliseconds: @MainActor () -> Int64
 
     init(
         api: APIClient?,
         auth: AuthController?,
-        featureFlags: FeatureFlags = FeatureFlags(),
         fallbackFetcher: (any PodcastFetchProviding)? = nil,
         nowEpochMilliseconds: @escaping @MainActor () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
@@ -166,7 +144,6 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     ) {
         self.api = api
         self.auth = auth
-        self.featureFlags = featureFlags
         self.fallbackFetcher = fallbackFetcher ?? RSSFetcher(
             client: api?.client ?? HTTPClient(),
             userAgent: AppConfiguration.rssUserAgent
@@ -178,7 +155,6 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         self.init(
             api: context.api,
             auth: context.auth,
-            featureFlags: context.feedSync.featureFlags,
             fallbackFetcher: RSSFetcher(
                 client: context.api.client,
                 userAgent: AppConfiguration.rssUserAgent
@@ -193,7 +169,6 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         self.init(
             api: context.api,
             auth: context.auth,
-            featureFlags: context.feedSync.featureFlags,
             fallbackFetcher: fallbackFetcher
         )
     }
@@ -206,25 +181,8 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     }
 
     convenience init(
-        context: UIContext,
-        featureFlags: FeatureFlags,
-        fallbackFetcher: (any PodcastFetchProviding)? = nil
-    ) {
-        self.init(
-            api: context.api,
-            auth: context.auth,
-            featureFlags: featureFlags,
-            fallbackFetcher: fallbackFetcher ?? RSSFetcher(
-                client: context.api.client,
-                userAgent: AppConfiguration.rssUserAgent
-            )
-        )
-    }
-
-    convenience init(
         api: APIClient?,
         auth: AuthController?,
-        featureFlags: FeatureFlags = FeatureFlags(),
         fallback: any PodcastFetchProviding,
         nowEpochMilliseconds: @escaping @MainActor () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
@@ -233,7 +191,6 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         self.init(
             api: api,
             auth: auth,
-            featureFlags: featureFlags,
             fallbackFetcher: fallback,
             nowEpochMilliseconds: nowEpochMilliseconds
         )
@@ -242,14 +199,13 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     convenience init(
         api: APIClient?,
         auth: AuthController?,
-        featureFlags: FeatureFlags = FeatureFlags(),
         fetcher: any PodcastFetchProviding,
         nowEpochMilliseconds: @escaping @MainActor () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
         }
     ) {
         self.init(
-            api: api, auth: auth, featureFlags: featureFlags,
+            api: api, auth: auth,
             fallbackFetcher: fetcher, nowEpochMilliseconds: nowEpochMilliseconds
         )
     }
@@ -257,14 +213,13 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     convenience init(
         api: APIClient?,
         auth: AuthController?,
-        featureFlags: FeatureFlags = FeatureFlags(),
         rssFetcher: any PodcastFetchProviding,
         nowEpochMilliseconds: @escaping @MainActor () -> Int64 = {
             Int64((Date().timeIntervalSince1970 * 1_000).rounded())
         }
     ) {
         self.init(
-            api: api, auth: auth, featureFlags: featureFlags,
+            api: api, auth: auth,
             fallbackFetcher: rssFetcher, nowEpochMilliseconds: nowEpochMilliseconds
         )
     }
@@ -272,27 +227,17 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     convenience init(
         api: APIClient?,
         auth: AuthController?,
-        featureFlags: FeatureFlags = FeatureFlags(),
         fallbackFetcher: any PodcastFetchProviding,
         now: @escaping @MainActor () -> Date
     ) {
         self.init(
             api: api,
             auth: auth,
-            featureFlags: featureFlags,
             fallbackFetcher: fallbackFetcher,
             nowEpochMilliseconds: {
                 Int64((now().timeIntervalSince1970 * 1_000).rounded())
             }
         )
-    }
-
-    private var poolGateOpen: Bool {
-        guard let api, let auth, let uid = auth.currentUID, !uid.isEmpty else {
-            return false
-        }
-        _ = api
-        return featureFlags.isEnabled(Self.featureFlag)
     }
 
     private struct ChunkOutcome: Sendable {
@@ -309,7 +254,7 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         let pin = makeFeedPoolSessionPin(auth: auth)
         let matchesSession = makeFeedPoolSessionGuard(auth: auth, pin: pin)
 
-        guard poolGateOpen else {
+        guard api != nil, let auth, let uid = auth.currentUID, !uid.isEmpty else {
             let results = await fallbackFetcher.fetchPodcasts(
                 urls: urls,
                 onlyFirstEpisode: onlyFirstEpisode,
@@ -395,8 +340,7 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         }
         var results = Array<PodcastImportData?>(repeating: nil, count: urls.count)
 
-        if featureFlags.isEnabled(Self.featureFlag),
-           let api,
+        if let api,
            let uid = pin.uid,
            !uid.isEmpty {
             let eligible = urls.enumerated().filter {
@@ -423,8 +367,7 @@ final class FeedPoolFetcher: PodcastFetchProviding {
                     // requested URL. A reordered, duplicated or mismatched
                     // URL list is unsafe: discard the whole preview batch
                     // and use the direct reader below.
-                    if response.status == .ok,
-                       let answers = response.feeds,
+                    if let answers = response.feeds,
                        answers.count == previewURLs.count,
                        zip(answers, previewURLs).allSatisfy({ $0.url == $1 }) {
                         for (position, entry) in eligible.enumerated() {

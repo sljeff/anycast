@@ -116,30 +116,20 @@ nonisolated enum FeedSyncFixtures {
 
     static func okData(
         hasMore: Bool = false,
-        features: [String: Bool] = ["feed_pool_sync": true],
         feeds: [[String: Any]]
     ) -> Data {
         try! JSONSerialization.data(withJSONObject: [
             "status": "ok",
             "has_more": hasMore,
-            "features": features,
             "feeds": feeds,
-        ])
-    }
-
-    static func disabledData(features: [String: Bool] = ["feed_pool_sync": false]) -> Data {
-        try! JSONSerialization.data(withJSONObject: [
-            "status": "disabled",
-            "features": features,
         ])
     }
 
     static func okResponse(
         hasMore: Bool = false,
-        features: [String: Bool] = ["feed_pool_sync": true],
         feeds: [[String: Any]]
     ) -> FeedSyncClientTests.WireProtocol.Outcome {
-        .response(status: 200, body: okData(hasMore: hasMore, features: features, feeds: feeds))
+        .response(status: 200, body: okData(hasMore: hasMore, feeds: feeds))
     }
 
     static func rssOutcome() -> FeedSyncClientTests.WireProtocol.Outcome {
@@ -360,9 +350,6 @@ struct FeedSyncClientTests {
         let database: AppDatabase
         let directory: URL
         let auth: AuthController
-        let defaults: UserDefaults
-        let suiteName: String
-        let flags: FeatureFlags
         let clock: ManualClock
         let tokens: TokenRecorder
         let foreground: Locked<Bool>
@@ -403,10 +390,6 @@ struct FeedSyncClientTests {
         let authRequired = Locked(0)
         auth.onAuthRequired = { authRequired.update { $0 + 1 } }
 
-        let suiteName = "feed-sync-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        let flags = FeatureFlags(defaults: defaults)
         let clock = ManualClock(now: startDate)
         let tokens = TokenRecorder()
         let foregroundState = Locked(foreground)
@@ -427,7 +410,6 @@ struct FeedSyncClientTests {
                 client: HTTPClient(protocolClasses: [WireProtocol.self]),
                 userAgent: "test"
             ),
-            featureFlags: flags,
             appVersion: "2.0.0",
             now: { clock.now },
             foregroundProvider: { foregroundState.get() },
@@ -437,14 +419,12 @@ struct FeedSyncClientTests {
         )
         return Context(
             database: database, directory: directory, auth: auth,
-            defaults: defaults, suiteName: suiteName, flags: flags,
             clock: clock, tokens: tokens, foreground: foregroundState,
             client: client, authRequired: authRequired
         )
     }
 
     private func cleanup(_ context: Context) {
-        context.defaults.removePersistentDomain(forName: context.suiteName)
         try? context.database.queue.close()
         try? FileManager.default.removeItem(at: context.directory)
     }
@@ -467,15 +447,10 @@ struct FeedSyncClientTests {
 
     // MARK: - Request shape and empty subscriptions
 
-    @Test("Request shape matches the contract and clears cached flags across accounts")
-    func requestShapeAndFeatureFlags() async throws {
+    @Test("Request shape matches the contract")
+    func requestShapeMatchesContract() async throws {
         let a = "https://a.example/feed.xml"
         let b = "https://b.example/feed.xml"
-        let features = Locked<[[String: Bool]]>([
-            ["feed_pool_sync": true, "moments_v2": false],
-            ["feed_pool_sync": false, "new_flag": true],
-        ])
-        let featureCall = Locked(0)
         let context = try await makeContext(
             subscriptions: [
                 SubscriptionRow(
@@ -486,10 +461,8 @@ struct FeedSyncClientTests {
             seedSyncStates: false,
             handler: { record in
                 guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
-                let dict = features.get()[min(featureCall.get(), 1)]
-                featureCall.update { $0 + 1 }
                 let feeds = FeedSyncFixtures.requestFeedURLs(record).map(FeedSyncFixtures.unchanged)
-                return FeedSyncFixtures.okResponse(features: dict, feeds: feeds)
+                return FeedSyncFixtures.okResponse(feeds: feeds)
             }
         )
         defer { cleanup(context) }
@@ -500,8 +473,6 @@ struct FeedSyncClientTests {
         let outcome = await context.client.performSync()
         #expect(outcome.responseReceived)
         #expect(!outcome.usedDirectFetch)
-        #expect(context.flags.isEnabled("feed_pool_sync"))
-        #expect(!context.flags.isEnabled("moments_v2"))
         #expect(context.authRequired.get() == 0)
 
         let apiRecords = WireProtocol.apiRecords()
@@ -525,48 +496,30 @@ struct FeedSyncClientTests {
         #expect(feeds[1]["url"] as? String == b)
         #expect(feeds[1]["sync_cursor"] is NSNull)
         #expect(feeds[1]["since_pub_date_ms"] is NSNull)
-
-        // Second response replaces flags; sign-out and account switch clear.
-        _ = await context.client.performSync()
-        #expect(context.flags.isEnabled("new_flag"))
-        #expect(!context.flags.isEnabled("feed_pool_sync"))
-        context.auth.setCurrentUID(nil)
-        #expect(context.flags.all().isEmpty)
-        context.auth.setCurrentUID("uid-b")
-        #expect(context.flags.all().isEmpty)
     }
 
-    @Test("Signed-in empty subscription list still sends feeds: [] to fetch features")
-    func emptySubscriptionsStillFetchFeatures() async throws {
+    @Test("Signed-in empty subscription list makes no sync request")
+    func emptySubscriptionsMakeNoSyncRequest() async throws {
         let context = try await makeContext(
             subscriptions: [],
             seedSyncStates: false,
             handler: { record in
-                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
-                return FeedSyncFixtures.okResponse(
-                    features: ["feed_pool_sync": true], feeds: []
-                )
+                Issue.record("unexpected request for empty subscriptions: \(record.url.path)")
+                return .text(status: 500, "unexpected")
             }
         )
         defer { cleanup(context) }
 
         let outcome = await context.client.performSync()
-        #expect(outcome.responseReceived)
+        #expect(!outcome.responseReceived)
         #expect(!outcome.usedDirectFetch)
-        #expect(context.flags.isEnabled("feed_pool_sync"))
-        #expect(WireProtocol.apiRecords().count == 1)
-        let request = try #require(WireProtocol.apiRecords().first)
-        let object = try #require(
-            JSONSerialization.jsonObject(with: request.body) as? [String: Any]
-        )
-        #expect((object["feeds"] as? [[String: Any]])?.isEmpty == true)
-
-        _ = await context.client.performSync()
-        #expect(WireProtocol.apiRecords().count == 2, "each signed-in round fetches flags")
+        #expect(WireProtocol.apiRecords().isEmpty)
+        #expect(WireProtocol.rssRecords().isEmpty)
 
         context.auth.setCurrentUID(nil)
-        _ = await context.client.performSync()
-        #expect(WireProtocol.apiRecords().count == 2, "signed out makes no sync request")
+        let signedOut = await context.client.performSync()
+        #expect(!signedOut.responseReceived)
+        #expect(WireProtocol.apiRecords().isEmpty, "signed out makes no sync request")
     }
 
     @Test("Local libraries over 500 feeds are sliced into sequential requests")
@@ -1202,39 +1155,7 @@ struct FeedSyncClientTests {
         #expect(storedSub?.lastUpdated == highLastUpdated)
     }
 
-    // MARK: - Disabled, 401, 409, 429, decode, DB write failure
-
-    @Test("disabled falls back to direct for all sources without a dedicated cooldown")
-    func disabledFallsBackDirectWithoutCooldown() async throws {
-        let a = "https://disabled.example/feed.xml"
-        let apiCalls = Locked(0)
-        let context = try await makeContext(
-            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
-            handler: { record in
-                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
-                let count = apiCalls.get() + 1
-                apiCalls.set(count)
-                if count == 1 {
-                    return .response(status: 200, body: FeedSyncFixtures.disabledData())
-                }
-                return FeedSyncFixtures.okResponse(feeds: [FeedSyncFixtures.unchanged(a)])
-            }
-        )
-        defer { cleanup(context) }
-        let first = await context.client.performSync()
-        #expect(first.responseReceived)
-        #expect(first.usedDirectFetch)
-        #expect(!context.flags.isEnabled("feed_pool_sync"))
-        #expect(WireProtocol.rssRecords().count == 1)
-        #expect(try await cursor(context, a) == nil)
-        #expect(try await context.database.feedRepository().count() == 1)
-
-        let second = await context.client.performSync()
-        #expect(second.responseReceived)
-        #expect(!second.usedDirectFetch)
-        #expect(WireProtocol.apiRecords().count == 2, "disabled has no cooldown table")
-        #expect(WireProtocol.rssRecords().count == 1)
-    }
+    // MARK: - 401, 409, 429, decode, DB write failure
 
     @Test("Second 401 never triggers direct fetch, even across repeated rounds")
     func second401NeverDirectFetches() async throws {
@@ -1301,7 +1222,7 @@ struct FeedSyncClientTests {
                 { record in
                     guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
                     let data = Data("""
-                        {"status":"ok","has_more":false,"features":{"feed_pool_sync":true},
+                        {"status":"ok","has_more":false,
                          "feeds":[{"url":"\(a)","status":"updated","feed_id":"f",
                           "identity_mode":"guid",
                           "channel":{"title":"S","description":"D","image_url":"","link":"",
@@ -1322,7 +1243,6 @@ struct FeedSyncClientTests {
             let outcome = await context.client.performSync()
             #expect(!outcome.usedDirectFetch, "\(label)")
             #expect(outcome.responseReceived == expectedResponse, "\(label)")
-            #expect(context.flags.all().isEmpty, "\(label): flags not updated")
             #expect(try await cursor(context, a) == "cursor-old", "\(label): cursor preserved")
             #expect(try await context.database.feedRepository().count() == 0, "\(label)")
             #expect(WireProtocol.rssRecords().isEmpty, "\(label)")
@@ -1402,7 +1322,6 @@ struct FeedSyncClientTests {
         #expect(third.responseReceived)
         #expect(!third.usedDirectFetch)
         #expect(WireProtocol.apiRecords().count == 2)
-        #expect(context.flags.isEnabled("feed_pool_sync"))
         #expect(WireProtocol.rssRecords().isEmpty)
     }
 
@@ -1549,7 +1468,7 @@ struct FeedSyncClientTests {
         #expect(try await cursor(context, a) == nil)
     }
 
-    @Test("Account switch during identity read prevents flags, merges and cursors from applying")
+    @Test("Account switch during identity read prevents merges and cursors from applying")
     func authSwitchDuringIdentityReadAbortsWrites() async throws {
         let feedURL = "https://switch-identity.example/feed.xml"
         let context = try await makeContext(
@@ -1580,7 +1499,6 @@ struct FeedSyncClientTests {
         #expect(!outcome.usedDirectFetch)
         #expect(try await context.database.feedRepository().count() == 0)
         #expect(try await context.database.feedSyncStateRepository().listAll().isEmpty)
-        #expect(context.flags.all().isEmpty)
         #expect(WireProtocol.apiRecords().count == 1)
         #expect(WireProtocol.rssRecords().isEmpty)
     }
@@ -2052,48 +1970,6 @@ struct FeedSyncClientTests {
         }
     }
 
-    @Test("Disabled after a pending page never direct-fetches the pending source nor schedules recheck")
-    func disabledAfterPendingExcludesPendingFromDirect() async throws {
-        let p = "https://pending-disabled-p.example/feed.xml"
-        let q = "https://pending-disabled-q.example/feed.xml"
-        let apiCalls = Locked(0)
-        let context = try await makeContext(
-            subscriptions: [
-                SubscriptionRow(rssFeedUrl: p, title: "P"),
-                SubscriptionRow(rssFeedUrl: q, title: "Q"),
-            ],
-            handler: { record in
-                if record.isFeedSyncAPI {
-                    let count = apiCalls.get() + 1
-                    apiCalls.set(count)
-                    if count == 1 {
-                        return FeedSyncFixtures.okResponse(hasMore: true, feeds: [
-                            FeedSyncFixtures.pending(p),
-                            FeedSyncFixtures.deferred(q, reason: "page_budget"),
-                        ])
-                    }
-                    return .response(status: 200, body: FeedSyncFixtures.disabledData())
-                }
-                return FeedSyncFixtures.rssOutcome()
-            }
-        )
-        defer { cleanup(context) }
-        let delays = Locked<[TimeInterval]>([])
-        context.client.pendingRecheckSleep = { delay in
-            delays.update { $0 + [delay] }
-        }
-        let outcome = await context.client.performSync()
-        try await Task.sleep(for: .milliseconds(60))
-        #expect(outcome.responseReceived)
-        #expect(outcome.usedDirectFetch)
-        #expect(WireProtocol.apiRecords().count == 2)
-        #expect(Set(WireProtocol.rssRecords().map(\.url.absoluteString)) == [q],
-                "pending source must never be direct-fetched")
-        #expect(delays.get().isEmpty)
-        #expect(try await cursor(context, p) == "cursor-old")
-        #expect(try await cursor(context, q) == nil)
-    }
-
     @Test("Pending recheck transport failures do not count toward the main breaker")
     func pendingRecheckFailureDoesNotOpenBreaker() async throws {
         let a = "https://pending-failure.example/feed.xml"
@@ -2165,56 +2041,6 @@ struct FeedSyncClientTests {
         _ = await context.client.performSync()
         #expect(calls.get() == 2)
         #expect(WireProtocol.rssRecords().isEmpty)
-    }
-
-    @Test("Pending short recheck receiving disabled only updates flags and never direct-fetches the library")
-    func pendingRecheckDisabledDoesNotFallback() async throws {
-        let a = "https://pending-disabled-recheck-a.example/feed.xml"
-        let b = "https://pending-disabled-recheck-b.example/feed.xml"
-        let calls = Locked(0)
-        let context = try await makeContext(
-            subscriptions: [
-                SubscriptionRow(rssFeedUrl: a, title: "A"),
-                SubscriptionRow(rssFeedUrl: b, title: "B"),
-            ],
-            handler: { record in
-                if record.isFeedSyncAPI {
-                    let count = calls.get() + 1
-                    calls.set(count)
-                    if count == 1 {
-                        return FeedSyncFixtures.okResponse(feeds: [
-                            FeedSyncFixtures.pending(a),
-                            FeedSyncFixtures.unchanged(b),
-                        ])
-                    }
-                    return .response(
-                        status: 200,
-                        body: FeedSyncFixtures.disabledData(features: [
-                            "feed_pool_sync": false, "pending_flag": true,
-                        ])
-                    )
-                }
-                return FeedSyncFixtures.rssOutcome()
-            }
-        )
-        defer { cleanup(context) }
-        let delays = Locked<[TimeInterval]>([])
-        context.client.pendingRecheckSleep = { delay in
-            delays.update { $0 + [delay] }
-        }
-        let first = await context.client.performSync()
-        #expect(first.responseReceived)
-        #expect(!first.usedDirectFetch)
-        try await waitUntil { calls.get() >= 2 }
-        try await Task.sleep(for: .milliseconds(80))
-        #expect(calls.get() == 2)
-        #expect(delays.get() == [2])
-        #expect(WireProtocol.rssRecords().isEmpty, "pending disabled must not direct-fetch any source")
-        #expect(context.flags.isEnabled("pending_flag"))
-        #expect(!context.flags.isEnabled("feed_pool_sync"))
-        #expect(try await cursor(context, a) == "cursor-old")
-        #expect(try await cursor(context, b) == "cursor-old")
-        #expect(try await context.database.feedRepository().count() == 0)
     }
 
     @Test("Huge Retry-After values clamp safely without overflow or direct fallback")
