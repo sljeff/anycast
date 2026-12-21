@@ -91,6 +91,103 @@ struct ScrollEdgeChromeTests {
         #expect(tight.frame.maxY == chrome2.frame.maxY + 8)
     }
 
+    @Test("restingGap shorter than fadeLength keeps the solid band opaque through the chrome")
+    func shortRestingGapKeepsChromeOpaque() throws {
+        let (host, scrollView, chrome) = makeHost()
+        let gap: CGFloat = 8
+        #expect(gap < ScrollEdgeFade.fadeLength)
+        let fade = ScrollEdgeChrome.attach(
+            chrome: chrome, to: scrollView, edge: .top, in: host, restingGap: gap
+        )
+        host.layoutIfNeeded()
+        let gradient = try #require(fade.layer.sublayers?.first as? CAGradientLayer)
+        let locations = try #require(gradient.locations)
+        let solidStop = try #require(locations.first?.doubleValue)
+        let expectedSolidStop = 1 - gap / fade.frame.height
+        #expect(abs(CGFloat(solidStop) - expectedSolidStop) < 0.001)
+        let solidStopY = fade.frame.minY + CGFloat(solidStop) * fade.frame.height
+        #expect(abs(solidStopY - chrome.frame.maxY) <= 0.5)
+        #expect(abs(fade.frame.maxY - (chrome.frame.maxY + gap)) <= 0.5)
+        #expect(abs(fade.frame.maxY - solidStopY - gap) <= 0.5)
+        #expect(locations.last?.doubleValue == 1.0)
+    }
+
+    @Test("attachTopBand pins the band to the anchor and ramps only across the resting gap")
+    func topBandShortRestingGapKeepsAnchorOpaque() throws {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let scrollView = UIScrollView(frame: host.bounds)
+        scrollView.contentInsetAdjustmentBehavior = .never
+        host.addSubview(scrollView)
+        let anchor = UIView()
+        anchor.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(anchor)
+        NSLayoutConstraint.activate([
+            anchor.topAnchor.constraint(equalTo: host.topAnchor, constant: 44),
+            anchor.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            anchor.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            anchor.heightAnchor.constraint(equalToConstant: 20),
+        ])
+        let gap: CGFloat = 8
+        #expect(gap < ScrollEdgeFade.fadeLength)
+        let band = ScrollEdgeChrome.attachTopBand(
+            to: scrollView, in: host, below: anchor.bottomAnchor, restingGap: gap
+        )
+        host.layoutIfNeeded()
+        let anchorY = anchor.frame.maxY
+        #expect(abs(band.frame.maxY - anchorY) <= 0.5)
+        let fade = try #require(host.subviews.compactMap { $0 as? ScrollEdgeFade }.first)
+        let gradient = try #require(fade.layer.sublayers?.first as? CAGradientLayer)
+        let locations = try #require(gradient.locations)
+        let solidStop = try #require(locations.first?.doubleValue)
+        let expectedSolidStop = 1 - gap / fade.frame.height
+        #expect(abs(CGFloat(solidStop) - expectedSolidStop) < 0.001)
+        let solidStopY = fade.frame.minY + CGFloat(solidStop) * fade.frame.height
+        #expect(abs(solidStopY - anchorY) <= 0.5)
+        #expect(abs(fade.frame.maxY - (anchorY + gap)) <= 0.5)
+        #expect(abs(fade.frame.maxY - solidStopY - gap) <= 0.5)
+        #expect(locations.last?.doubleValue == 1.0)
+    }
+
+    @Test("decorative edge strips keep their internal ramp with zero extension")
+    func decorativeStripsKeepInternalRamp() throws {
+        let gap: CGFloat = 0
+        // Bottom strip: clear-to-opaque ramp lives inside the strip.
+        let (host, scrollView, _) = makeHost()
+        let bottomStrip = ScrollEdgeChrome.attachBottomEdge(to: scrollView, in: host)
+        host.layoutIfNeeded()
+        let bottomFade = try #require(host.subviews.compactMap { $0 as? ScrollEdgeFade }.first)
+        #expect(abs(bottomFade.frame.maxY - bottomStrip.frame.maxY) <= 0.5)
+        #expect(abs(bottomFade.frame.minY - bottomStrip.frame.minY) <= 0.5)
+        let bottomGradient = try #require(bottomFade.layer.sublayers?.first as? CAGradientLayer)
+        let bottomLocations = try #require(bottomGradient.locations?.map(\.doubleValue))
+        let bottomFraction = min(ScrollEdgeFade.fadeLength, bottomFade.frame.height)
+            / bottomFade.frame.height
+        #expect(bottomLocations.count == 2)
+        #expect(abs(bottomLocations[0] - 0) < 0.001)
+        #expect(abs(bottomLocations[1] - bottomFraction) < 0.001)
+
+        // Top strip at restingGap 0: opaque-to-clear ramp lives inside it.
+        let topHost = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let topScroll = UIScrollView(frame: topHost.bounds)
+        topScroll.contentInsetAdjustmentBehavior = .never
+        topHost.addSubview(topScroll)
+        let stripHeight: CGFloat = 60
+        let topStrip = ScrollEdgeChrome.attachTopEdge(
+            to: topScroll, in: topHost, height: stripHeight, restingGap: gap
+        )
+        topHost.layoutIfNeeded()
+        let topFade = try #require(topHost.subviews.compactMap { $0 as? ScrollEdgeFade }.first)
+        #expect(abs(topStrip.frame.height - stripHeight) <= 0.5)
+        #expect(abs(topFade.frame.maxY - topStrip.frame.maxY) <= 0.5)
+        let topGradient = try #require(topFade.layer.sublayers?.first as? CAGradientLayer)
+        let topLocations = try #require(topGradient.locations?.map(\.doubleValue))
+        let topFraction = min(ScrollEdgeFade.fadeLength, topFade.frame.height)
+            / topFade.frame.height
+        #expect(topLocations.count == 2)
+        #expect(abs(topLocations[0] - (1 - topFraction)) < 0.001)
+        #expect(abs(topLocations[1] - 1) < 0.001)
+    }
+
     @Test("bottom edge strip hugs the host bottom and is touch transparent")
     func bottomEdgeStrip() {
         let (host, scrollView, _) = makeHost()

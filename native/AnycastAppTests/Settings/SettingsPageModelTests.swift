@@ -145,15 +145,32 @@ struct SettingsPageModelTests {
         #expect(names.firstIndex(of: "Ägypten")! < names.firstIndex(of: "Argentinien")!)
     }
 
-    @Test("Country name lookup: exact code, case-insensitive, first-entry fallback")
+    @Test("Country name lookup: canonical code, case-insensitive, United States fallback")
     func countryNameLookup() {
         let english = Locale(identifier: "en_US")
         #expect(SettingsPageModel.countryName(forCode: "US", locale: english) == "United States")
         #expect(SettingsPageModel.countryName(forCode: "jp", locale: english) == "Japan")
         #expect(SettingsPageModel.countryName(forCode: "JP", locale: Locale(identifier: "ja_JP")) == "日本")
-        // An unknown code falls back to the first entry of the sorted list.
-        #expect(SettingsPageModel.countryName(forCode: "XX", locale: english)
-            == SettingsPageModel.sortedCountries(locale: english)[0].name)
+        // Unknown, script, unsupported-region, and empty codes normalize to US.
+        for invalid in ["XX", "Hant", "Hans", "TW", ""] {
+            #expect(SettingsPageModel.countryName(forCode: invalid, locale: english)
+                == "United States", "\(invalid)")
+        }
+        #expect(SettingsPageModel.countryName(forCode: "Hant", locale: Locale(identifier: "de_DE"))
+            == SettingsPageModel.countryName(forCode: "US", locale: Locale(identifier: "de_DE")))
+    }
+
+    @Test("Discovery country code canonicalizes to the supported whitelist")
+    func discoveryCountryCode() {
+        #expect(SettingsCodec.discoveryCountryCode(for: nil) == "US")
+        #expect(SettingsCodec.discoveryCountryCode(for: "") == "US")
+        #expect(SettingsCodec.discoveryCountryCode(for: "   ") == "US")
+        #expect(SettingsCodec.discoveryCountryCode(for: " us ") == "US")
+        #expect(SettingsCodec.discoveryCountryCode(for: "jp") == "JP")
+        #expect(SettingsCodec.discoveryCountryCode(for: "GB") == "GB")
+        for invalid in ["Hant", "Hans", "TW", "HK", "MO", "USA", "ZZ"] {
+            #expect(SettingsCodec.discoveryCountryCode(for: invalid) == "US", "\(invalid)")
+        }
     }
 
     @Test("Export and cache rows: values and copy")

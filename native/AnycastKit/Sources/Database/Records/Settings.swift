@@ -56,6 +56,7 @@ public struct AppSettings: Sendable, Equatable {
     /// Fresh-install defaults (must equal the creator's INSERT, G9).
     public static func defaults(localeIdentifier: String) -> AppSettings {
         let (language, country) = Schema.localeComponents(fromLocaleIdentifier: localeIdentifier)
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         return AppSettings(row: SettingsRow(
             id: 1,
             darkMode: 0,
@@ -63,7 +64,7 @@ public struct AppSettings: Sendable, Equatable {
             skipSilence: 0,
             autoSleepTimer: "0,0,0",
             maxCacheCount: 10,
-            countryCode: country,
+            countryCode: canonicalCountry,
             targetLanguage: language,
             autoRefreshInterval: 300,
             maxFeedEpisodes: 100,

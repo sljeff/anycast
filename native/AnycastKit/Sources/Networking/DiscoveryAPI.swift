@@ -297,8 +297,9 @@ extension APIClient {
         categoryID: String,
         country: String
     ) async throws -> [SubscriptionRow] {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         let url = try queryURL(path: "api/top-channels", query: [
-            ("category_id", categoryID), ("country", country),
+            ("category_id", categoryID), ("country", canonicalCountry),
         ])
         let response = try await client.sendOnce(HTTPClient.Request(url: url))
         guard response.status == 200 else {
@@ -358,9 +359,10 @@ extension APIClient {
             url: v2Host.appendingPathComponent("api/v2/discovery/charts"),
             resolvingAgainstBaseURL: false
         ) else { throw APIError.invalidRequestURL }
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         var query = [
             URLQueryItem(name: "category_id", value: String(categoryID)),
-            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "country", value: canonicalCountry),
         ]
         if let cursor {
             query.append(URLQueryItem(name: "cursor", value: cursor))
@@ -1059,9 +1061,10 @@ extension APIClient {
         country: String,
         cursor: String? = nil
     ) async throws -> DiscoverySearchPodcastsResponse {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         var items = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "country", value: canonicalCountry),
         ]
         if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try await discoverySearchGET(
@@ -1077,9 +1080,10 @@ extension APIClient {
         country: String,
         cursor: String? = nil
     ) async throws -> DiscoverySearchEpisodesResponse {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         var items = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "country", value: canonicalCountry),
         ]
         if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try await discoverySearchGET(
@@ -1096,13 +1100,14 @@ extension APIClient {
         author: String,
         country: String
     ) async throws -> DiscoveryAlternativesResponse {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
         let response: DiscoveryAlternativesResponse = try await discoverySearchGET(
             path: "api/v2/discovery/podcasts/alternatives",
             query: [
                 URLQueryItem(name: "feed_url", value: feedURL),
                 URLQueryItem(name: "title", value: title),
                 URLQueryItem(name: "author", value: author),
-                URLQueryItem(name: "country", value: country),
+                URLQueryItem(name: "country", value: canonicalCountry),
             ],
             timeout: 10,
             as: DiscoveryAlternativesResponse.self
@@ -1125,7 +1130,9 @@ extension APIClient {
         let body: Data
         do {
             body = try JSONEncoder().encode(
-                DiscoveryResolveRequestBody(url: url, country: country)
+                DiscoveryResolveRequestBody(
+                    url: url, country: SettingsCodec.discoveryCountryCode(for: country)
+                )
             )
         } catch {
             throw APIError.invalidRequestURL

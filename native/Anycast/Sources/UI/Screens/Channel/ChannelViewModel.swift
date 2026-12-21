@@ -366,7 +366,10 @@ final class ChannelViewModel {
         self.auth = auth
         self.contextID = contextID
         self.nowEpochMilliseconds = nowEpochMilliseconds
-        self.countryProvider = countryProvider ?? { "US" }
+        let rawCountryProvider = countryProvider ?? { "US" }
+        self.countryProvider = {
+            SettingsCodec.discoveryCountryCode(for: rawCountryProvider())
+        }
     }
 
     convenience init(

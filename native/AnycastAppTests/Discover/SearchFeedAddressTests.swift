@@ -331,6 +331,49 @@ struct SearchFeedAddressTests {
         #expect(data.feedEpisodes.isEmpty)
     }
 
+    @Test("Resolve and Apple Lookup receive canonical supported country codes")
+    func canonicalCountryProvider() async {
+        let feedURL = "https://lookup.example/canonical.xml"
+        for invalidCountry in ["Hant", "TW", ""] {
+            let resolveCalls = AddressLocked<[(String, String)]>([])
+            let lookupCalls = AddressLocked<[(Int64, String)]>([])
+            let page = SearchFeedAddressViewController(
+                context: nil,
+                fetch: { url in
+                    PodcastImportData(
+                        subscription: SubscriptionRow(
+                            rssFeedUrl: url, title: "Canonical Show", description: "d"
+                        ),
+                        feedEpisodes: []
+                    )
+                },
+                followed: { [] },
+                subscribe: { _ in true },
+                resolve: { url, country in
+                    resolveCalls.withLock { $0.append((url, country)) }
+                    return Self.resolveStatus("failed")
+                },
+                appleLookup: { id, country in
+                    lookupCalls.withLock { $0.append((id, country)) }
+                    return DiscoveryAppleLookupPodcast(
+                        appleId: id, feedUrl: feedURL, title: "Canonical Show",
+                        description: "", imageUrl: "", link: "", author: ""
+                    )
+                },
+                countryProvider: { invalidCountry }
+            )
+            page.loadViewIfNeeded()
+            page.load(address: "https://podcasts.apple.com/us/podcast/show/id555")
+            await settle(page)
+            #expect(resolveCalls.current.first?.1 == "US", "\(invalidCountry)")
+            #expect(lookupCalls.current.first?.1 == "US", "\(invalidCountry)")
+            guard case .loaded = page.phase else {
+                Issue.record("expected loaded phase for \(invalidCountry)")
+                continue
+            }
+        }
+    }
+
     @Test("Apple links fall back to device Lookup only when resolve did not answer ok or not_a_feed")
     func appleLookupFallback() async {
         let lookupCalls = AddressLocked<[(Int64, String)]>([])

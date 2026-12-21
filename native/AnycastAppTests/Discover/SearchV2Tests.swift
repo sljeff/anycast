@@ -176,6 +176,60 @@ struct SearchV2Tests {
         #expect(emptyImport.subscription.description == "")
     }
 
+    @Test("Search, alternatives, resolve, and Apple Lookup canonicalize unsupported country codes")
+    func countryCanonicalization() async throws {
+        FeedPoolWire.reset { record in
+            switch record.path {
+            case "/api/v2/discovery/search/podcasts":
+                return .response(body: Self.jsonData([
+                    "status": "ok", "channels": [], "next_cursor": NSNull(),
+                ]))
+            case "/api/v2/discovery/search/episodes":
+                return .response(body: Self.jsonData([
+                    "status": "ok", "episodes": [], "next_cursor": NSNull(),
+                ]))
+            case "/api/v2/discovery/podcasts/alternatives":
+                return .response(body: Self.jsonData([
+                    "status": "ok", "channels": [], "next_cursor": NSNull(),
+                ]))
+            case "/api/v2/discovery/resolve":
+                return .response(body: Self.jsonData(Self.apiResolveRecord(description: "d")))
+            case "/lookup":
+                return .response(body: Self.jsonData([
+                    "resultCount": 0, "results": [],
+                ]))
+            default:
+                return .text(500, "unexpected")
+            }
+        }
+        let api = APIClient(
+            client: HTTPClient(protocolClasses: [FeedPoolWire.self]),
+            tokenProvider: { () async throws -> String? in nil }
+        )
+        _ = try await api.discoverySearchPodcastsV2(query: "q", country: "Hant")
+        _ = try await api.discoverySearchEpisodesV2(query: "q", country: "TW")
+        _ = try await api.discoveryAlternativesV2(
+            feedURL: "https://feeds.example/one.xml", title: "Show", author: "Author", country: "HK"
+        )
+        _ = try await api.discoveryResolveV2(
+            url: "https://podcasts.apple.com/us/podcast/id123", country: ""
+        )
+        let lookup = DiscoveryAppleLookupClient(
+            client: HTTPClient(protocolClasses: [FeedPoolWire.self])
+        )
+        _ = try await lookup.lookupPodcast(appleID: 42, country: "TW")
+        let records = FeedPoolWire.records()
+        #expect(records.count == 5)
+        for record in records {
+            if let queryCountry = record.queryItems.first(where: { $0.name == "country" })?.value {
+                #expect(queryCountry == "US", "unexpected country for \(record.path)")
+            } else {
+                let body = try JSONSerialization.jsonObject(with: record.body) as? [String: String]
+                #expect(body?["country"] == "US", "unexpected country for \(record.path)")
+            }
+        }
+    }
+
     @Test("Strict decoders reject malformed search pages, alternative cursors, and resolve payloads")
     func strictDecoding() async throws {
         func decodeChannels(_ object: [String: Any]) throws -> DiscoverySearchPodcastsResponse {
@@ -1161,6 +1215,42 @@ struct SearchV2Tests {
         await gate.open()
     }
 
+    @Test("SearchPageViewModel canonicalizes invalid initial and changed country codes")
+    func invalidCountryCanonicalization() async {
+        let calls = SearchV2Locked<[SearchV2Call]>([])
+        let model = SearchPageViewModel(
+            searchText: "show", country: "Hant",
+            channelsV2: { query, country, cursor in
+                calls.withLock {
+                    $0.append(SearchV2Call(query: query, country: country, cursor: cursor))
+                }
+                return SearchChannelsPage(
+                    rows: [Self.channel(1, title: "US Show")], nextCursor: nil
+                )
+            },
+            channelsV1: { _ in [] },
+            episodesV2: { _, _, _ in
+                SearchEpisodesPage(items: [], nextCursor: nil)
+            },
+            episodesV1: { _ in [] }
+        )
+        #expect(model.country == "US")
+        model.activate(tab: 0)
+        await Self.waitUntil { calls.current.count == 1 }
+        #expect(calls.current.first?.country == "US")
+
+        model.countryDidChange(to: "Hant")
+        model.countryDidChange(to: "TW")
+        model.countryDidChange(to: "")
+        #expect(model.country == "US")
+        #expect(calls.current.count == 1)
+
+        model.countryDidChange(to: " gb ")
+        #expect(model.country == "GB")
+        await Self.waitUntil { calls.current.count == 2 }
+        #expect(calls.current.last?.country == "GB")
+    }
+
     @Test("Strict page validation rejects malformed pages before applying or appending")
     func modelValidatesInjectedPages() async {
         let v1Calls = SearchV2Locked(0)
@@ -1346,7 +1436,7 @@ struct SearchV2Tests {
         let huge = try? await client.lookupPodcast(appleID: Int64.max, country: "US")
         #expect(huge == nil)
 
-        // Invalid inputs never issue a request.
+        // Invalid ids never issue a request; unsupported countries fall back to US.
         let countBefore = FeedPoolWire.records().count
         do {
             _ = try await client.lookupPodcast(appleID: 0, country: "US")
@@ -1354,13 +1444,16 @@ struct SearchV2Tests {
         } catch let error as DiscoveryAppleLookupError {
             #expect(error == .invalidRequest)
         }
-        do {
-            _ = try await client.lookupPodcast(appleID: 42, country: "USA")
-            Issue.record("invalid country must throw")
-        } catch let error as DiscoveryAppleLookupError {
-            #expect(error == .invalidRequest)
-        }
         #expect(FeedPoolWire.records().count == countBefore)
+        for invalidCountry in ["USA", "Hant", "TW", ""] {
+            let fallback = try #require(
+                await client.lookupPodcast(appleID: 42, country: invalidCountry)
+            )
+            #expect(fallback.appleId == 42)
+            let fallbackRecord = try #require(FeedPoolWire.records().last)
+            #expect(fallbackRecord.queryItems.map(\.value) == ["42", "US", "podcast"])
+        }
+        #expect(FeedPoolWire.records().count == countBefore + 4)
 
         // HTTP and malformed responses surface typed errors.
         FeedPoolWire.resetHandler { _ in .text(503, "down") }

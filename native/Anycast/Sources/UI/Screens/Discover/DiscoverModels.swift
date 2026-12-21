@@ -129,7 +129,8 @@ nonisolated struct DiscoverChannelCache: Sendable {
         categoryID: String, country: String, source: DiscoverCategorySource
     ) -> URL {
         let sourceKey = source == .v2 ? "v2" : "v1"
-        let safe = "\(sourceKey)_\(categoryID)_\(country)".map {
+        let canonicalCountry = SettingsCodec.discoveryCountryCode(for: country)
+        let safe = "\(sourceKey)_\(categoryID)_\(canonicalCountry)".map {
             $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" ? $0 : "_"
         }
         return directory.appendingPathComponent(String(safe) + ".json")
@@ -381,6 +382,7 @@ final class DiscoverCategoryPageModel {
     /// Country/manual reload: reset the cursor and generation, drop late
     /// responses, and start from the category's preferred source.
     func load(country: String) {
+        let country = SettingsCodec.discoveryCountryCode(for: country)
         hasLoaded = true
         let previousCountry = lastCountry
         let previousSource = source
@@ -780,7 +782,9 @@ final class DiscoverViewModel {
         )
     }
 
-    var currentCountry: String { countryProvider() }
+    var currentCountry: String {
+        SettingsCodec.discoveryCountryCode(for: countryProvider())
+    }
 
     /// V2 categories first, without requiring sign-in; a missing, malformed
     /// or failed V2 answer falls back to the whole V1 category list.
@@ -1141,7 +1145,7 @@ final class SearchPageViewModel {
         episodesV1: @escaping @Sendable (String) async throws -> [APIClient.EpisodeWithChannel]
     ) {
         self.searchText = searchText
-        self.country = country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.country = SettingsCodec.discoveryCountryCode(for: country)
         self.channelsV2 = channelsV2
         self.channelsV1 = channelsV1
         self.episodesV2 = episodesV2
@@ -1237,8 +1241,8 @@ final class SearchPageViewModel {
     /// Country change resets both tabs' cursors and generations. Tabs that
     /// already started refetch under the new country; unstarted tabs wait.
     func countryDidChange(to newCountry: String) {
-        let normalized = newCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !normalized.isEmpty, normalized != country else { return }
+        let normalized = SettingsCodec.discoveryCountryCode(for: newCountry)
+        guard normalized != country else { return }
         country = normalized
         guard channelsV2 != nil || episodesV2 != nil else { return }
         let reloadChannels = channelsStarted

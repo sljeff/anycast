@@ -36,7 +36,11 @@ struct PlayerPageAlignmentTests {
 
         let share = try #require(Host.firstView(in: page.view) { $0.accessibilityLabel == "Share episode" })
         let shareFrame = page.view.convert(share.bounds, from: share)
-        #expect(shareFrame.width >= 44 && shareFrame.height >= 44, "share hit target \(shareFrame.size)")
+        // Auto Layout may solve a required 44 pt constant one ULP below 44.
+        #expect(
+            shareFrame.width >= 44 - 0.001 && shareFrame.height >= 44 - 0.001,
+            "share hit target \(shareFrame.size)"
+        )
         #expect(shareFrame.minX >= channelFrame.maxX, "title text must end before the share button")
         let ink = try #require(Host.inkRect(of: share))
         let inkInPage = ink.offsetBy(dx: shareFrame.minX, dy: shareFrame.minY)

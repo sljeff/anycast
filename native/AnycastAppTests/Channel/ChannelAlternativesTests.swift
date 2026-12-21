@@ -539,6 +539,29 @@ struct ChannelAlternativesTests {
         }
     }
 
+    @Test("Alternatives canonicalize unsupported country provider values")
+    func alternativesCanonicalCountryProvider() async throws {
+        let harness = try await makeHarness()
+        defer { cleanup(harness) }
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/discovery/podcasts/alternatives" {
+                return .response(body: Self.alternativesBody(channels: [
+                    Self.channelJSON(
+                        feedURL: "https://alt.example/canonical.xml",
+                        title: "Canonical Alt", author: "Canonical Author"
+                    ),
+                ]))
+            }
+            if record.path == "/show.xml" { return .text(404, "missing") }
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness, country: "Hant")
+        await model.prepare()
+        await Self.waitUntil { !Self.alternativesRecords().isEmpty }
+        let record = try #require(Self.alternativesRecords().first)
+        #expect(record.queryItems.first { $0.name == "country" }?.value == "US")
+    }
+
     @Test("Production session store passes the live country and Retry after a country switch uses it")
     func productionSessionStoreDynamicCountry() async throws {
         let box = try await FeedPoolTestSupport.makeContext(signedIn: false)

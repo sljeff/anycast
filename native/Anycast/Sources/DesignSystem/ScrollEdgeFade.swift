@@ -15,11 +15,17 @@ final class ScrollEdgeFade: UIView {
 
     private let edge: Edge
     private let color: UIColor
+    private let rampLength: CGFloat
     private let gradient = CAGradientLayer()
 
-    init(edge: Edge, color: UIColor = Theme.background) {
+    init(
+        edge: Edge,
+        color: UIColor = Theme.background,
+        rampLength: CGFloat = ScrollEdgeFade.fadeLength
+    ) {
         self.edge = edge
         self.color = color
+        self.rampLength = max(0, rampLength)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isUserInteractionEnabled = false
@@ -42,10 +48,16 @@ final class ScrollEdgeFade: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         gradient.frame = bounds
-        // The ramp spans exactly `fadeLength` at the inner edge; a view no
-        // taller than that is a pure gradient.
+        // The opaque band covers the full chrome footprint; the ramp spans
+        // exactly `rampLength` past the inner edge. A view no taller than the
+        // ramp is a pure gradient.
         let height = bounds.height
-        let fraction = height > Self.fadeLength ? Self.fadeLength / height : 1
+        let fraction: CGFloat
+        if height <= 0 {
+            fraction = 0
+        } else {
+            fraction = min(rampLength, height) / height
+        }
         switch edge {
         case .top:
             // Opaque from the top down to the ramp, clear at the bottom.
@@ -118,7 +130,8 @@ enum ScrollEdgeChrome {
         in host: UIView,
         fadeColor: UIColor = Theme.background,
         restingGap: CGFloat = ScrollEdgeFade.fadeLength,
-        reach: NSLayoutYAxisAnchor? = nil
+        reach: NSLayoutYAxisAnchor? = nil,
+        rampLength: CGFloat? = nil
     ) -> ScrollEdgeFade {
         precondition(edge == .top || edge == .bottom, "ScrollEdgeChrome supports .top and .bottom")
         // Siblings stack scroll view < fade < chrome; with the scroll view
@@ -135,7 +148,9 @@ enum ScrollEdgeChrome {
         }
         let isTop = edge == .top
         let ramp = min(max(restingGap, 0), ScrollEdgeFade.fadeLength)
-        let fade = ScrollEdgeFade(edge: isTop ? .top : .bottom, color: fadeColor)
+        let fade = ScrollEdgeFade(
+            edge: isTop ? .top : .bottom, color: fadeColor, rampLength: rampLength ?? ramp
+        )
         if scrollIsSibling {
             host.insertSubview(fade, aboveSubview: scrollView)
         } else {
@@ -181,7 +196,8 @@ enum ScrollEdgeChrome {
         preferred.isActive = true
         // The ramp stays inside the strip: rows rest right above it.
         attach(
-            chrome: strip, to: scrollView, edge: .bottom, in: host, fadeColor: fadeColor, restingGap: 0
+            chrome: strip, to: scrollView, edge: .bottom, in: host, fadeColor: fadeColor,
+            restingGap: 0, rampLength: ScrollEdgeFade.fadeLength
         )
         return strip
     }
@@ -191,7 +207,7 @@ enum ScrollEdgeChrome {
     /// down to `anchor` stands in as the chrome, so the fade covers the
     /// whole band. The caller brings the title views to the front.
     /// `restingGap` is the room between `anchor` and the first row at rest;
-    /// the band covers it, so nothing is veiled at rest.
+    /// the ramp spans only that gap, so nothing is veiled at rest.
     @discardableResult
     static func attachTopBand(
         to scrollView: UIScrollView,
@@ -207,13 +223,13 @@ enum ScrollEdgeChrome {
             band.leadingAnchor.constraint(equalTo: host.leadingAnchor),
             band.trailingAnchor.constraint(equalTo: host.trailingAnchor),
             band.topAnchor.constraint(equalTo: host.topAnchor),
-            // The band runs on to where the first row rests, so the system
-            // effect has room to fade content out under the whole title row.
-            band.bottomAnchor.constraint(equalTo: anchor, constant: restingGap),
+            // The chrome footprint ends at the title row; the fade's ramp
+            // carries the resting gap past it without veiling resting rows.
+            band.bottomAnchor.constraint(equalTo: anchor),
         ])
         attach(
             chrome: band, to: scrollView, edge: .top, in: host, fadeColor: fadeColor,
-            restingGap: 0
+            restingGap: restingGap
         )
         return band
     }
@@ -258,7 +274,8 @@ enum ScrollEdgeChrome {
         ])
         attach(
             chrome: strip, to: scrollView, edge: .top, in: host, fadeColor: fadeColor,
-            restingGap: restingGap
+            restingGap: restingGap,
+            rampLength: restingGap == 0 ? ScrollEdgeFade.fadeLength : nil
         )
         return strip
     }

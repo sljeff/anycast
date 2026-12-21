@@ -35,6 +35,20 @@ struct ScrollEdgeFadeTests {
         #expect(layer.locations?.first?.doubleValue == 0)
     }
 
+    @Test("rampLength spans only the trailing ramp past the chrome and clamps negatives")
+    func customRampLength() throws {
+        let fade = ScrollEdgeFade(edge: .top, rampLength: 8)
+        let layer = try #require(gradient(of: fade, height: 108))
+        let solidStop = try #require(layer.locations?.first?.doubleValue)
+        #expect(abs(solidStop * 108 - 100) < 0.01)
+        #expect(layer.locations?.last?.doubleValue == 1)
+
+        let clamped = ScrollEdgeFade(edge: .bottom, rampLength: -5)
+        let clampedLayer = try #require(gradient(of: clamped, height: 100))
+        #expect(clampedLayer.locations?.first?.doubleValue == 0)
+        #expect(clampedLayer.locations?.last?.doubleValue == 0)
+    }
+
     @Test("bottom edge ramps over fadeLength then stays opaque")
     func bottomRamp() throws {
         let fade = ScrollEdgeFade(edge: .bottom)
