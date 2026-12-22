@@ -244,6 +244,10 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
         entryPage.view.isHidden = true
         entryFade?.isHidden = true
         feedAddressPage.view.isHidden = false
+        // Address lookups never write Recent Search history; also stop any
+        // pending observation from a previous keyword result row change.
+        didRecordThisSearch = true
+        recentObservation = ObservationLoop()
         feedAddressPage.load(address: address)
     }
 
@@ -280,10 +284,17 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
         searchController.searchBar.text = query
         searchField.resignFirstResponder()
         searchController.searchBar.resignFirstResponder()
-        // A web address is not a search: read that feed (and leave Recent alone).
-        if let address = FeedAddress.parse(query) {
+        // A web address or invalid website share link is not a keyword
+        // search: open the feed-address page and leave Recent alone.
+        switch FeedAddress.parseResult(query) {
+        case .feedAddress(let address):
             showFeedAddress(address)
             return
+        case .invalidShare(let raw):
+            showFeedAddress(raw)
+            return
+        case .notAddress:
+            break
         }
 
         if let channels, let episodes {

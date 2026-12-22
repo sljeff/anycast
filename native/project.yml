@@ -157,6 +157,9 @@ targets:
           - CFBundleTypeRole: Editor
             CFBundleURLSchemes:
               - ShareMedia-$(PRODUCT_BUNDLE_IDENTIFIER)
+          - CFBundleTypeRole: Editor
+            CFBundleURLSchemes:
+              - anycast
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         # iPad: the shipped Flutter app supported iPad, and App Store Connect

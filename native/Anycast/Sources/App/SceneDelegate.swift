@@ -34,10 +34,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
         }
 
-        // Both URL arrival paths (docs/migration/08 §12.2): cold start via
-        // connectionOptions, warm via scene(_:openURLContexts:).
+        // Every URL arrival path: cold start custom schemes via
+        // connectionOptions.urlContexts, cold start Universal Links via
+        // connectionOptions.userActivities, warm custom schemes via
+        // openURLContexts, warm Universal Links via continue userActivity.
         for context in connectionOptions.urlContexts {
             root.handleOpenURL(context.url)
+        }
+        for activity in connectionOptions.userActivities
+        where activity.activityType == NSUserActivityTypeBrowsingWeb {
+            if let url = activity.webpageURL { root.handleOpenURL(url) }
         }
     }
 
@@ -45,6 +51,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         for context in URLContexts {
             rootController?.handleOpenURL(context.url)
         }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        guard userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+              let url = userActivity.webpageURL
+        else { return }
+        rootController?.handleOpenURL(url)
     }
 
     // MARK: - Foreground / background (08 §4.1, K24)

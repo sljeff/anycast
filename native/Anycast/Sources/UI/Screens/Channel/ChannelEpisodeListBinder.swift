@@ -392,12 +392,13 @@ final class ChannelEpisodeListBinder {
     /// addToTop(1, ep) then playByEpisode (channel.dart:143-149). Also the
     /// "Latest Episode" path (channel.dart:506-512).
     func addToTop(_ episode: FeedEpisodeRow) async -> PlaylistEpisodeRow? {
-        guard let enclosureURL = episode.enclosureUrl else { return nil }
+        guard !Task.isCancelled, let enclosureURL = episode.enclosureUrl else { return nil }
         let row = ChannelPlaylistLogic.playlistRow(from: episode, playlistId: ChannelPlaylistLogic.defaultPlaylistID)
         let repository = context.database.playlistRepository()
         try? await repository.insertOrUpdateByIndex(
             row, playlistId: ChannelPlaylistLogic.defaultPlaylistID, index: 0
         )
+        guard !Task.isCancelled else { return nil }
         if let stored = try? await repository.episode(byEnclosureURL: enclosureURL) {
             return stored
         }

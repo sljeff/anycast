@@ -1,31 +1,73 @@
 import UIKit
 import AnycastKit
 
+nonisolated enum FeedAddressParseResult: Equatable, Sendable {
+    case feedAddress(String)
+    /// An `anycast.website/channel|player` share link whose embedded feed
+    /// parameter is missing, invalid, private, or credentialed. It must open
+    /// the feed-address page as an invalid link, never run a keyword search.
+    case invalidShare(String)
+    case notAddress
+}
+
 /// A pasted feed address in Search. When the submitted text is a web
 /// address, Search does not run a text search: it reads that feed and shows
 /// one row with the show's title and host. Tapping the row opens the show's
 /// page; Follow subscribes right here.
 nonisolated enum FeedAddress {
 
-    /// The address to fetch when `text` is a web address (a scheme and a
-    /// host, no spaces); nil for anything that should be searched by name.
-    /// `feed://`, `itpc://` and `pcast://` are the podcast apps' own
-    /// schemes for the same http address.
-    static func parse(_ text: String) -> String? {
+    /// Parses pasted text. A website share page is either its validated feed
+    /// address or a distinct invalid-share result.
+    static func parseResult(_ text: String) -> FeedAddressParseResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+        guard !trimmed.isEmpty else { return .notAddress }
+        if looksLikeWebsiteSharePage(trimmed) {
+            if let url = URL(string: trimmed),
+               URLRouter.isWebsiteSharePage(url),
+               let feedURL = URLRouter.sharedFeedURL(from: url) {
+                return .feedAddress(feedURL)
+            }
+            return .invalidShare(trimmed)
+        }
+        guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               let schemeEnd = trimmed.range(of: "://")
-        else { return nil }
+        else { return .notAddress }
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
         let rest = String(trimmed[schemeEnd.upperBound...])
         let normalized: String
         switch scheme {
         case "http", "https": normalized = trimmed
         case "feed", "itpc", "pcast": normalized = "http://" + rest
-        default: return nil
+        default: return .notAddress
         }
-        guard let host = URLComponents(string: normalized)?.host, !host.isEmpty else { return nil }
-        return normalized
+        guard let host = URLComponents(string: normalized)?.host, !host.isEmpty else {
+            return .notAddress
+        }
+        return .feedAddress(normalized)
+    }
+
+    /// The address to fetch when `text` is a web address (a scheme and a
+    /// host, no spaces); nil for anything that should be searched by name.
+    /// An invalid website share link returns the raw trimmed URL so callers
+    /// never fall through to keyword search. `feed://`, `itpc://` and
+    /// `pcast://` are the podcast apps' own schemes for the same http address.
+    static func parse(_ text: String) -> String? {
+        switch parseResult(text) {
+        case .feedAddress(let address): return address
+        case .invalidShare(let raw): return raw
+        case .notAddress: return nil
+        }
+    }
+
+    /// Detects the Anycast website share-page shape even when the URL is
+    /// malformed (for example a raw space in a query value) so it can never
+    /// be transmitted as a keyword search.
+    private static func looksLikeWebsiteSharePage(_ text: String) -> Bool {
+        let pattern = #"^https?://(?:[^/?#@]*@)?anycast\.website(?::[0-9]+)?/(?:channel|player)(?:[/?#]|$)"#
+        return text.range(
+            of: pattern,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     /// The host shown under the title.
@@ -105,6 +147,8 @@ nonisolated enum FeedAddressPhase: Equatable {
     case loading
     case loaded(PodcastImportData)
     case notAFeed
+    case accessRestricted
+    case invalidShare
     case message(String)
 }
 
@@ -140,16 +184,22 @@ final class SearchFeedAddressViewController: UIViewController {
     static let notAFeedText = "That address isn\u{2019}t a podcast feed."
     static let xiaoyuzhouUnresolvedText =
         "Couldn\u{2019}t find this show\u{2019}s RSS address. Paste an RSS address instead."
+    static let accessRestrictedText =
+        "This podcast's host restricts external apps from loading its feed."
+    static let invalidShareText =
+        "This share link doesn\u{2019}t contain a valid podcast feed."
 
     /// Reads the feed (newest episode only); nil when nothing that parses
     /// as a feed came back.
     typealias Fetch = @Sendable (String) async -> PodcastImportData?
+    typealias FetchOutcome = @Sendable (String) async -> RSSFetchOutcome
     typealias ResolveLink = @Sendable (String, String) async -> DiscoveryResolveResponse?
     typealias AppleLookup = @Sendable (Int64, String) async -> DiscoveryAppleLookupPodcast?
 
     private let context: UIContext?
     private let loadGate = SearchLoadTokenGate()
     private let fetch: Fetch?
+    private let fetchOutcome: FetchOutcome?
     private let resolve: ResolveLink?
     private let appleLookup: AppleLookup?
     private let followed: () async -> [String]
@@ -190,10 +240,12 @@ final class SearchFeedAddressViewController: UIViewController {
         resolve: ResolveLink? = nil,
         appleLookup: AppleLookup? = nil,
         countryProvider: (@MainActor () -> String)? = nil,
-        nowEpochMilliseconds: (() -> Int64)? = nil
+        nowEpochMilliseconds: (() -> Int64)? = nil,
+        fetchOutcome: FetchOutcome? = nil
     ) {
         self.context = context
         self.fetch = fetch
+        self.fetchOutcome = fetchOutcome
         self.resolve = resolve
         self.appleLookup = appleLookup
         self.followed = followed ?? {
@@ -238,7 +290,17 @@ final class SearchFeedAddressViewController: UIViewController {
     /// before it can be displayed.
     func load(address: String) {
         loadTask?.cancel()
+        loadTask = nil
         self.address = address
+        if case .invalidShare = FeedAddress.parseResult(address) {
+            _ = loadGate.begin()
+            phase = .invalidShare
+            isFollowing = false
+            loadedSnapshot = nil
+            messageLabel.text = Self.invalidShareText
+            if isViewLoaded { render() }
+            return
+        }
         phase = .loading
         isFollowing = false
         loadedSnapshot = nil
@@ -272,11 +334,19 @@ final class SearchFeedAddressViewController: UIViewController {
                 case .xiaoyuzhou:
                     finalPhase = .message(Self.xiaoyuzhouUnresolvedText)
                 case .applePodcasts(let appleID):
-                    fetched = await self.readAppleFallback(
+                    let result = await self.readAppleFallback(
                         appleID: appleID, country: country, snapshot: snapshot
                     )
+                    fetched = result.data
+                    if result.accessRestricted {
+                        finalPhase = .accessRestricted
+                    }
                 case .rssOrOther:
-                    fetched = await self.readFeed(address, snapshot: snapshot)
+                    let result = await self.readFeedOutcome(address, snapshot: snapshot)
+                    fetched = result.data
+                    if result.accessRestricted {
+                        finalPhase = .accessRestricted
+                    }
                 }
             }
             guard !Task.isCancelled,
@@ -331,9 +401,14 @@ final class SearchFeedAddressViewController: UIViewController {
         }
     }
 
+    private struct FeedReadResult {
+        let data: PodcastImportData?
+        let accessRestricted: Bool
+    }
+
     private func readAppleFallback(
         appleID: Int64, country: String, snapshot: SearchLoadSnapshot
-    ) async -> PodcastImportData? {
+    ) async -> FeedReadResult {
         let lookup: DiscoveryAppleLookupPodcast?
         if let appleLookup {
             lookup = await appleLookup(appleID, country)
@@ -345,14 +420,14 @@ final class SearchFeedAddressViewController: UIViewController {
         }
         guard !Task.isCancelled, makeSnapshotGuard(snapshot)(),
               let feedURL = DiscoveryFeedURLPolicy.validatedFeedURL(lookup?.feedUrl) else {
-            return nil
+            return FeedReadResult(data: nil, accessRestricted: false)
         }
-        return await readFeed(feedURL, snapshot: snapshot)
+        return await readFeedOutcome(feedURL, snapshot: snapshot)
     }
 
-    private func readFeed(
+    private func readFeedOutcome(
         _ url: String, snapshot: SearchLoadSnapshot
-    ) async -> PodcastImportData? {
+    ) async -> FeedReadResult {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
@@ -361,31 +436,46 @@ final class SearchFeedAddressViewController: UIViewController {
               scheme == "http" || scheme == "https",
               let host = components.host, !host.isEmpty,
               !DiscoveryFeedURLPolicy.isDirectoryHost(host)
-        else { return nil }
+        else { return FeedReadResult(data: nil, accessRestricted: false) }
         let directOnly = FeedSyncURLBoundary.requiresDirectFetch(trimmed)
         let validatedURL: String
         if directOnly {
             validatedURL = trimmed
         } else {
             guard let validated = DiscoveryFeedURLPolicy.validatedFeedURL(trimmed) else {
-                return nil
+                return FeedReadResult(data: nil, accessRestricted: false)
             }
             validatedURL = validated
         }
-        var data: PodcastImportData?
-        if let fetch {
-            data = await fetch(validatedURL)
+        let outcome: RSSFetchOutcome
+        if let fetchOutcome {
+            outcome = await fetchOutcome(validatedURL)
+        } else if let fetch {
+            if let data = await fetch(validatedURL) {
+                outcome = .success(data)
+            } else {
+                outcome = .failed
+            }
         } else if directOnly {
-            data = await Self.fetchDirectAddress(
+            outcome = await Self.fetchDirectOutcome(
                 context: context, address: validatedURL, pin: snapshot.pin
             )
         } else {
-            data = await Self.fetchAddress(
+            outcome = await Self.fetchAddressOutcome(
                 context: context, address: validatedURL, pin: snapshot.pin
             )
         }
-        guard let data else { return nil }
-        return Self.replacingFeedURL(in: data, with: validatedURL)
+        switch outcome {
+        case .success(let data):
+            return FeedReadResult(
+                data: Self.replacingFeedURL(in: data, with: validatedURL),
+                accessRestricted: false
+            )
+        case .accessRestricted:
+            return FeedReadResult(data: nil, accessRestricted: true)
+        case .failed:
+            return FeedReadResult(data: nil, accessRestricted: false)
+        }
     }
 
     private static func replacingFeedURL(
@@ -421,11 +511,11 @@ final class SearchFeedAddressViewController: UIViewController {
         )
     }
 
-    private static func fetchDirectAddress(
+    private static func fetchDirectOutcome(
         context: UIContext?,
         address: String,
         pin: FeedPoolSessionPin?
-    ) async -> PodcastImportData? {
+    ) async -> RSSFetchOutcome {
         if let context {
             let sessionPin = pin ?? makeFeedPoolSessionPin(
                 auth: context.auth
@@ -434,28 +524,26 @@ final class SearchFeedAddressViewController: UIViewController {
                 auth: context.auth,
                 pin: sessionPin
             )
-            guard matches() else { return nil }
+            guard matches() else { return .failed }
             let fetcher = RSSFetcher(
                 client: context.api.client,
                 userAgent: AppConfiguration.rssUserAgent
             )
-            let results = await fetcher.fetchPodcasts(
-                urls: [address], onlyFirstEpisode: true, onBatch: nil
+            let outcome = await fetcher.fetchPodcastOutcome(
+                url: address, onlyFirstEpisode: true
             )
-            guard matches() else { return nil }
-            return results.first
+            guard matches() else { return .failed }
+            return outcome
         }
         let fetcher = RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
-        return await fetcher.fetchPodcasts(
-            urls: [address], onlyFirstEpisode: true, onBatch: nil
-        ).first
+        return await fetcher.fetchPodcastOutcome(url: address, onlyFirstEpisode: true)
     }
 
-    private static func fetchAddress(
+    private static func fetchAddressOutcome(
         context: UIContext?,
         address: String,
         pin: FeedPoolSessionPin?
-    ) async -> PodcastImportData? {
+    ) async -> RSSFetchOutcome {
         if let context {
             let sessionPin = pin ?? makeFeedPoolSessionPin(
                 auth: context.auth
@@ -464,18 +552,16 @@ final class SearchFeedAddressViewController: UIViewController {
                 auth: context.auth,
                 pin: sessionPin
             )
-            guard matches() else { return nil }
+            guard matches() else { return .failed }
             let fetcher = FeedPoolFetcher(context: context)
-            let results = await fetcher.fetchPodcasts(
-                urls: [address], onlyFirstEpisode: true, onBatch: nil
+            let outcome = await fetcher.fetchPodcastOutcome(
+                url: address, onlyFirstEpisode: true
             )
-            guard matches() else { return nil }
-            return results.first
+            guard matches() else { return .failed }
+            return outcome
         }
         let fetcher = RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
-        return await fetcher.fetchPodcasts(
-            urls: [address], onlyFirstEpisode: true, onBatch: nil
-        ).first
+        return await fetcher.fetchPodcastOutcome(url: address, onlyFirstEpisode: true)
     }
 
     private static func follow(
@@ -661,6 +747,16 @@ final class SearchFeedAddressViewController: UIViewController {
             messageLabel.isHidden = false
             messageLabel.text = Self.notAFeedText
             UIAccessibility.post(notification: .announcement, argument: Self.notAFeedText)
+        case .accessRestricted:
+            plate.isHidden = true
+            messageLabel.isHidden = false
+            messageLabel.text = Self.accessRestrictedText
+            UIAccessibility.post(notification: .announcement, argument: Self.accessRestrictedText)
+        case .invalidShare:
+            plate.isHidden = true
+            messageLabel.isHidden = false
+            messageLabel.text = Self.invalidShareText
+            UIAccessibility.post(notification: .announcement, argument: Self.invalidShareText)
         case .message(let text):
             plate.isHidden = true
             messageLabel.isHidden = false

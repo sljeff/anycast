@@ -10,6 +10,23 @@ protocol PodcastFetchProviding: Sendable {
         onlyFirstEpisode: Bool,
         onBatch: (@Sendable (Int, Int, [PodcastImportData?]) -> Void)?
     ) async -> [PodcastImportData]
+    func fetchPodcastOutcome(
+        url: String,
+        onlyFirstEpisode: Bool
+    ) async -> RSSFetchOutcome
+}
+
+extension PodcastFetchProviding {
+    func fetchPodcastOutcome(
+        url: String,
+        onlyFirstEpisode: Bool = true
+    ) async -> RSSFetchOutcome {
+        let rows = await fetchPodcasts(
+            urls: [url], onlyFirstEpisode: onlyFirstEpisode, onBatch: nil
+        )
+        if let first = rows.first { return .success(first) }
+        return .failed
+    }
 }
 
 extension RSSFetcher: PodcastFetchProviding {}
