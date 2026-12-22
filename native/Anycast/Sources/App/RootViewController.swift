@@ -5,13 +5,53 @@ import UIKit
 /// frame never waits for the chain, docs/migration/08 §2.3).
 final class RootViewController: UIViewController {
 
-    private let router = URLRouter()
+    typealias ShortLinkResolver = @Sendable (URL) async -> URL?
+
+    private let router: URLRouter
+    private let shortLinkResolver: ShortLinkResolver
     private var context: UIContext?
     private var tabShell: MainTabBarController?
 
-    /// Share-handoff URLs that arrived before the shell (cold start via
-    /// connectionOptions can precede startup-ready); flushed on install.
-    private var pendingShareHandoffURLs: [URL] = []
+    /// Monotonic share-link intent generation. Only share destinations
+    /// (Channel/Player/short link) advance or read it; ShareMedia handoff is
+    /// independent. A newer share link supersedes any in-flight short-link
+    /// resolution and cancels the previous share controller's deep-link task.
+    private var shareDeepLinkGeneration: UInt64 = 0
+    private var activeShortLinkResolution: Task<Void, Never>?
+    private var activeShareController: ChannelViewController?
+    private var sharePresentationInFlight = false
+    private struct PendingSharePresentation {
+        let destination: URLRouter.Destination
+        let url: URL
+        let context: UIContext
+        let generation: UInt64
+    }
+    private var pendingSharePresentation: PendingSharePresentation?
+
+    /// Deep links (share handoff, Channel/Player share links, short links)
+    /// that arrived before the shell (cold start can precede startup-ready);
+    /// flushed once `install(_:)` provides the context.
+    private var pendingURLs: [URL] = []
+
+    /// Test seam: lets routing tests observe the validated destination instead
+    /// of presenting a real sheet. Production leaves this nil.
+    var deepLinkHandler: ((URLRouter.Destination, UIContext) -> Void)?
+
+    /// Test seam: overrides waiting on an in-flight transition coordinator
+    /// before dismissing the prior share chain. Production leaves this nil.
+    var scheduleTransitionWait: ((@escaping () -> Void) -> Bool)?
+
+    init(
+        router: URLRouter = URLRouter(),
+        shortLinkResolver: @escaping ShortLinkResolver = URLRouter.resolveShortLink
+    ) {
+        self.router = router
+        self.shortLinkResolver = shortLinkResolver
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -43,28 +83,277 @@ final class RootViewController: UIViewController {
         ])
         shell.didMove(toParent: self)
 
-        let pending = pendingShareHandoffURLs
-        pendingShareHandoffURLs.removeAll()
+        let pending = pendingURLs
+        pendingURLs.removeAll()
         for url in pending {
-            deliverShareHandoff(url)
+            let destination = router.classify(url)
+            if Self.isShareDeepLink(destination) {
+                dispatchShare(destination, url: url, context: context)
+            } else {
+                dispatch(destination, url: url, context: context)
+            }
         }
     }
 
-    // MARK: - URL routing (both arrival paths end here, SceneDelegate)
+    // MARK: - URL routing (all arrival paths end here, SceneDelegate)
 
-    /// Google sign-in return + `ShareMedia-<bundleid>` handoff
-    /// (docs/migration/08 §12.2).
+    /// Google sign-in return, `ShareMedia-<bundleid>` handoff, and Channel /
+    /// Player / short share links from custom schemes and Universal Links.
     func handleOpenURL(_ url: URL) {
-        switch router.classify(url) {
+        let destination = router.classify(url)
+        switch destination {
         case .googleSignIn:
             _ = URLRouter.handleGoogleSignIn(url: url)
-        case .shareHandoff:
-            if context != nil {
-                deliverShareHandoff(url)
-            } else {
-                pendingShareHandoffURLs.append(url)
-            }
         case .unhandled:
+            break
+        case .shareHandoff:
+            if let context {
+                dispatch(destination, url: url, context: context)
+            } else {
+                pendingURLs.append(url)
+            }
+        case .channel, .player, .shortLink:
+            if let context {
+                dispatchShare(destination, url: url, context: context)
+            } else {
+                enqueuePendingShare(url)
+            }
+        }
+    }
+
+    private static func isShareDeepLink(_ destination: URLRouter.Destination) -> Bool {
+        switch destination {
+        case .channel, .player, .shortLink: return true
+        case .shareHandoff, .googleSignIn, .unhandled: return false
+        }
+    }
+
+    /// Cold-start share links replace any earlier queued share link so only
+    /// the newest intent executes after the shell installs.
+    private func enqueuePendingShare(_ url: URL) {
+        pendingURLs.removeAll { Self.isShareDeepLink(router.classify($0)) }
+        pendingURLs.append(url)
+        shareDeepLinkGeneration &+= 1
+        activeShortLinkResolution?.cancel()
+        activeShortLinkResolution = nil
+        activeShareController?.cancelDeepLinkLookup()
+    }
+
+    private func dispatch(
+        _ destination: URLRouter.Destination,
+        url: URL,
+        context: UIContext
+    ) {
+        if let deepLinkHandler {
+            deepLinkHandler(destination, context)
+            return
+        }
+        switch destination {
+        case .shareHandoff:
+            deliverShareHandoff(url)
+        default:
+            break
+        }
+    }
+
+    /// Starts a new share intent: supersedes prior short-link resolution and
+    /// cancels any previous share controller's episode lookup.
+    private func beginShareIntent() -> UInt64 {
+        shareDeepLinkGeneration &+= 1
+        let generation = shareDeepLinkGeneration
+        activeShortLinkResolution?.cancel()
+        activeShortLinkResolution = nil
+        activeShareController?.cancelDeepLinkLookup()
+        return generation
+    }
+
+    private func dispatchShare(
+        _ destination: URLRouter.Destination,
+        url: URL,
+        context: UIContext
+    ) {
+        let generation = beginShareIntent()
+        switch destination {
+        case .shortLink(let key):
+            guard let shortURL = URL(string: "https://\(URLRouter.shortLinkHost)/\(key)") else {
+                return
+            }
+            let resolver = shortLinkResolver
+            let router = self.router
+            activeShortLinkResolution = Task { [weak self] in
+                guard let target = await resolver(shortURL) else { return }
+                guard !Task.isCancelled, let self, self.context === context,
+                      self.shareDeepLinkGeneration == generation,
+                      let redirect = router.validatedShareRedirect(target)
+                else { return }
+                self.presentShareDestination(
+                    redirect,
+                    url: target,
+                    context: context,
+                    generation: generation
+                )
+            }
+        case .channel, .player:
+            presentShareDestination(
+                destination,
+                url: url,
+                context: context,
+                generation: generation
+            )
+        case .shareHandoff, .googleSignIn, .unhandled:
+            break
+        }
+    }
+
+    private func presentShareDestination(
+        _ destination: URLRouter.Destination,
+        url: URL,
+        context: UIContext,
+        generation: UInt64
+    ) {
+        guard generation == shareDeepLinkGeneration else { return }
+        if let deepLinkHandler {
+            deepLinkHandler(destination, context)
+            return
+        }
+        switch destination {
+        case .shareHandoff:
+            deliverShareHandoff(url)
+            return
+        case .shortLink, .googleSignIn, .unhandled:
+            return
+        case .channel, .player:
+            break
+        }
+        let pending = PendingSharePresentation(
+            destination: destination,
+            url: url,
+            context: context,
+            generation: generation
+        )
+        if sharePresentationInFlight {
+            pendingSharePresentation = pending
+            return
+        }
+        dismissPriorShareAndPresent(pending)
+    }
+
+    /// Dismiss any previous active share sheet before presenting the new
+    /// intent, and serialize overlapping presentations through a single
+    /// pending slot so newer links replace older queued ones cleanly.
+    private func dismissPriorShareAndPresent(_ pending: PendingSharePresentation) {
+        guard pending.generation == shareDeepLinkGeneration else { return }
+        if let prior = activeShareController {
+            activeShareController = nil
+            prior.cancelDeepLinkLookup()
+            if let presenter = prior.presentingViewController {
+                pendingSharePresentation = pending
+                sharePresentationInFlight = true
+                dismissEntireShareChain(
+                    prior: prior,
+                    presenter: presenter
+                ) { [weak self] in
+                    self?.finishPriorShareDismissal()
+                }
+                return
+            }
+        }
+        presentShareDestinationNow(pending)
+    }
+
+    /// Dismiss the root presenter's presented chain (the prior Channel sheet
+    /// plus any player modal it presented) atomically, after any in-flight
+    /// transition completes. The completion is once-only and rechecks that
+    /// `presenter` still owns `prior`, so a late transition callback cannot
+    /// dismiss an unrelated sheet that replaced it.
+    private func dismissEntireShareChain(
+        prior: ChannelViewController,
+        presenter: UIViewController,
+        completion: @escaping () -> Void
+    ) {
+        var didFinish = false
+        let finishOnce: () -> Void = {
+            guard !didFinish else { return }
+            didFinish = true
+            if presenter.presentedViewController === prior {
+                presenter.dismiss(animated: false, completion: completion)
+            } else {
+                completion()
+            }
+        }
+
+        if let scheduleTransitionWait {
+            let accepted = scheduleTransitionWait(finishOnce)
+            if !accepted { finishOnce() }
+            return
+        }
+        if let coordinator = prior.transitionCoordinator
+            ?? prior.presentedViewController?.transitionCoordinator
+            ?? presenter.transitionCoordinator
+        {
+            let accepted = coordinator.animate(alongsideTransition: nil) { _ in
+                finishOnce()
+            }
+            if !accepted { finishOnce() }
+        } else {
+            finishOnce()
+        }
+    }
+
+    private func finishPriorShareDismissal() {
+        sharePresentationInFlight = false
+        guard let pending = pendingSharePresentation else { return }
+        pendingSharePresentation = nil
+        guard pending.generation == shareDeepLinkGeneration else { return }
+        dismissPriorShareAndPresent(pending)
+    }
+
+    private func presentShareDestinationNow(_ pending: PendingSharePresentation) {
+        guard pending.generation == shareDeepLinkGeneration else { return }
+        activeShortLinkResolution = nil
+        sharePresentationInFlight = true
+        let generation = pending.generation
+        let context = pending.context
+        let completion: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.sharePresentationInFlight = false
+            guard let next = self.pendingSharePresentation else { return }
+            self.pendingSharePresentation = nil
+            guard next.generation == self.shareDeepLinkGeneration else { return }
+            self.presentShareDestination(
+                next.destination,
+                url: next.url,
+                context: next.context,
+                generation: next.generation
+            )
+        }
+        let validity: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.shareDeepLinkGeneration == generation && self.context === context
+        }
+        switch pending.destination {
+        case .channel(let rssFeedURL):
+            activeShareController = ChannelViewController.present(
+                from: topMostPresented(),
+                context: context,
+                rssFeedURL: rssFeedURL,
+                seed: nil,
+                isDeepLinkIntentValid: validity,
+                presentationCompletion: completion
+            )
+        case .player(let rssFeedURL, let enclosureURL, let startSeconds):
+            activeShareController = ChannelViewController.present(
+                from: topMostPresented(),
+                context: context,
+                rssFeedURL: rssFeedURL,
+                seed: nil,
+                autoPlayEnclosureURL: enclosureURL,
+                startSeconds: startSeconds,
+                isDeepLinkIntentValid: validity,
+                presentationCompletion: completion
+            )
+        case .shareHandoff, .shortLink, .googleSignIn, .unhandled:
+            sharePresentationInFlight = false
             break
         }
     }

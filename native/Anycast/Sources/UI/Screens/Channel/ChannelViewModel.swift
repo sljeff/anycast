@@ -257,6 +257,9 @@ final class ChannelViewModel {
     /// The last feed fetch returned nothing (offline, a dead address, a feed
     /// that does not parse). Distinct from a feed that loaded with no episodes.
     private(set) var fetchFailed = false
+    /// The feed host refused the app's request (403/block page) or the shared
+    /// preview service reported the feed as blocked.
+    private(set) var accessRestricted = false
     /// Healthy replacements for an empty failed show. Populated only after a
     /// failed load; normal opens never request alternatives.
     private(set) var alternatives: [SubscriptionRow] = []
@@ -321,7 +324,8 @@ final class ChannelViewModel {
     @ObservationIgnored private var initialLoadWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var activePageRequests: [UUID: Task<FeedPoolEpisodesResponse, Error>] = [:]
     @ObservationIgnored private var activePreviewRequests: [UUID: Task<FeedPoolPreviewResponse, Error>] = [:]
-    @ObservationIgnored private var activeDirectRequests: [UUID: Task<[PodcastImportData], Never>] = [:]
+    @ObservationIgnored private var activeDirectRequests: [UUID: Task<RSSFetchOutcome, Never>] = [:]
+    @ObservationIgnored private var previewBlocked = false
     @ObservationIgnored private var subscribeInFlight: Task<Bool, Never>?
     @ObservationIgnored private var subscribeToken: UUID?
     private struct TrustedPoolPreview {
@@ -336,6 +340,8 @@ final class ChannelViewModel {
     @ObservationIgnored private var directFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var fallbackTrustedPreview: TrustedPoolPreview?
     @ObservationIgnored private var searchFillGeneration: UInt64 = 0
+    @ObservationIgnored private var deepLinkLookupGeneration: UInt64 = 0
+    @ObservationIgnored private var activeDeepLinkLookupTask: Task<FeedEpisodeRow?, Never>?
 
     /// Search results while the in-channel search is loading newest pages.
     /// Kept independent from the channel's Oldest/Newest display order so an
@@ -508,6 +514,8 @@ final class ChannelViewModel {
         searchResultsActive = false
         searchResultEpisodes = []
         cancelAlternatives(clear: true)
+        accessRestricted = false
+        previewBlocked = false
         isLoading = false
         isLoadingMore = false
         let waiters = initialLoadWaiters
@@ -589,6 +597,8 @@ final class ChannelViewModel {
         loadAttemptToken &+= 1
         let token = loadAttemptToken
         initialLoadInProgress = true
+        accessRestricted = false
+        previewBlocked = false
         sessionInvalidated = false
         sessionInvalidation.reset()
         let pin = captureSessionPin()
@@ -637,6 +647,8 @@ final class ChannelViewModel {
     /// The Retry under "Couldn’t load this show.": the same flow again.
     func retryFetch() async {
         fetchFailed = false
+        accessRestricted = false
+        previewBlocked = false
         isLoading = true
         loadGeneration &+= 1
         cancelActivePageRequests()
@@ -708,8 +720,14 @@ final class ChannelViewModel {
             guard let feeds = response.feeds,
                   feeds.count == 1,
                   let answer = feeds.first,
-                  answer.url == rssFeedURL,
-                  answer.status == .ok,
+                  answer.url == rssFeedURL
+            else {
+                previewBlocked = false
+                await fallbackDirect(generation: generation, pin: pin)
+                return
+            }
+            previewBlocked = answer.status == .blocked
+            guard answer.status == .ok,
                   let feedId = answer.feedId,
                   let channel = answer.channel,
                   let syncCursor = answer.syncCursor,
@@ -729,6 +747,7 @@ final class ChannelViewModel {
         } catch {
             guard loadGeneration == generation, !Task.isCancelled else { return }
             guard requireCurrentSession(pin) else { return }
+            previewBlocked = false
             await fallbackDirect(generation: generation, pin: pin)
         }
     }
@@ -949,12 +968,12 @@ final class ChannelViewModel {
         await task.value
     }
 
-    private func fetchDirectPodcasts() async -> [PodcastImportData] {
+    private func fetchDirectOutcome() async -> RSSFetchOutcome {
         let id = UUID()
         let url = rssFeedURL
         let fetcher = self.fetcher
         let task = Task {
-            await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: false)
+            await fetcher.fetchPodcastOutcome(url: url, onlyFirstEpisode: false)
         }
         activeDirectRequests[id] = task
         defer { activeDirectRequests.removeValue(forKey: id) }
@@ -969,10 +988,12 @@ final class ChannelViewModel {
     private func fetchFeed(generation: UInt64, pin: FeedPoolSessionPin) async -> Bool {
         guard loadGeneration == generation, !Task.isCancelled else { return false }
         guard requireCurrentSession(pin) else { return false }
-        let podcasts = await fetchDirectPodcasts()
+        let outcome = await fetchDirectOutcome()
         guard !Task.isCancelled, loadGeneration == generation else { return false }
         guard requireCurrentSession(pin) else { return false }
-        if let podcast = podcasts.first {
+        let wasPreviewBlocked = previewBlocked
+        previewBlocked = false
+        if case .success(let podcast) = outcome {
             episodes = podcast.feedEpisodes
             channel = ChannelMetadataMerge.merged(
                 seed: channel,
@@ -982,14 +1003,20 @@ final class ChannelViewModel {
                 searchResultEpisodes = podcast.feedEpisodes
             }
             fetchFailed = false
+            accessRestricted = false
             cancelAlternatives(clear: true)
         } else {
             fetchFailed = true
+            if case .accessRestricted = outcome {
+                accessRestricted = true
+            } else {
+                accessRestricted = wasPreviewBlocked
+            }
         }
         isLoading = false
         isLoadingMore = false
         if fetchFailed { startAlternativesIfNeeded() }
-        return podcasts.first != nil
+        return if case .success = outcome { true } else { false }
     }
 
     /// After an empty failed show, asks for healthy alternatives without
@@ -1097,6 +1124,8 @@ final class ChannelViewModel {
             searchResultEpisodes = podcast.feedEpisodes
         }
         fetchFailed = false
+        accessRestricted = false
+        previewBlocked = false
         cancelAlternatives(clear: true)
         isLoading = false
         isLoadingMore = false
@@ -1336,16 +1365,20 @@ final class ChannelViewModel {
     /// In-channel search asks once for every remaining newest page, in order,
     /// refreshing search results after each page. Once either direction has a
     /// complete list, switching order and filtering stay local.
-    func loadAllNewestForSearch() async {
+    func loadAllNewestForSearch(deepLinkGeneration: UInt64? = nil) async {
+        func stillCurrent() -> Bool {
+            guard let deepLinkGeneration else { return true }
+            return deepLinkLookupGeneration == deepLinkGeneration && !Task.isCancelled
+        }
         let requestGeneration = searchFillGeneration
         if !didPrepare {
             await prepare()
         } else {
-            while (isLoading || pageFetchInFlight) && !Task.isCancelled {
+            while (isLoading || pageFetchInFlight) && !Task.isCancelled && stillCurrent() {
                 try? await Task.sleep(for: .milliseconds(10))
             }
         }
-        guard !Task.isCancelled,
+        guard !Task.isCancelled, stillCurrent(),
               searchFillGeneration == requestGeneration else { return }
         guard poolActive, let pin = activeSessionPin,
               requireCurrentSession(pin) else { return }
@@ -1358,7 +1391,7 @@ final class ChannelViewModel {
         }
         searchResultEpisodes = newestEpisodes
         var seenCursors: Set<String> = []
-        while poolActive, !Task.isCancelled, !allEpisodesComplete,
+        while poolActive, !Task.isCancelled, stillCurrent(), !allEpisodesComplete,
               searchFillGeneration == fillGeneration {
             guard let cursor = newestNextCursor else { break }
             if !seenCursors.insert(cursor).inserted {
@@ -1368,19 +1401,19 @@ final class ChannelViewModel {
                 await fallbackDirect(generation: generation, pin: pin)
                 return
             }
-            while pageFetchInFlight && !Task.isCancelled {
+            while pageFetchInFlight && !Task.isCancelled && stillCurrent() {
                 try? await Task.sleep(for: .milliseconds(10))
             }
-            guard poolActive, !allEpisodesComplete, !Task.isCancelled,
+            guard poolActive, !allEpisodesComplete, !Task.isCancelled, stillCurrent(),
                   searchFillGeneration == fillGeneration,
                   requireCurrentSession(pin) else { return }
             let generation = loadGeneration
             await loadNewestNextPage(cursor, generation: generation, pin: pin)
             if !poolActive { return }
             if loadGeneration != generation { return }
-            if searchFillGeneration != fillGeneration { return }
+            if searchFillGeneration != fillGeneration || !stillCurrent() { return }
         }
-        if poolActive, !Task.isCancelled, searchFillGeneration == fillGeneration,
+        if poolActive, !Task.isCancelled, stillCurrent(), searchFillGeneration == fillGeneration,
            newestNextCursor == nil {
             if poolHistoryComplete {
                 if !allEpisodesComplete {
@@ -1397,6 +1430,98 @@ final class ChannelViewModel {
                     : newestEpisodes
             }
         }
+    }
+
+    /// Finds an episode for a shared Player link after loading as much of the
+    /// feed as needed. A newer resolution/cancellation supersedes older
+    /// lookup/paging work and releases search-only state. Returns nil when the
+    /// address failed, the episode is not present, or the intent was
+    /// superseded; the shared model's load runs in its own task so cancelling
+    /// the link task cannot poison the session entry's prepared state.
+    func resolveEpisodeForDeepLink(enclosureURL targetEnclosureURL: String) async -> FeedEpisodeRow? {
+        deepLinkLookupGeneration &+= 1
+        let generation = deepLinkLookupGeneration
+        activeDeepLinkLookupTask?.cancel()
+        activeDeepLinkLookupTask = nil
+        if searchResultsActive { endSearch() }
+        let loadTask: Task<FeedEpisodeRow?, Never> = Task { [weak self] in
+            guard let self else { return nil }
+            return await self.loadAndFindEpisodeForDeepLink(
+                enclosureURL: targetEnclosureURL,
+                generation: generation
+            )
+        }
+        activeDeepLinkLookupTask = loadTask
+        let found = await withTaskCancellationHandler {
+            await loadTask.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.supersedeDeepLinkLookup(generation)
+            }
+        }
+        if deepLinkLookupGeneration == generation {
+            activeDeepLinkLookupTask = nil
+        }
+        guard !Task.isCancelled, deepLinkLookupGeneration == generation else { return nil }
+        return found
+    }
+
+    /// Cancels any in-flight shared deep-link lookup/paging. Called when a
+    /// share controller is dismissed or superseded by a newer share link.
+    func cancelDeepLinkLookup() {
+        supersedeDeepLinkLookup(deepLinkLookupGeneration)
+    }
+
+    private func supersedeDeepLinkLookup(_ generation: UInt64) {
+        guard deepLinkLookupGeneration == generation else { return }
+        deepLinkLookupGeneration &+= 1
+        activeDeepLinkLookupTask?.cancel()
+        activeDeepLinkLookupTask = nil
+        if searchResultsActive { endSearch() }
+    }
+
+    private func isCurrentDeepLinkLookup(_ generation: UInt64) -> Bool {
+        deepLinkLookupGeneration == generation && !Task.isCancelled
+    }
+
+    private func loadAndFindEpisodeForDeepLink(
+        enclosureURL targetEnclosureURL: String,
+        generation: UInt64
+    ) async -> FeedEpisodeRow? {
+        if !didPrepare {
+            // Keep the shared initial load alive even if this link lookup is
+            // superseded/cancelled; only the lookup itself is cancelled.
+            let prepareTask = Task { [weak self] in
+                await self?.prepare()
+            }
+            await prepareTask.value
+        } else {
+            await waitForInitialLoad()
+        }
+        guard isCurrentDeepLinkLookup(generation) else { return nil }
+        await waitForDirectFallback()
+        guard isCurrentDeepLinkLookup(generation), !sessionInvalidated else { return nil }
+        func find() -> FeedEpisodeRow? {
+            episodes.first { $0.enclosureUrl == targetEnclosureURL }
+                ?? searchResultEpisodes.first { $0.enclosureUrl == targetEnclosureURL }
+                ?? completeNewestEpisodes.first { $0.enclosureUrl == targetEnclosureURL }
+        }
+        if let found = find() { return found }
+        guard poolActive else { return nil }
+        await loadAllNewestForSearch(deepLinkGeneration: generation)
+        guard isCurrentDeepLinkLookup(generation) else { return nil }
+        defer {
+            if searchResultsActive, deepLinkLookupGeneration == generation {
+                endSearch()
+            }
+        }
+        if let found = find() { return found }
+        if !allEpisodesComplete, !poolHistoryComplete, let historyTask = historyFallbackTask {
+            await historyTask.value
+            guard isCurrentDeepLinkLookup(generation) else { return nil }
+            if let found = find() { return found }
+        }
+        return nil
     }
 
     /// Releases the search screen's exclusive display/paging state when the
@@ -1544,6 +1669,8 @@ extension ChannelViewModel {
         isLoading = false
         isLoadingMore = false
         fetchFailed = false
+        accessRestricted = false
+        previewBlocked = false
         cancelAlternatives(clear: true)
         subscriptionChecked = true
         shortShareFetchStarted = true

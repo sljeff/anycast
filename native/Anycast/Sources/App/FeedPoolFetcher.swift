@@ -245,6 +245,58 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         let aborted: Bool
     }
 
+    func fetchPodcastOutcome(
+        url: String,
+        onlyFirstEpisode: Bool = true
+    ) async -> RSSFetchOutcome {
+        let pin = makeFeedPoolSessionPin(auth: auth)
+        let matchesSession = makeFeedPoolSessionGuard(auth: auth, pin: pin)
+        guard api != nil, let auth, let uid = auth.currentUID, !uid.isEmpty else {
+            let outcome = await fallbackFetcher.fetchPodcastOutcome(
+                url: url, onlyFirstEpisode: onlyFirstEpisode
+            )
+            guard !Task.isCancelled, matchesSession() else { return .failed }
+            return outcome
+        }
+        if !Task.isCancelled, matchesSession() {
+            do {
+                let response = try await api!.previewFeedsV2(
+                    expectedUID: uid,
+                    expectedGeneration: pin.generation,
+                    urls: [url]
+                )
+                if let answer = response.feeds?.first, answer.url == url {
+                    if answer.status == .ok,
+                       let feedId = answer.feedId,
+                       let channel = answer.channel,
+                       let syncCursor = answer.syncCursor {
+                        let data = FeedEpisodeMapping.poolImportData(
+                            rssFeedUrl: url,
+                            feedId: feedId,
+                            syncCursor: syncCursor,
+                            channel: channel,
+                            newestEpisode: answer.newestEpisode,
+                            nowEpochMilliseconds: nowEpochMilliseconds()
+                        )
+                        guard matchesSession() else { return .failed }
+                        return .success(data)
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return .failed }
+            }
+        }
+        guard !Task.isCancelled, matchesSession() else { return .failed }
+        let outcome = await fallbackFetcher.fetchPodcastOutcome(
+            url: url, onlyFirstEpisode: onlyFirstEpisode
+        )
+        guard !Task.isCancelled, matchesSession() else { return .failed }
+        if case .success(let data) = outcome {
+            return .success(sanitizeDirect(data))
+        }
+        return outcome
+    }
+
     func fetchPodcasts(
         urls: [String],
         onlyFirstEpisode: Bool = true,

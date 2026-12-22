@@ -4,6 +4,8 @@ import AnycastKit
 /// Empty, failed, and initial loading states participate in the list's flow.
 final class ChannelStateCell: UICollectionViewCell {
     static let reuseIdentifier = "ChannelStateCell"
+    static let accessRestrictedMessage =
+        "This podcast's host restricts external apps from loading its feed."
     private let state = EmptyStateView()
     private let spinner = UIActivityIndicatorView(style: .large)
     private var kind = ChannelViewController.StateKind.waiting
@@ -26,13 +28,15 @@ final class ChannelStateCell: UICollectionViewCell {
         state.isHidden = false
         spinner.stopAnimating()
         switch kind {
-        case .error:
-            let button = AnycastButton.make(.secondary, title: "Retry", image: UIImage(systemName: "arrow.clockwise"))
+        case .error, .accessRestricted:
+            let button = AnycastButton.make(.secondary, title: "Retry", image: AppIcons.retry)
             button.accessibilityIdentifier = "channel-retry"
             button.addAction(UIAction { _ in retry() }, for: .touchUpInside)
             state.configure(.init(
                 title: "Couldn’t load this show.",
-                message: "This feed may no longer work.",
+                message: kind == .accessRestricted
+                    ? Self.accessRestrictedMessage
+                    : "This feed may no longer work.",
                 actions: [button]
             ))
         case .empty:

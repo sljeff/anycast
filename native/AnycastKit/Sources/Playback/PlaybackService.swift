@@ -336,7 +336,7 @@ public final class PlaybackService {
     /// Play a specific episode (queue head, inbox play, search play): the
     /// full path — pointer, history, load, activate, play.
     public func playByEpisode(_ episode: PlaylistEpisodeRow) async {
-        guard let playlistId = episode.playlistId else { return }
+        guard !Task.isCancelled, let playlistId = episode.playlistId else { return }
         seekGeneration &+= 1
         beginPlaybackSelection()
         wantsPlayback = true
@@ -346,27 +346,30 @@ public final class PlaybackService {
         initProgress()
         if queue.first?.enclosureUrl != episode.enclosureUrl {
             let rows = (try? await store.episodes(playlistId: playlistId)) ?? []
-            guard generation == playbackGeneration else { return }
+            guard generation == playbackGeneration, !Task.isCancelled else { return }
             queue = rows
         }
 
         try? await store.insertHistory(episode: episode)
-        guard generation == playbackGeneration else { return }
+        guard generation == playbackGeneration, !Task.isCancelled else { return }
         trackStoreWrite { try await self.store.savePointer(playlistId: playlistId) }
 
         await setByEpisodeInner(episode)
         // A clear() while the cache lookup inside setByEpisodeInner was
         // suspended already emptied the player; the load was dropped by the
         // identity guard there. Do not re-activate the audio session for an
-        // episode that is no longer current.
-        guard generation == playbackGeneration else { return }
+        // episode that is no longer current or a superseded/cancelled intent.
+        guard generation == playbackGeneration, !Task.isCancelled else { return }
         await resumeLoadedItem()
     }
 
     private func resumeLoadedItem() async {
+        guard !Task.isCancelled else { return }
+        let generation = playbackGeneration
         guard let identifier = mediaSession?.id, wantsPlayback else { return }
         await session.activateForPlayback()
-        guard mediaSession?.id == identifier, wantsPlayback else { return }
+        guard !Task.isCancelled, generation == playbackGeneration,
+              mediaSession?.id == identifier, wantsPlayback else { return }
         clearPlaybackError()
         engine.playImmediately()
         // As in play(): the tapped card's glyph flips without waiting for
@@ -399,7 +402,7 @@ public final class PlaybackService {
     }
 
     private func setByEpisodeInner(_ episode: PlaylistEpisodeRow) async {
-        guard let urlString = episode.enclosureUrl else { return }
+        guard !Task.isCancelled, let urlString = episode.enclosureUrl else { return }
         let initialPosition = episode.playedDuration ?? 0
         trustedPosition = initialPosition
         lastProgressPersistAt = nowMilliseconds()
@@ -419,9 +422,10 @@ public final class PlaybackService {
 
         let generation = playbackGeneration
         await cache.selectPlayback(url: urlString)
-        guard generation == playbackGeneration else { return }
+        guard generation == playbackGeneration, !Task.isCancelled else { return }
         let source = await cache.playbackSource(for: urlString)
-        guard generation == playbackGeneration, currentEpisode?.enclosureUrl == urlString else { return }
+        guard generation == playbackGeneration, !Task.isCancelled,
+              currentEpisode?.enclosureUrl == urlString else { return }
         load(source, for: urlString)
     }
 
@@ -571,7 +575,7 @@ public final class PlaybackService {
     }
 
     public func seek(_ positionMilliseconds: Int64) async {
-        guard let episode = currentEpisode else { return }
+        guard !Task.isCancelled, let episode = currentEpisode else { return }
         seekGeneration &+= 1
         let target = max(0, positionMilliseconds)
         wantsPlayback = true
@@ -592,7 +596,7 @@ public final class PlaybackService {
             assignCurrentEpisode(updated)
             applyOptimisticSeekPosition(target)
             await setByEpisodeInner(updated)
-            guard generation == playbackGeneration else { return }
+            guard generation == playbackGeneration, !Task.isCancelled else { return }
             await resumeLoadedItem()
         }
     }

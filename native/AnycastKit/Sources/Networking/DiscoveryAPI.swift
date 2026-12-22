@@ -814,6 +814,8 @@ public enum DiscoveryFeedURLPolicy {
         "itunes.apple.com",
         "xiaoyuzhoufm.com",
         "www.xiaoyuzhoufm.com",
+        "anycast.website",
+        "anycast-share.com",
     ]
 
     public static func validatedFeedURL(_ raw: String?) -> String? {
@@ -839,7 +841,10 @@ public enum DiscoveryFeedURLPolicy {
         var host = rawHost.lowercased()
         while host.hasSuffix(".") { host.removeLast() }
         guard !host.isEmpty else { return true }
-        return directoryHosts.contains(host) || host.hasSuffix(".xiaoyuzhoufm.com")
+        return directoryHosts.contains(host)
+            || host.hasSuffix(".xiaoyuzhoufm.com")
+            || host.hasSuffix(".anycast.website")
+            || host.hasSuffix(".anycast-share.com")
     }
 }
 

@@ -6,7 +6,7 @@ import AnycastKit
 @MainActor
 final class ChannelViewController: UIViewController {
     nonisolated enum StateKind: Hashable, Sendable {
-        case loading, waiting, empty, error, noChannel
+        case loading, waiting, empty, error, accessRestricted, noChannel
         case skeleton(Int)
     }
     nonisolated enum Item: Hashable, Sendable {
@@ -20,6 +20,17 @@ final class ChannelViewController: UIViewController {
     private let context: UIContext
     private let configuredRSSFeedURL: String?
     private let configuredSeed: SubscriptionRow?
+    private let autoPlayEnclosureURL: String?
+    private let deepLinkStartSeconds: Int?
+    private var deepLinkTask: Task<Void, Never>?
+    private var deepLinkStarted = false
+    private var deepLinkCancelled = false
+    private var deepLinkInFlight = false
+    private var deepLinkGeneration: UInt64 = 0
+    /// Root-owned intent validity, checked before lookup, playlist/play, and seek.
+    private let isDeepLinkIntentValid: () -> Bool
+    /// Test seam: deep links can verify playback without presenting the player.
+    var opensPlayerPageForDeepLink = true
     private var viewModel: ChannelViewModel?
     private let collectionView: ListActionCollectionView
     private let playerBar: PlayerBarView
@@ -92,14 +103,27 @@ final class ChannelViewController: UIViewController {
         self.context = context
         self.configuredRSSFeedURL = nil
         self.configuredSeed = nil
+        self.autoPlayEnclosureURL = nil
+        self.deepLinkStartSeconds = nil
+        self.isDeepLinkIntentValid = { true }
         (collectionView, playerBar, playerBarHeight) = Self.makeCoreViews(context: context)
         super.init(nibName: nil, bundle: nil)
     }
 
-    init(context: UIContext, rssFeedURL: String, seed: SubscriptionRow? = nil) {
+    init(
+        context: UIContext,
+        rssFeedURL: String,
+        seed: SubscriptionRow? = nil,
+        autoPlayEnclosureURL: String? = nil,
+        startSeconds: Int? = nil,
+        isDeepLinkIntentValid: (() -> Bool)? = nil
+    ) {
         self.context = context
         self.configuredRSSFeedURL = rssFeedURL
         self.configuredSeed = seed
+        self.autoPlayEnclosureURL = autoPlayEnclosureURL
+        self.deepLinkStartSeconds = startSeconds
+        self.isDeepLinkIntentValid = isDeepLinkIntentValid ?? { true }
         (collectionView, playerBar, playerBarHeight) = Self.makeCoreViews(context: context)
         super.init(nibName: nil, bundle: nil)
     }
@@ -108,14 +132,31 @@ final class ChannelViewController: UIViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     /// Present factory used by the card/detail paths (card.dart:311-318).
+    @discardableResult
     static func present(
         from presenter: UIViewController,
         context: UIContext,
         rssFeedURL: String,
-        seed: SubscriptionRow? = nil
-    ) {
-        let controller = ChannelViewController(context: context, rssFeedURL: rssFeedURL, seed: seed)
-        AppSheets.presentExpand(controller, from: presenter)
+        seed: SubscriptionRow? = nil,
+        autoPlayEnclosureURL: String? = nil,
+        startSeconds: Int? = nil,
+        isDeepLinkIntentValid: (() -> Bool)? = nil,
+        presentationCompletion: (() -> Void)? = nil
+    ) -> ChannelViewController {
+        let controller = ChannelViewController(
+            context: context,
+            rssFeedURL: rssFeedURL,
+            seed: seed,
+            autoPlayEnclosureURL: autoPlayEnclosureURL,
+            startSeconds: startSeconds,
+            isDeepLinkIntentValid: isDeepLinkIntentValid
+        )
+        AppSheets.presentExpand(
+            controller,
+            from: presenter,
+            completion: presentationCompletion
+        )
+        return controller
     }
 
     private static func makeCoreViews(context: UIContext) -> (ListActionCollectionView, PlayerBarView, NSLayoutConstraint) {
@@ -135,7 +176,10 @@ final class ChannelViewController: UIViewController {
         Theme.installPageBase(on: view)
         sheetPresentationController?.prefersGrabberVisible = true
         buildViewHierarchy()
-        resolveChannel()
+        if !deepLinkCancelled {
+            resolveChannel()
+            startDeepLinkIfNeeded()
+        }
         collectionView.setCollectionViewLayout(makeLayout(), animated: false)
         configureDataSource()
         configureActionController()
@@ -150,6 +194,7 @@ final class ChannelViewController: UIViewController {
             _ = model.episodes
             _ = model.isLoading
             _ = model.fetchFailed
+            _ = model.accessRestricted
             _ = model.subscribed
             _ = model.subscriptionChecked
             _ = model.isLoadingMore
@@ -172,6 +217,80 @@ final class ChannelViewController: UIViewController {
             let api = context.api
             let rssFeedURL = model.rssFeedURL
             model.prefetchShortShareURL { await api.createChannelShareV2(rssFeedURL: rssFeedURL) }
+        }
+    }
+
+    /// Cancels any in-flight episode lookup/playlist add/playback for this
+    /// share presentation (newer share deep link, dismissal, or test teardown).
+    /// Terminal latch: cancelling before `loadViewIfNeeded()` permanently
+    /// prevents the deep-link task (and its initial channel load) from starting.
+    func cancelDeepLinkLookup() {
+        deepLinkCancelled = true
+        deepLinkGeneration &+= 1
+        let wasInFlight = deepLinkInFlight
+        deepLinkInFlight = false
+        deepLinkTask?.cancel()
+        deepLinkTask = nil
+        if wasInFlight {
+            viewModel?.cancelDeepLinkLookup()
+        }
+    }
+
+    private func isDeepLinkCurrent(_ generation: UInt64) -> Bool {
+        !deepLinkCancelled &&
+            generation == deepLinkGeneration &&
+            !isBeingDismissed &&
+            !isMovingFromParent &&
+            isDeepLinkIntentValid()
+    }
+
+    private func startDeepLinkIfNeeded() {
+        guard !deepLinkCancelled,
+              !deepLinkStarted,
+              let enclosureURL = autoPlayEnclosureURL,
+              let model = viewModel,
+              isDeepLinkIntentValid()
+        else { return }
+        deepLinkStarted = true
+        deepLinkInFlight = true
+        deepLinkGeneration &+= 1
+        let generation = deepLinkGeneration
+        let startSeconds = deepLinkStartSeconds
+        deepLinkTask = Task { [weak self] in
+            defer { self?.deepLinkInFlight = false }
+            guard let self, !Task.isCancelled, self.isDeepLinkCurrent(generation) else { return }
+            let episode = await model.resolveEpisodeForDeepLink(enclosureURL: enclosureURL)
+            guard !Task.isCancelled, self.isDeepLinkCurrent(generation), let episode else { return }
+            guard let binder = self.binder else { return }
+            guard !Task.isCancelled, self.isDeepLinkCurrent(generation) else { return }
+            // Check root intent validity immediately before playlist mutation.
+            guard self.isDeepLinkIntentValid() else { return }
+            guard let row = await binder.addToTop(episode) else { return }
+            guard !Task.isCancelled, self.isDeepLinkCurrent(generation) else { return }
+            var playable = row
+            if let startSeconds {
+                playable.playedDuration = Int64(startSeconds) * 1_000
+            }
+            guard !Task.isCancelled, self.isDeepLinkCurrent(generation),
+                  self.isDeepLinkIntentValid()
+            else { return }
+            await self.context.playback.playByEpisode(playable)
+            guard !Task.isCancelled, self.isDeepLinkCurrent(generation) else { return }
+            let targetEnclosureURL = episode.enclosureUrl ?? enclosureURL
+            if let startSeconds {
+                // Before seeking, verify both that this intent is still current
+                // and that playback actually selected the target episode.
+                guard !Task.isCancelled, self.isDeepLinkCurrent(generation),
+                      self.context.playback.currentEpisode?.enclosureUrl == targetEnclosureURL
+                else { return }
+                await self.context.playback.seek(Int64(startSeconds) * 1_000)
+                guard !Task.isCancelled, self.isDeepLinkCurrent(generation),
+                      self.context.playback.currentEpisode?.enclosureUrl == targetEnclosureURL
+                else { return }
+            }
+            if self.opensPlayerPageForDeepLink, self.presentedViewController == nil {
+                self.context.openPlayerPage(from: self)
+            }
         }
     }
 
@@ -409,6 +528,9 @@ final class ChannelViewController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         viewModel?.cancelAlternatives(clear: false)
+        if isBeingDismissed || isMovingFromParent {
+            cancelDeepLinkLookup()
+        }
     }
 
     private func refreshPrimaryTitle() {
@@ -485,7 +607,12 @@ final class ChannelViewController: UIViewController {
                                                   hasTitle: model.hasTitle, skeletonDue: skeletonDelay.isDue) {
                 case .skeleton: states = (0..<Self.skeletonRowCount).map { .skeleton($0) }
                 case .blank: states = [model.hasTitle ? .waiting : .loading]
-                case .empty, .rows: states = [model.fetchFailed ? .error : .empty]
+                case .empty, .rows:
+                    if model.accessRestricted {
+                        states = [.accessRestricted]
+                    } else {
+                        states = [model.fetchFailed ? .error : .empty]
+                    }
                 }
             } else { states = [.noChannel] }
             snapshot.appendItems(states.map { .state($0) }, toSection: 1)
