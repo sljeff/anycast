@@ -230,6 +230,7 @@ final class PlayerProgressBarView: UIControl {
         isAccessibilityElement = true
         accessibilityTraits = [.adjustable]
         accessibilityLabel = "Playback position"
+        accessibilityIdentifier = "player-progress"
         isExclusiveTouch = true
         // Beat the cover container for spare vertical space in the .fill
         // stack — the bar must stay at its intrinsic height.

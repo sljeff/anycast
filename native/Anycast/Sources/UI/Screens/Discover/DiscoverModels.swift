@@ -120,7 +120,8 @@ nonisolated struct DiscoverChannelCache: Sendable {
     init(directory: URL) { self.directory = directory }
 
     static let shared = DiscoverChannelCache(
-        directory: (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        directory: (E2ELaunch.cacheDirectory
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("DiscoverChannels", isDirectory: true)
     )

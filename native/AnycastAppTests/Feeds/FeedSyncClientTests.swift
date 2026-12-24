@@ -498,7 +498,7 @@ struct FeedSyncClientTests {
         #expect(feeds[1]["since_pub_date_ms"] is NSNull)
     }
 
-    @Test("Signed-in empty subscription list makes no sync request")
+    @Test("Empty subscription list makes no sync request signed in or out")
     func emptySubscriptionsMakeNoSyncRequest() async throws {
         let context = try await makeContext(
             subscriptions: [],
@@ -519,7 +519,7 @@ struct FeedSyncClientTests {
         context.auth.setCurrentUID(nil)
         let signedOut = await context.client.performSync()
         #expect(!signedOut.responseReceived)
-        #expect(WireProtocol.apiRecords().isEmpty, "signed out makes no sync request")
+        #expect(WireProtocol.apiRecords().isEmpty, "empty subscription list makes no request signed out")
     }
 
     @Test("Local libraries over 500 feeds are sliced into sequential requests")
@@ -1028,10 +1028,15 @@ struct FeedSyncClientTests {
 
     // MARK: - Direct-only and local boundary discipline
 
-    @Test("direct_only fetches only that source and deletes its cursor only on success")
-    func directOnlySingleFallback() async throws {
+    @Test("public direct_only never fetches RSS; it preserves local cache and marks retryable")
+    func directOnlyPublicNeverDirectFetches() async throws {
         let a = "https://direct-a.example/feed.xml"
         let b = "https://direct-b.example/feed.xml"
+        let localEpisode = FeedEpisodeRow(
+            title: "Saved Episode",
+            enclosureUrl: "https://direct-a.example/saved.mp3",
+            rssFeedUrl: a
+        )
         let context = try await makeContext(
             subscriptions: [
                 SubscriptionRow(rssFeedUrl: a, title: "A"),
@@ -1046,39 +1051,338 @@ struct FeedSyncClientTests {
             }
         )
         defer { cleanup(context) }
+        try await context.database.feedRepository().insertMany([localEpisode])
         let outcome = await context.client.performSync()
         #expect(outcome.responseReceived)
-        #expect(outcome.usedDirectFetch)
+        #expect(!outcome.usedDirectFetch)
+        #expect(outcome.failed)
+        #expect(outcome.retryable)
         #expect(WireProtocol.apiRecords().count == 1)
-        #expect(WireProtocol.rssRecords().count == 1)
-        #expect(WireProtocol.rssRecords().first?.url.absoluteString == a)
-        #expect(try await context.database.feedRepository().count() == 1)
-        #expect(try await context.database.subscriptionRepository().get(byRSSFeedURL: a)?.title == "Feed Show")
-        #expect(try await cursor(context, a) == nil)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Saved Episode"])
+        #expect(try await context.database.subscriptionRepository().get(byRSSFeedURL: a)?.title == "A")
+        #expect(try await cursor(context, a) == "cursor-old")
         #expect(try await cursor(context, b) == "cursor-old")
     }
 
-    @Test("A failed direct fetch preserves the existing cursor")
-    func directFailurePreservesCursor() async throws {
-        let a = "https://direct-fail.example/feed.xml"
+    @Test("Signed-out anonymous sync succeeds with no cache, no Authorization and zero direct RSS")
+    func signedOutAnonymousSyncColdSuccess() async throws {
+        let a = "https://signed-out-cold.example/feed.xml"
         let context = try await makeContext(
             subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            seedSyncStates: false,
+            signedIn: false,
             handler: { record in
-                if record.isFeedSyncAPI {
-                    return FeedSyncFixtures.okResponse(feeds: [
-                        FeedSyncFixtures.directOnly(a, reason: "blocked_upstream"),
-                    ])
-                }
-                return .failure(.cannotFindHost)
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                #expect(record.headers["Authorization"] == nil)
+                #expect(record.token == nil)
+                let feed = FeedSyncFixtures.requestFeed(record, url: a)
+                #expect(feed?["sync_cursor"] is NSNull)
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        channel: FeedSyncFixtures.channelWithTitle("Anonymous Show"),
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "anon-guid",
+                                enclosureURL: "https://signed-out-cold.example/ep.mp3",
+                                title: "Anonymous Episode"
+                            ),
+                        ],
+                        cursor: "cursor-anon"
+                    ),
+                ])
             }
         )
         defer { cleanup(context) }
         let outcome = await context.client.performSync()
         #expect(outcome.responseReceived)
-        #expect(outcome.usedDirectFetch)
-        #expect(!outcome.changed)
+        #expect(!outcome.failed)
+        #expect(!outcome.retryable)
+        #expect(!outcome.usedDirectFetch)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        let records = WireProtocol.apiRecords()
+        #expect(records.count == 1)
+        #expect(records.first?.token == nil)
+        #expect(records.first?.headers["Authorization"] == nil)
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Anonymous Episode"])
+        #expect(try await context.database.subscriptionRepository().get(byRSSFeedURL: a)?.title == "Anonymous Show")
+        #expect(try await cursor(context, a) == "cursor-anon")
+    }
+
+    @Test("Signed-out anonymous sync sends existing cursor and preserves cached local rows")
+    func signedOutAnonymousSyncExistingCursor() async throws {
+        let a = "https://signed-out-cursor.example/feed.xml"
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            seedSyncStates: true,
+            signedIn: false,
+            handler: { record in
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                #expect(record.headers["Authorization"] == nil)
+                let feed = FeedSyncFixtures.requestFeed(record, url: a)
+                #expect(feed?["sync_cursor"] as? String == "cursor-old")
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "anon-refresh",
+                                enclosureURL: "https://signed-out-cursor.example/new.mp3",
+                                title: "New Episode"
+                            ),
+                        ],
+                        cursor: "cursor-new"
+                    ),
+                ])
+            }
+        )
+        defer { cleanup(context) }
+        try await context.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Cached Episode",
+                enclosureUrl: "https://signed-out-cursor.example/local.mp3",
+                rssFeedUrl: a
+            ),
+        ])
+        let outcome = await context.client.performSync()
+        #expect(outcome.responseReceived)
+        #expect(!outcome.failed)
+        #expect(!outcome.usedDirectFetch)
+        #expect(WireProtocol.apiRecords().map(\.token) == [nil])
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await cursor(context, a) == "cursor-new")
+        let titles = Set(try await context.database.feedRepository().listAll().compactMap(\.title))
+        #expect(titles.contains("Cached Episode"))
+        #expect(titles.contains("New Episode"))
+    }
+
+    @Test("Signed-out anonymous sync pages with has_more without Authorization or RSS")
+    func signedOutAnonymousSyncPaging() async throws {
+        let a = "https://signed-out-paging.example/feed.xml"
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            seedSyncStates: false,
+            signedIn: false,
+            handler: { record in
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                #expect(record.headers["Authorization"] == nil)
+                let cursor = FeedSyncFixtures.requestFeed(record, url: a)?["sync_cursor"]
+                if cursor is NSNull {
+                    return FeedSyncFixtures.okResponse(hasMore: true, feeds: [
+                        FeedSyncFixtures.updated(
+                            a,
+                            episodes: [
+                                FeedSyncFixtures.episode(
+                                    guid: "page-1",
+                                    enclosureURL: "https://signed-out-paging.example/1.mp3",
+                                    title: "Page 1"
+                                ),
+                            ],
+                            cursor: "cursor-1",
+                            hasMore: true
+                        ),
+                    ])
+                }
+                #expect(cursor as? String == "cursor-1")
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "page-2",
+                                enclosureURL: "https://signed-out-paging.example/2.mp3",
+                                title: "Page 2"
+                            ),
+                        ],
+                        cursor: "cursor-2"
+                    ),
+                ])
+            }
+        )
+        defer { cleanup(context) }
+        let outcome = await context.client.performSync()
+        #expect(outcome.responseReceived)
+        #expect(!outcome.failed)
+        #expect(!outcome.usedDirectFetch)
+        let records = WireProtocol.apiRecords()
+        #expect(records.count == 2)
+        #expect(records.allSatisfy { $0.token == nil && $0.headers["Authorization"] == nil })
+        #expect(WireProtocol.rssRecords().isEmpty)
+        let titles = Set(try await context.database.feedRepository().listAll().compactMap(\.title))
+        #expect(titles == ["Page 1", "Page 2"])
+        #expect(try await cursor(context, a) == "cursor-2")
+    }
+
+    @Test("Signed-out anonymous sync failure keeps cache and retries without Authorization or RSS")
+    func signedOutAnonymousSyncFailureAndRetry() async throws {
+        let a = "https://signed-out-fail.example/feed.xml"
+        let calls = Locked(0)
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            seedSyncStates: true,
+            signedIn: false,
+            handler: { record in
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                #expect(record.headers["Authorization"] == nil)
+                let call = calls.get() + 1
+                calls.set(call)
+                if call == 1 { return .text(status: 503, "backend down") }
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "retry-guid",
+                                enclosureURL: "https://signed-out-fail.example/retry.mp3",
+                                title: "After Retry"
+                            ),
+                        ],
+                        cursor: "cursor-retry"
+                    ),
+                ])
+            }
+        )
+        defer { cleanup(context) }
+        try await context.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Cached Failure Episode",
+                enclosureUrl: "https://signed-out-fail.example/local.mp3",
+                rssFeedUrl: a
+            ),
+        ])
+        let failed = await context.client.performSync()
+        #expect(failed.failed)
+        #expect(failed.retryable)
+        #expect(!failed.usedDirectFetch)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Cached Failure Episode"])
         #expect(try await cursor(context, a) == "cursor-old")
+
+        let retried = await context.client.performSync()
+        #expect(retried.responseReceived)
+        #expect(!retried.failed)
+        #expect(!retried.retryable)
+        #expect(!retried.usedDirectFetch)
+        #expect(WireProtocol.apiRecords().allSatisfy { $0.token == nil })
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await cursor(context, a) == "cursor-retry")
+        let titles = Set(try await context.database.feedRepository().listAll().compactMap(\.title))
+        #expect(titles.contains("Cached Failure Episode"))
+        #expect(titles.contains("After Retry"))
+    }
+
+    @Test("Signing in during an anonymous sync round cancels writes and cursors")
+    func signedOutAnonymousSwitchCancelsInFlightRound() async throws {
+        let a = "https://signed-out-switch.example/feed.xml"
+        let gate = DispatchSemaphore(value: 0)
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            seedSyncStates: false,
+            signedIn: false,
+            handler: { record in
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                #expect(record.headers["Authorization"] == nil)
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "stale-anon",
+                                enclosureURL: "https://signed-out-switch.example/stale.mp3",
+                                title: "Stale"
+                            ),
+                        ],
+                        cursor: "cursor-stale"
+                    ),
+                ]).gated(gate)
+            }
+        )
+        defer { cleanup(context) }
+        let task = Task { await context.client.performSync() }
+        try await waitUntil { WireProtocol.apiRecords().count >= 1 }
+        context.auth.setCurrentUID("uid-b")
+        gate.signal()
+        let outcome = await task.value
+        #expect(!outcome.responseReceived)
+        #expect(!outcome.changed)
         #expect(try await context.database.feedRepository().count() == 0)
+        #expect(try await cursor(context, a) == nil)
+        #expect(WireProtocol.rssRecords().isEmpty)
+    }
+
+    @Test("Signed-out local/private boundary sources still use the local direct reader")
+    func signedOutBoundaryStillDirectFetches() async throws {
+        let localURL = "http://localhost:8080/feed.xml"
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: localURL, title: "Local")],
+            signedIn: false,
+            handler: { record in
+                if record.isFeedSyncAPI { return .text(status: 500, "no API") }
+                return FeedSyncFixtures.rssOutcome()
+            }
+        )
+        defer { cleanup(context) }
+        let outcome = await context.client.performSync()
+        #expect(outcome.usedDirectFetch)
+        #expect(!outcome.responseReceived)
+        #expect(!outcome.failed, "a successful local boundary fetch is not a backend error")
+        #expect(WireProtocol.apiRecords().isEmpty)
+        #expect(WireProtocol.rssRecords().map(\.url.absoluteString) == [localURL])
+        #expect(try await context.database.feedRepository().count() == 1)
+        #expect(try await cursor(context, localURL) == nil)
+    }
+
+    @Test("Backend failure preserves local cache and exposes a retryable outcome; retry recovers")
+    func backendFailurePreservesLocalCacheAndRecovers() async throws {
+        let a = "https://backend-down.example/feed.xml"
+        let failures = Locked(0)
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
+            handler: { record in
+                guard record.isFeedSyncAPI else { return FeedSyncFixtures.rssOutcome() }
+                let call = failures.get() + 1
+                failures.set(call)
+                if call == 1 { return .failure(.notConnectedToInternet) }
+                return FeedSyncFixtures.okResponse(feeds: [
+                    FeedSyncFixtures.updated(
+                        a,
+                        episodes: [
+                            FeedSyncFixtures.episode(
+                                guid: "new-after-retry",
+                                enclosureURL: "https://backend-down.example/new.mp3",
+                                title: "New After Retry"
+                            ),
+                        ],
+                        cursor: "cursor-new"
+                    ),
+                ])
+            }
+        )
+        defer { cleanup(context) }
+        try await context.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Local Cache",
+                enclosureUrl: "https://backend-down.example/local.mp3",
+                rssFeedUrl: a
+            ),
+        ])
+        let failed = await context.client.performSync()
+        #expect(failed.failed)
+        #expect(failed.retryable)
+        #expect(!failed.usedDirectFetch)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Local Cache"])
+        #expect(try await cursor(context, a) == "cursor-old")
+
+        let recovered = await context.client.performSync()
+        #expect(recovered.responseReceived)
+        #expect(!recovered.failed)
+        #expect(!recovered.retryable)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        let titles = Set(try await context.database.feedRepository().listAll().compactMap(\.title))
+        #expect(titles.contains("Local Cache"))
+        #expect(titles.contains("New After Retry"))
     }
 
     @Test("Local boundary URLs bypass the sync body and direct fetch independently")
@@ -1110,49 +1414,6 @@ struct FeedSyncClientTests {
         #expect(try await cursor(context, publicURL) == "cursor-old")
         #expect(try await cursor(context, localURL) == nil)
         #expect(try await cursor(context, credentialsURL) == nil)
-    }
-
-    @Test("Signed-out direct refresh keeps cursors on failure and updates lastUpdated conservatively on success")
-    func signedOutDirectRefreshCursorDiscipline() async throws {
-        let a = "https://signed-out.example/feed.xml"
-        let highLastUpdated: Int64 = 1_800_000_000_000
-        let failing = try await makeContext(
-            subscriptions: [
-                SubscriptionRow(rssFeedUrl: a, title: "A", lastUpdated: highLastUpdated),
-            ],
-            signedIn: false,
-            handler: { record in
-                if record.isFeedSyncAPI { return .text(status: 500, "no API") }
-                return .failure(.notConnectedToInternet)
-            }
-        )
-        defer { cleanup(failing) }
-        let failedOutcome = await failing.client.performSync()
-        #expect(failedOutcome.usedDirectFetch)
-        #expect(!failedOutcome.responseReceived)
-        #expect(WireProtocol.apiRecords().isEmpty)
-        #expect(try await cursor(failing, a) == "cursor-old")
-        #expect(try await failing.database.feedRepository().count() == 0)
-
-        let succeeding = try await makeContext(
-            subscriptions: [
-                SubscriptionRow(rssFeedUrl: a, title: "A", lastUpdated: highLastUpdated),
-            ],
-            signedIn: false,
-            handler: { record in
-                if record.isFeedSyncAPI { return .text(status: 500, "no API") }
-                return FeedSyncFixtures.rssOutcome()
-            }
-        )
-        defer { cleanup(succeeding) }
-        let successOutcome = await succeeding.client.performSync()
-        #expect(successOutcome.usedDirectFetch)
-        #expect(WireProtocol.apiRecords().isEmpty)
-        #expect(try await succeeding.database.feedRepository().count() == 0,
-                "local-wins skips older episodes while direct success still clears the cursor")
-        #expect(try await cursor(succeeding, a) == nil)
-        let storedSub = try await succeeding.database.subscriptionRepository().get(byRSSFeedURL: a)
-        #expect(storedSub?.lastUpdated == highLastUpdated)
     }
 
     // MARK: - 401, 409, 429, decode, DB write failure
@@ -1325,7 +1586,7 @@ struct FeedSyncClientTests {
         #expect(WireProtocol.rssRecords().isEmpty)
     }
 
-    @Test("Confirmed repeated transport failures open a bounded breaker and allow whole-round direct fallback")
+    @Test("Confirmed repeated transport failures open a bounded breaker without any direct RSS fallback")
     func availabilityCircuitBreaker() async throws {
         let a = "https://breaker.example/feed.xml"
         let apiCalls = Locked(0)
@@ -1357,25 +1618,31 @@ struct FeedSyncClientTests {
         #expect(try await cursor(context, a) == "cursor-old")
 
         let third = await context.client.performSync()
-        #expect(third.usedDirectFetch)
+        #expect(!third.usedDirectFetch)
+        #expect(third.failed)
+        #expect(third.retryable)
         #expect(WireProtocol.apiRecords().count == 3)
-        #expect(WireProtocol.rssRecords().count == 1)
-        #expect(try await cursor(context, a) == nil)
-        #expect(try await context.database.feedRepository().count() == 1)
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(try await cursor(context, a) == "cursor-old")
+        #expect(try await context.database.feedRepository().count() == 0)
 
-        // Circuit open: next round skips API and direct-fetches all sources.
+        // Circuit open: next round skips API, marks retryable, and never
+        // silently direct-fetches the public source.
         let open = await context.client.performSync()
-        #expect(open.usedDirectFetch)
+        #expect(!open.usedDirectFetch)
+        #expect(open.failed)
+        #expect(open.retryable)
         #expect(WireProtocol.apiRecords().count == 3)
-        #expect(WireProtocol.rssRecords().count == 2)
+        #expect(WireProtocol.rssRecords().isEmpty)
 
         // Cooldown expiry: the API is retried; success closes the circuit.
         context.clock.advance(301)
         let halfOpen = await context.client.performSync()
         #expect(halfOpen.responseReceived)
+        #expect(!halfOpen.failed)
         #expect(!halfOpen.usedDirectFetch)
         #expect(WireProtocol.apiRecords().count == 4)
-        #expect(WireProtocol.rssRecords().count == 2)
+        #expect(WireProtocol.rssRecords().isEmpty)
     }
 
     // MARK: - Subscription generation & auth pin
@@ -1429,18 +1696,17 @@ struct FeedSyncClientTests {
                 "stale server cursor must not be written")
     }
 
-    @Test("Unsubscribe and same-URL resubscribe with nil cursor and reused id skips stale direct save")
+    @Test("Unsubscribe and same-URL resubscribe with nil cursor and reused id skips stale local boundary save")
     func resubscribeDuringDirectFetchSkipsStaleSave() async throws {
-        let a = "https://resubscribe-direct.example/feed.xml"
+        let a = "http://localhost:8080/resubscribe-direct/feed.xml"
         let gate = DispatchSemaphore(value: 0)
         let context = try await makeContext(
             subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "Original")],
             seedSyncStates: false,
             handler: { record in
                 if record.isFeedSyncAPI {
-                    return FeedSyncFixtures.okResponse(feeds: [
-                        FeedSyncFixtures.directOnly(a, reason: "blocked_upstream"),
-                    ])
+                    Issue.record("local boundary address must skip the sync API")
+                    return .text(status: 500, "unexpected")
                 }
                 return FeedSyncFixtures.rssOutcome().gated(gate)
             }
@@ -2087,18 +2353,17 @@ struct FeedSyncClientTests {
 
     // MARK: - Cancellation, background & circuit breaker classification
 
-    @Test("Background and task cancellation invalidate in-flight direct saves")
+    @Test("Background and task cancellation invalidate in-flight local boundary saves")
     func backgroundAndCancellationPreventDirectWrites() async throws {
-        let a = "https://background-direct.example/feed.xml"
+        let a = "http://localhost:8080/background-direct/feed.xml"
 
         // Background invalidates the round before the direct transaction commits.
         let backgroundContext = try await makeContext(
             subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
             handler: { record in
                 if record.isFeedSyncAPI {
-                    return FeedSyncFixtures.okResponse(feeds: [
-                        FeedSyncFixtures.directOnly(a, reason: "blocked_upstream"),
-                    ])
+                    Issue.record("local boundary address must skip the sync API")
+                    return .text(status: 500, "unexpected")
                 }
                 return FeedSyncFixtures.rssOutcome()
             }
@@ -2134,11 +2399,10 @@ struct FeedSyncClientTests {
         #expect(try await cancelContext.database.subscriptionRepository().get(byRSSFeedURL: a)?.title == "A")
     }
 
-    @Test("A same-UID new refresh invalidates an in-flight pending direct save")
-    func newRefreshInvalidatesPendingDirectSave() async throws {
+    @Test("Pending recheck receiving public direct_only never fetches RSS and keeps cursor")
+    func pendingRecheckPublicDirectOnlyNeverDirectFetches() async throws {
         let a = "https://new-refresh-direct.example/feed.xml"
         let apiCalls = Locked(0)
-        let gate = DispatchSemaphore(value: 0)
         let context = try await makeContext(
             subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
             handler: { record in
@@ -2155,21 +2419,20 @@ struct FeedSyncClientTests {
                     }
                     return FeedSyncFixtures.okResponse(feeds: [FeedSyncFixtures.unchanged(a)])
                 }
-                return FeedSyncFixtures.rssOutcome().gated(gate)
+                return FeedSyncFixtures.rssOutcome()
             }
         )
         defer { cleanup(context) }
         context.client.pendingRecheckSleep = { _ in }
         _ = await context.client.performSync()
-        try await waitUntil { WireProtocol.rssRecords().count >= 1 }
-        let second = await context.client.performSync()
-        #expect(second.responseReceived)
-        gate.signal()
+        try await waitUntil { WireProtocol.apiRecords().count >= 2 }
         try await Task.sleep(for: .milliseconds(100))
-        #expect(WireProtocol.apiRecords().count == 3)
-        #expect(WireProtocol.rssRecords().count == 1)
+        #expect(WireProtocol.rssRecords().isEmpty)
         #expect(try await context.database.feedRepository().count() == 0)
         #expect(try await cursor(context, a) == "cursor-old")
+        let second = await context.client.performSync()
+        #expect(second.responseReceived)
+        #expect(WireProtocol.rssRecords().isEmpty)
         #expect(try await context.database.subscriptionRepository().get(byRSSFeedURL: a)?.title == "A")
     }
 
@@ -2196,15 +2459,18 @@ struct FeedSyncClientTests {
         for _ in 0..<3 {
             let outcome = await tokenContext.client.performSync()
             #expect(!outcome.usedDirectFetch)
-            #expect(!outcome.responseReceived)
+            #expect(outcome.responseReceived, "missing token falls back to anonymous public sync")
+            #expect(!outcome.failed)
         }
-        #expect(apiCount.get() == 0)
+        #expect(apiCount.get() == 3)
         #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(WireProtocol.apiRecords().allSatisfy { $0.token == nil && $0.headers["Authorization"] == nil })
         tokenFailing.set(false)
         let tokenRecovered = await tokenContext.client.performSync()
         #expect(tokenRecovered.responseReceived)
         #expect(!tokenRecovered.usedDirectFetch)
-        #expect(apiCount.get() == 1)
+        #expect(apiCount.get() == 4)
+        #expect(WireProtocol.apiRecords().last?.token == "token-ok")
         #expect(WireProtocol.rssRecords().isEmpty)
 
         // Three cancelled transport failures followed by a normal round.
@@ -2354,6 +2620,85 @@ struct FeedSyncClientTests {
         gate.signal()
         try await waitUntil { !refresh.isRefreshing }
         #expect(WireProtocol.apiRecords().count == 1)
+    }
+
+    @Test("Backend failure keeps cached Inbox rows visible with Retry; retry clears the banner")
+    func inboxBackendFailureShowsLocalCacheAndRetry() async throws {
+        let feedURL = "https://feeds.example.test/inbox-failure.xml"
+        let apiCalls = Locked(0)
+        let handler: @Sendable (WireProtocol.Recorded) -> WireProtocol.Outcome = { record in
+            guard record.isFeedSyncAPI else {
+                Issue.record("Inbox failure must not fetch public RSS")
+                return FeedSyncFixtures.rssOutcome()
+            }
+            let count = apiCalls.get() + 1
+            apiCalls.set(count)
+            if count == 1 { return .text(status: 503, "backend down") }
+            return FeedSyncFixtures.okResponse(feeds: [FeedSyncFixtures.unchanged(feedURL)])
+        }
+        let context = try await makeContext(
+            subscriptions: [SubscriptionRow(rssFeedUrl: feedURL, title: "Show")],
+            seedSyncStates: false,
+            handler: handler
+        )
+        defer { cleanup(context) }
+        try await context.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Episode",
+                description: "Saved description",
+                enclosureUrl: "https://feeds.example.test/saved.mp3",
+                pubDate: 1_700_000_000_000,
+                rssFeedUrl: feedURL
+            ),
+        ])
+        let host = try await makeInboxPage(context)
+        defer {
+            host.window.isHidden = true
+            host.window.rootViewController = nil
+        }
+        try await waitUntil { WireProtocol.apiRecords().count >= 1 && host.page.syncNeedsRetry }
+        let retry = try #require(
+            Self.descendant(in: host.page.view) {
+                ($0 as? UIButton)?.accessibilityIdentifier == "inbox-retry"
+            } as? UIButton
+        )
+        #expect(!retry.isHidden)
+        let status = try #require(
+            Self.descendant(in: host.page.view) {
+                ($0 as? UILabel)?.accessibilityIdentifier == "header-status"
+            } as? UILabel
+        )
+        #expect(status.text == "Couldn't update")
+        try await waitUntil {
+            Self.descendant(in: host.page.view) { view in
+                (view as? UILabel)?.text == "Saved Episode"
+            } != nil
+        }
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Saved Episode"])
+        #expect(WireProtocol.rssRecords().isEmpty)
+
+        retry.sendActions(for: .touchUpInside)
+        try await waitUntil {
+            WireProtocol.apiRecords().count >= 2 && !host.page.syncNeedsRetry
+        }
+        #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Saved Episode"])
+        #expect(WireProtocol.rssRecords().isEmpty)
+        #expect(
+            Self.descendant(in: host.page.view) {
+                ($0 as? UIButton)?.accessibilityIdentifier == "inbox-retry"
+            } as? UIButton == nil
+                || Self.descendant(in: host.page.view) {
+                    ($0 as? UIButton)?.accessibilityIdentifier == "inbox-retry"
+                }?.isHidden == true
+        )
+    }
+
+    private static func descendant(in root: UIView, matching: (UIView) -> Bool) -> UIView? {
+        if matching(root) { return root }
+        for child in root.subviews {
+            if let found = descendant(in: child, matching: matching) { return found }
+        }
+        return nil
     }
 
     @Test("Will-enter-foreground is silent and passes the 60-second throttle")

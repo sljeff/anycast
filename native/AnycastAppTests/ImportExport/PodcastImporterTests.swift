@@ -195,7 +195,7 @@ struct PodcastImporterTests {
         // The progress callbacks hop to the main actor; let them land.
         try await Task.sleep(for: .milliseconds(100))
 
-        #expect(finished.sorted() == [8, 10])
+        #expect(finished.sorted() == [4, 8, 10])
         #expect(answered.count == 10)
         #expect(answered[0] == true && answered[9] == true && answered[5] == false)
     }

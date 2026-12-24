@@ -101,6 +101,18 @@ targets:
     # linked. NOTE: xcodegen's target key is `postBuildScripts` — a plain
     # `buildScripts` key is silently dropped and the phase never appears.
     postBuildScripts:
+      - name: Device config integrity
+        # Physical-device builds must ship the real Firebase/RevenueCat
+        # configuration with a matching bundle id and Google callback scheme.
+        # Simulator and CI synthetic-config builds skip this check.
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: false
+        shell: /bin/sh
+        script: |
+          if [ "$PLATFORM_NAME" != "iphoneos" ]; then
+            exit 0
+          fi
+          python3 "$SRCROOT/scripts/check_device_config.py" --app "$TARGET_BUILD_DIR/$WRAPPER_NAME"
       - name: Sentry dSYM Upload
         # Runs only for Release builds with a token present; local Debug
         # builds and CI without credentials skip silently (M1 checklist:

@@ -33,16 +33,15 @@ team="${ANYCAST_PREVIEW_TEAM:-}"
 bundle_id="${ANYCAST_PREVIEW_BUNDLE_ID:-com.kindjeff.anycast.dev}"
 device="${ANYCAST_PREVIEW_DEVICE:-}"
 
+# Physical builds must have complete, matching app configuration; this fails
+# before xcodegen/build when the plists, bundle id or callback do not match.
+
 if [[ -z "$team" ]]; then
   echo "Set ANYCAST_PREVIEW_TEAM (e.g. in native/.preview.env)." >&2
   exit 1
 fi
 
-for file in Anycast/Resources/GoogleService-Info.plist Anycast/Resources/Secrets.plist; do
-  if [[ ! -f "$file" ]]; then
-    echo "warning: $file is missing; sign-in and purchases will be unavailable." >&2
-  fi
-done
+python3 scripts/check_device_config.py --bundle-id "$bundle_id"
 
 out=build/preview
 mkdir -p "$out"
@@ -95,6 +94,7 @@ if ! xcodebuild \
   exit 1
 fi
 app="$out/DerivedData/Build/Products/Debug-iphoneos/Anycast.app"
+python3 scripts/check_device_config.py --app "$app"
 
 if [[ -z "$device" ]]; then
   device="$(xcrun devicectl list devices 2>/dev/null \

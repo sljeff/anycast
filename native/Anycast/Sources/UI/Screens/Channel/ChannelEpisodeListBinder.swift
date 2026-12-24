@@ -331,7 +331,8 @@ final class ChannelEpisodeListBinder {
             layout: .show,
             inPlaylist: inPlaylist,
             nowPlaying: isCurrent ? (playback.isPlaying ? .playing : .paused) : .none,
-            showMeta: meta
+            showMeta: meta,
+            accessibilityIdentity: "channel-episode-\(OpaqueIdentity.digest(enclosureURL))"
         )
         cell.configure(content, actions: detailActions(for: episode))
         cell.onCardTap = { [weak self] in

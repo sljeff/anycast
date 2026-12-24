@@ -2,8 +2,8 @@ import Foundation
 import AnycastKit
 
 /// Immutable identity captured when an import, paste lookup or channel load
-/// starts. Revalidated before every authenticated request and again inside
-/// local database write transactions.
+/// starts. Revalidated before every public request and again inside local
+/// database write transactions.
 nonisolated struct FeedPoolSessionPin: Equatable, Sendable {
     let uid: String?
     let generation: UInt64
@@ -93,15 +93,20 @@ func feedPoolSessionMatches(
     makeFeedPoolSessionGuard(auth: auth, pin: pin)()
 }
 
-/// Batch feed reader for pasted addresses and OPML imports. When a user is
-/// signed in, public addresses are batched (at most 20 per request, 2 batches
-/// in flight) to the preview endpoint; every non-ok answer, error response,
-/// local or credentialed address falls back to the direct RSS reader.
+/// Batch feed reader for pasted addresses and OPML imports. Public addresses
+/// are sent sequentially in batches of at most four to the public preview
+/// endpoint, anonymously (no Authorization) when signed out and with pinned
+/// credentials when available. Public RSS is never fetched directly; only
+/// explicit local/private boundary addresses use the local reader.
 @MainActor
 final class FeedPoolFetcher: PodcastFetchProviding {
 
-    static let maxURLsPerPreviewBatch = 20
-    static let maxConcurrentPreviewBatches = 2
+    /// Backend preview allows at most four inline first fetches and anonymous
+    /// admissions per request. Larger batches would return `limited` or
+    /// `pending` for the overflow, so public imports are chunked to this size.
+    static let maxURLsPerPreviewBatch = 4
+    /// Kept for callers that read the old constant; batches are sequential.
+    static let maxConcurrentPreviewBatches = 1
 
     private struct Batch: Sendable {
         let start: Int
@@ -133,6 +138,9 @@ final class FeedPoolFetcher: PodcastFetchProviding {
     let auth: AuthController?
     let fallbackFetcher: any PodcastFetchProviding
     let nowEpochMilliseconds: @MainActor () -> Int64
+    /// Local Retry-After gate so repeated imports/retries do not hammer the
+    /// public preview endpoint while a rate-limit window is active.
+    private var publicRateLimitedUntilMs: Int64 = 0
 
     init(
         api: APIClient?,
@@ -240,271 +248,328 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         )
     }
 
-    private struct ChunkOutcome: Sendable {
-        let results: [PodcastImportData?]
-        let aborted: Bool
-    }
-
-    func fetchPodcastOutcome(
+    nonisolated func fetchPodcastOutcome(
         url: String,
         onlyFirstEpisode: Bool = true
     ) async -> RSSFetchOutcome {
+        await fetchPodcastOutcomeOnMain(url: url, onlyFirstEpisode: onlyFirstEpisode)
+    }
+
+    private func fetchPodcastOutcomeOnMain(
+        url: String,
+        onlyFirstEpisode: Bool
+    ) async -> RSSFetchOutcome {
         let pin = makeFeedPoolSessionPin(auth: auth)
         let matchesSession = makeFeedPoolSessionGuard(auth: auth, pin: pin)
-        guard api != nil, let auth, let uid = auth.currentUID, !uid.isEmpty else {
+        if FeedSyncURLBoundary.requiresDirectFetch(url) {
             let outcome = await fallbackFetcher.fetchPodcastOutcome(
                 url: url, onlyFirstEpisode: onlyFirstEpisode
             )
             guard !Task.isCancelled, matchesSession() else { return .failed }
+            if case .success(let data) = outcome {
+                return .success(sanitizeDirect(data))
+            }
             return outcome
         }
-        if !Task.isCancelled, matchesSession() {
-            do {
-                let response = try await api!.previewFeedsV2(
-                    expectedUID: uid,
-                    expectedGeneration: pin.generation,
-                    urls: [url]
-                )
-                if let answer = response.feeds?.first, answer.url == url {
-                    if answer.status == .ok,
-                       let feedId = answer.feedId,
-                       let channel = answer.channel,
-                       let syncCursor = answer.syncCursor {
-                        let data = FeedEpisodeMapping.poolImportData(
-                            rssFeedUrl: url,
-                            feedId: feedId,
-                            syncCursor: syncCursor,
-                            channel: channel,
-                            newestEpisode: answer.newestEpisode,
-                            nowEpochMilliseconds: nowEpochMilliseconds()
-                        )
-                        guard matchesSession() else { return .failed }
-                        return .success(data)
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return .failed }
+        guard let api, !Task.isCancelled, matchesSession() else { return .failed }
+        if remainingRateLimitSeconds() != nil { return .failed }
+        do {
+            let response = try await api.previewFeedsOptionalAuthV2(
+                expectedUID: pin.uid,
+                expectedGeneration: pin.generation,
+                urls: [url]
+            )
+            guard !Task.isCancelled else { return .failed }
+            guard matchesSession() else { return .failed }
+            guard let answer = response.feeds?.first, answer.url == url else {
+                return .failed
             }
+            switch answer.status {
+            case .ok:
+                guard let feedId = answer.feedId,
+                      let channel = answer.channel,
+                      let syncCursor = answer.syncCursor
+                else { return .failed }
+                let data = FeedEpisodeMapping.poolImportData(
+                    rssFeedUrl: url,
+                    feedId: feedId,
+                    syncCursor: syncCursor,
+                    channel: channel,
+                    newestEpisode: answer.newestEpisode,
+                    nowEpochMilliseconds: nowEpochMilliseconds()
+                )
+                return .success(data)
+            case .blocked:
+                return .accessRestricted
+            case .pending, .unreachable, .notAFeed, .limited:
+                return .failed
+            }
+        } catch let error as APIClient.APIError where error == .uidMismatch {
+            return .failed
+        } catch let error as V2Error where isRateLimit(error) {
+            recordRateLimit(error.retryAfterSeconds ?? 60)
+            return .failed
+        } catch {
+            guard !Task.isCancelled, matchesSession() else { return .failed }
+            return .failed
         }
-        guard !Task.isCancelled, matchesSession() else { return .failed }
-        let outcome = await fallbackFetcher.fetchPodcastOutcome(
-            url: url, onlyFirstEpisode: onlyFirstEpisode
-        )
-        guard !Task.isCancelled, matchesSession() else { return .failed }
-        if case .success(let data) = outcome {
-            return .success(sanitizeDirect(data))
-        }
-        return outcome
     }
 
-    func fetchPodcasts(
+    nonisolated func fetchPodcasts(
         urls: [String],
         onlyFirstEpisode: Bool = true,
         onBatch: (@Sendable (Int, Int, [PodcastImportData?]) -> Void)? = nil
     ) async -> [PodcastImportData] {
+        await fetchPodcastsOnMain(
+            urls: urls,
+            onlyFirstEpisode: onlyFirstEpisode,
+            onBatch: onBatch
+        )
+    }
+
+    private func fetchPodcastsOnMain(
+        urls: [String],
+        onlyFirstEpisode: Bool,
+        onBatch: (@Sendable (Int, Int, [PodcastImportData?]) -> Void)?
+    ) async -> [PodcastImportData] {
+        let states = await fetchPodcastStatesOnMain(
+            urls: urls,
+            onlyFirstEpisode: onlyFirstEpisode
+        ) { start, total, batchStates in
+            onBatch?(start, total, batchStates.map(\.data))
+        }
+        return states.compactMap(\.data)
+    }
+
+    /// Ordered per-address import outcomes. Public URLs are sent sequentially
+    /// in batches of at most four; duplicate addresses are fetched once and
+    /// retain their original input positions. A 429 stops further public
+    /// requests for its Retry-After window instead of hammering, and never
+    /// falls back to public RSS. Local/private boundary addresses still use
+    /// the local reader.
+    nonisolated func fetchPodcastStates(
+        urls: [String],
+        onlyFirstEpisode: Bool = true,
+        onBatch: (@Sendable (Int, Int, [PodcastFetchState]) -> Void)? = nil
+    ) async -> [PodcastFetchState] {
+        return await fetchPodcastStatesOnMain(
+            urls: urls,
+            onlyFirstEpisode: onlyFirstEpisode,
+            onBatch: onBatch
+        )
+    }
+
+    private func fetchPodcastStatesOnMain(
+        urls: [String],
+        onlyFirstEpisode: Bool,
+        onBatch: (@Sendable (Int, Int, [PodcastFetchState]) -> Void)?
+    ) async -> [PodcastFetchState] {
         guard !urls.isEmpty else { return [] }
         let pin = makeFeedPoolSessionPin(auth: auth)
         let matchesSession = makeFeedPoolSessionGuard(auth: auth, pin: pin)
 
-        guard api != nil, let auth, let uid = auth.currentUID, !uid.isEmpty else {
-            let results = await fallbackFetcher.fetchPodcasts(
-                urls: urls,
-                onlyFirstEpisode: onlyFirstEpisode,
-                onBatch: onBatch
-            )
-            guard !Task.isCancelled, matchesSession() else { return [] }
-            return results
-        }
+        var ordered = Array<PodcastFetchState?>(repeating: nil, count: urls.count)
+        var cache: [String: PodcastFetchState] = [:]
+        var publicPaused = false
+        var pauseState: PodcastFetchState = .waiting
 
-        let batches: [Batch] = stride(
-            from: 0, to: urls.count, by: Self.maxURLsPerPreviewBatch
-        ).map { start in
-            Batch(
-                start: start,
-                urls: Array(urls[start..<min(start + Self.maxURLsPerPreviewBatch, urls.count)])
-            )
-        }
-        var ordered = Array<PodcastImportData?>(repeating: nil, count: urls.count)
-        var aborted = false
-        await withTaskGroup(of: (Int, ChunkOutcome).self) { group in
-            var next = 0
-            var emitIndex = 0
-            var completed: [Int: [PodcastImportData?]] = [:]
-            func addBatch(_ index: Int) {
-                let batch = batches[index]
-                group.addTask { [self] in
-                    let outcome = await fetchChunk(
-                        batch.urls,
-                        onlyFirstEpisode: onlyFirstEpisode,
-                        pin: pin,
-                        matchesSession: matchesSession
-                    )
-                    return (index, outcome)
+        var start = 0
+        while start < urls.count {
+            guard !Task.isCancelled, matchesSession() else { return [] }
+            let end = min(start + Self.maxURLsPerPreviewBatch, urls.count)
+            let chunk = Array(urls[start..<end])
+
+            // Deduplicate within this input-order chunk while recording every
+            // original offset so duplicates receive the same result.
+            var order: [String] = []
+            var offsetsByURL: [String: [Int]] = [:]
+            for (offset, url) in chunk.enumerated() {
+                if offsetsByURL[url] == nil {
+                    order.append(url)
+                    offsetsByURL[url] = [offset]
+                } else {
+                    offsetsByURL[url]?.append(offset)
                 }
             }
-            while next < min(Self.maxConcurrentPreviewBatches, batches.count) {
-                addBatch(next)
-                next += 1
-            }
-            while let (index, outcome) = await group.next() {
-                if aborted { continue }
-                if outcome.aborted || !matchesSession() {
-                    aborted = true
-                    group.cancelAll()
+
+            var chunkStates = Array<PodcastFetchState?>(repeating: nil, count: chunk.count)
+            var pendingPublic: [(url: String, offsets: [Int])] = []
+            var pendingBoundary: [(url: String, offsets: [Int])] = []
+
+            for url in order {
+                let offsets = offsetsByURL[url] ?? []
+                if let cached = cache[url] {
+                    for offset in offsets { chunkStates[offset] = cached }
                     continue
                 }
-                completed[index] = outcome.results
-                if next < batches.count {
-                    if matchesSession() {
-                        addBatch(next)
-                        next += 1
+                if FeedSyncURLBoundary.requiresDirectFetch(url) {
+                    pendingBoundary.append((url, offsets))
+                } else if publicPaused {
+                    let state: PodcastFetchState
+                    if case .rateLimited = pauseState,
+                       let remaining = remainingRateLimitSeconds() {
+                        state = .rateLimited(retryAfterSeconds: remaining)
                     } else {
-                        aborted = true
-                        group.cancelAll()
+                        state = pauseState
                     }
-                }
-                while !aborted, let ready = completed.removeValue(forKey: emitIndex) {
-                    let batch = batches[emitIndex]
-                    if batch.start < ordered.count {
-                        for (offset, value) in ready.enumerated()
-                        where batch.start + offset < ordered.count {
-                            ordered[batch.start + offset] = value
-                        }
-                    }
-                    onBatch?(batch.start, urls.count, ready)
-                    emitIndex += 1
+                    for offset in offsets { chunkStates[offset] = state }
+                    cache[url] = state
+                } else {
+                    pendingPublic.append((url, offsets))
                 }
             }
-        }
-        guard !aborted, !Task.isCancelled, matchesSession() else { return [] }
-        return ordered.compactMap { $0 }
-    }
 
-    private func fetchChunk(
-        _ urls: [String],
-        onlyFirstEpisode: Bool,
-        pin: FeedPoolSessionPin,
-        matchesSession: @escaping @Sendable () -> Bool
-    ) async -> ChunkOutcome {
-        let empty = Array<PodcastImportData?>(repeating: nil, count: urls.count)
-        guard !Task.isCancelled, matchesSession() else {
-            return ChunkOutcome(results: empty, aborted: true)
-        }
-        var results = Array<PodcastImportData?>(repeating: nil, count: urls.count)
-
-        if let api,
-           let uid = pin.uid,
-           !uid.isEmpty {
-            let eligible = urls.enumerated().filter {
-                !FeedSyncURLBoundary.requiresDirectFetch($0.element)
-            }
-            if !eligible.isEmpty {
-                guard matchesSession() else {
-                    return ChunkOutcome(results: empty, aborted: true)
-                }
-                let previewURLs = eligible.map(\.element)
-                do {
-                    let response = try await api.previewFeedsV2(
-                        expectedUID: uid,
-                        expectedGeneration: pin.generation,
-                        urls: previewURLs
+            if !pendingPublic.isEmpty {
+                if let remaining = remainingRateLimitSeconds() {
+                    let state = PodcastFetchState.rateLimited(
+                        retryAfterSeconds: remaining
                     )
-                    guard !Task.isCancelled else {
-                        return ChunkOutcome(results: empty, aborted: false)
+                    for item in pendingPublic {
+                        for offset in item.offsets { chunkStates[offset] = state }
+                        cache[item.url] = state
                     }
-                    guard matchesSession() else {
-                        return ChunkOutcome(results: empty, aborted: true)
-                    }
-                    // Every answer must line up positionally with the
-                    // requested URL. A reordered, duplicated or mismatched
-                    // URL list is unsafe: discard the whole preview batch
-                    // and use the direct reader below.
-                    if let answers = response.feeds,
-                       answers.count == previewURLs.count,
-                       zip(answers, previewURLs).allSatisfy({ $0.url == $1 }) {
-                        for (position, entry) in eligible.enumerated() {
-                            let answer = answers[position]
-                            guard answer.status == .ok,
-                                  let feedId = answer.feedId,
-                                  let channel = answer.channel,
-                                  let syncCursor = answer.syncCursor
-                            else { continue }
-                            results[entry.offset] = FeedEpisodeMapping.poolImportData(
-                                rssFeedUrl: entry.element,
-                                feedId: feedId,
-                                syncCursor: syncCursor,
-                                channel: channel,
-                                newestEpisode: answer.newestEpisode,
-                                nowEpochMilliseconds: nowEpochMilliseconds()
-                            )
+                    publicPaused = true
+                    pauseState = state
+                } else if let api {
+                    guard matchesSession(), !Task.isCancelled else { return [] }
+                    let previewURLs = pendingPublic.map(\.url)
+                    do {
+                        let response = try await api.previewFeedsOptionalAuthV2(
+                            expectedUID: pin.uid,
+                            expectedGeneration: pin.generation,
+                            urls: previewURLs
+                        )
+                        guard !Task.isCancelled else { return [] }
+                        guard matchesSession() else { return [] }
+                        if let answers = response.feeds,
+                           answers.count == previewURLs.count,
+                           zip(answers, previewURLs).allSatisfy({ $0.url == $1 }) {
+                            var sawTransient = false
+                            for (position, item) in pendingPublic.enumerated() {
+                                let answer = answers[position]
+                                let state: PodcastFetchState
+                                switch answer.status {
+                                case .ok:
+                                    if let feedId = answer.feedId,
+                                       let channel = answer.channel,
+                                       let syncCursor = answer.syncCursor {
+                                        state = .success(FeedEpisodeMapping.poolImportData(
+                                            rssFeedUrl: item.url,
+                                            feedId: feedId,
+                                            syncCursor: syncCursor,
+                                            channel: channel,
+                                            newestEpisode: answer.newestEpisode,
+                                            nowEpochMilliseconds: nowEpochMilliseconds()
+                                        ))
+                                    } else {
+                                        state = .failed
+                                    }
+                                case .blocked, .unreachable, .notAFeed:
+                                    state = .failed
+                                case .pending, .limited:
+                                    state = .waiting
+                                    sawTransient = true
+                                }
+                                for offset in item.offsets { chunkStates[offset] = state }
+                                cache[item.url] = state
+                            }
+                            if sawTransient {
+                                publicPaused = true
+                                pauseState = .waiting
+                            }
+                        } else {
+                            for item in pendingPublic {
+                                for offset in item.offsets { chunkStates[offset] = .failed }
+                                cache[item.url] = .failed
+                            }
                         }
+                    } catch let error as V2Error where isRateLimit(error) {
+                        let seconds = max(1, error.retryAfterSeconds ?? 60)
+                        recordRateLimit(seconds)
+                        let state = PodcastFetchState.rateLimited(
+                            retryAfterSeconds: seconds
+                        )
+                        for item in pendingPublic {
+                            for offset in item.offsets { chunkStates[offset] = state }
+                            cache[item.url] = state
+                        }
+                        publicPaused = true
+                        pauseState = state
+                    } catch let error as APIClient.APIError where error == .uidMismatch {
+                        return []
+                    } catch let error as V2Error {
+                        let state: PodcastFetchState
+                        if error.status >= 500 || error.status == 408 {
+                            state = .waiting
+                            publicPaused = true
+                            pauseState = .waiting
+                        } else {
+                            state = .failed
+                        }
+                        for item in pendingPublic {
+                            for offset in item.offsets { chunkStates[offset] = state }
+                            cache[item.url] = state
+                        }
+                    } catch {
+                        guard !Task.isCancelled else { return [] }
+                        guard matchesSession() else { return [] }
+                        // Transport/malformed failure: report a retryable wait
+                        // and stop further public preview requests this run.
+                        let state = PodcastFetchState.waiting
+                        for item in pendingPublic {
+                            for offset in item.offsets { chunkStates[offset] = state }
+                            cache[item.url] = state
+                        }
+                        publicPaused = true
+                        pauseState = .waiting
                     }
-                } catch {
-                    guard !Task.isCancelled else {
-                        return ChunkOutcome(results: empty, aborted: false)
+                } else {
+                    for item in pendingPublic {
+                        for offset in item.offsets { chunkStates[offset] = .failed }
+                        cache[item.url] = .failed
                     }
-                    guard matchesSession() else {
-                        return ChunkOutcome(results: empty, aborted: true)
-                    }
-                    // Any preview transport/decoding/status failure falls
-                    // back to the direct RSS reader below.
                 }
             }
-        }
 
-        guard !Task.isCancelled else {
-            return ChunkOutcome(results: empty, aborted: false)
-        }
-        guard matchesSession() else {
-            return ChunkOutcome(results: empty, aborted: true)
-        }
-        let fallbackOffsets = urls.indices.filter { results[$0] == nil }
-        if !fallbackOffsets.isEmpty {
-            let fallbackURLs = fallbackOffsets.map { urls[$0] }
-            let collector = FallbackCollector()
-            let returned = await fallbackFetcher.fetchPodcasts(
-                urls: fallbackURLs,
-                onlyFirstEpisode: onlyFirstEpisode
-            ) { start, _, rows in
-                collector.record(start: start, rows: rows)
-            }
-            guard !Task.isCancelled else {
-                return ChunkOutcome(results: empty, aborted: false)
-            }
-            guard matchesSession() else {
-                return ChunkOutcome(results: empty, aborted: true)
-            }
-            let collected = collector.snapshot()
-            var directByOffset: [Int: PodcastImportData] = [:]
-            if collected.recorded {
-                for localIndex in fallbackURLs.indices {
-                    if let data = collected.rows[localIndex] ?? nil {
-                        directByOffset[fallbackOffsets[localIndex]] = sanitizeDirect(data)
+            guard !Task.isCancelled, matchesSession() else { return [] }
+            if !pendingBoundary.isEmpty {
+                let boundaryURLs = pendingBoundary.map(\.url)
+                let returned = await fallbackFetcher.fetchPodcasts(
+                    urls: boundaryURLs,
+                    onlyFirstEpisode: onlyFirstEpisode,
+                    onBatch: nil
+                )
+                guard !Task.isCancelled else { return [] }
+                guard matchesSession() else { return [] }
+                var directByURL: [String: PodcastImportData] = [:]
+                for data in returned {
+                    guard let url = data.subscription.rssFeedUrl,
+                          directByURL[url] == nil
+                    else { continue }
+                    directByURL[url] = sanitizeDirect(data)
+                }
+                for item in pendingBoundary {
+                    let state: PodcastFetchState
+                    if let data = directByURL[item.url] {
+                        state = .success(data)
+                    } else {
+                        state = .failed
                     }
+                    for offset in item.offsets { chunkStates[offset] = state }
+                    cache[item.url] = state
                 }
             }
-            for data in returned {
-                guard let url = data.subscription.rssFeedUrl,
-                      let localIndex = fallbackURLs.firstIndex(of: url)
-                else { continue }
-                let originalOffset = fallbackOffsets[localIndex]
-                if directByOffset[originalOffset] == nil {
-                    directByOffset[originalOffset] = sanitizeDirect(data)
-                }
+
+            guard !Task.isCancelled, matchesSession() else { return [] }
+            let completed = chunkStates.map { $0 ?? .failed }
+            for (offset, state) in completed.enumerated() {
+                ordered[start + offset] = state
             }
-            if !collected.recorded, returned.count == fallbackURLs.count {
-                for (localIndex, data) in returned.enumerated() {
-                    directByOffset[fallbackOffsets[localIndex]] = sanitizeDirect(data)
-                }
-            }
-            for (offset, data) in directByOffset {
-                results[offset] = data
-            }
+            onBatch?(start, urls.count, completed)
+            start = end
         }
-        guard matchesSession() else {
-            return ChunkOutcome(results: empty, aborted: true)
-        }
-        return ChunkOutcome(results: results, aborted: false)
+        guard !Task.isCancelled, matchesSession() else { return [] }
+        return ordered.map { $0 ?? .failed }
     }
 
     private func sanitizeDirect(_ data: PodcastImportData) -> PodcastImportData {
@@ -512,5 +577,22 @@ final class FeedPoolFetcher: PodcastFetchProviding {
         copy.feedId = nil
         copy.syncCursor = nil
         return copy
+    }
+
+    private func isRateLimit(_ error: V2Error) -> Bool {
+        error.status == 429 || error.code == "RATE_LIMITED"
+            || error.code.hasPrefix("RATE_LIMIT")
+    }
+
+    private func recordRateLimit(_ seconds: Int) {
+        let clamped = min(max(seconds, 1), 86_400)
+        let until = nowEpochMilliseconds() + Int64(clamped) * 1_000
+        publicRateLimitedUntilMs = max(publicRateLimitedUntilMs, until)
+    }
+
+    private func remainingRateLimitSeconds() -> Int? {
+        let remainingMs = publicRateLimitedUntilMs - nowEpochMilliseconds()
+        guard remainingMs > 0 else { return nil }
+        return max(1, Int((remainingMs + 999) / 1_000))
     }
 }

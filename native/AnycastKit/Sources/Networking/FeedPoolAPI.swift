@@ -439,6 +439,51 @@ extension APIClient {
         return try Self.feedPreviewResponse(from: response)
     }
 
+    /// POST /api/v2/feeds/preview without any Authorization header. Public
+    /// previews do not require an account, token, or synthetic UID.
+    public func previewFeedsPublicV2(urls: [String]) async throws -> FeedPoolPreviewResponse {
+        let body = try Self.encodeFeedPoolPreviewRequest(urls: urls)
+        let url = v2Host.appendingPathComponent("api/v2/feeds/preview")
+        let request = HTTPClient.Request(
+            url: url,
+            method: .POST,
+            headers: ["Content-Type": "application/json"],
+            body: body,
+            timeout: 10
+        )
+        let response = try await client.send(request, maxAttempts: 1)
+        return try Self.feedPreviewResponse(from: response)
+    }
+
+    /// Public preview that uses pinned credentials when available and falls
+    /// back to the anonymous route (no Authorization) when signed out or no
+    /// token can be obtained. UID mismatches propagate to cancel stale work.
+    public func previewFeedsOptionalAuthV2(
+        expectedUID: String?,
+        expectedGeneration: UInt64,
+        urls: [String]
+    ) async throws -> FeedPoolPreviewResponse {
+        let body = try Self.encodeFeedPoolPreviewRequest(urls: urls)
+        let url = v2Host.appendingPathComponent("api/v2/feeds/preview")
+        let token = try await v2TokenForPublicRequest(
+            expectedUID: expectedUID,
+            expectedGeneration: expectedGeneration
+        )
+        var headers = ["Content-Type": "application/json"]
+        if let token, !token.isEmpty {
+            headers["Authorization"] = "Bearer \(token)"
+        }
+        let request = HTTPClient.Request(
+            url: url,
+            method: .POST,
+            headers: headers,
+            body: body,
+            timeout: 10
+        )
+        let response = try await client.send(request, maxAttempts: 1)
+        return try Self.feedPreviewResponse(from: response)
+    }
+
     private static func syntheticUnauthorizedResponse() -> HTTPClient.Response {
         HTTPClient.Response(
             status: 401,

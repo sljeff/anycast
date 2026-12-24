@@ -142,23 +142,42 @@ public final class HTTPClient: Sendable {
 
     /// Single attempt, no retry.
     public func sendOnce(_ request: Request) async throws -> Response {
+        #if DEBUG
+        let traceStart = Date()
+        if E2ELaunch.isOffline {
+            RequestTrace.log(request, outcome: "offline-simulated", started: traceStart)
+            throw ClientError.network(URLError(.notConnectedToInternet))
+        }
+        #endif
         let urlRequest = buildURLRequest(request)
 
         do {
             let (data, response) = try await session.data(for: urlRequest)
             guard let http = response as? HTTPURLResponse else {
+                #if DEBUG
+                RequestTrace.log(request, outcome: "non-http", started: traceStart)
+                #endif
                 throw ClientError.network(URLError(.badServerResponse))
             }
+            #if DEBUG
+            RequestTrace.log(request, outcome: "\(http.statusCode)", started: traceStart)
+            #endif
             return Response(status: http.statusCode, body: data, headers: Self.extractHeaders(http))
         } catch let error as URLError {
             if error.code == .cancelled {
                 throw ClientError.cancelled
             }
+            #if DEBUG
+            RequestTrace.log(request, outcome: "error:\(error.code.rawValue)", started: traceStart)
+            #endif
             // Transport-level failure: the retryable family.
             throw ClientError.network(error)
         } catch is CancellationError {
             throw ClientError.cancelled
         } catch {
+            #if DEBUG
+            RequestTrace.log(request, outcome: "error:unknown", started: traceStart)
+            #endif
             throw ClientError.network(URLError(.unknown, userInfo: [NSUnderlyingErrorKey: error]))
         }
     }
@@ -166,6 +185,11 @@ public final class HTTPClient: Sendable {
     /// Opens a streaming HTTP response (used by SSE chat V2). No automatic
     /// retry; structured concurrency cancellation terminates the stream.
     public func stream(_ request: Request) async throws -> StreamResponse {
+        #if DEBUG
+        if E2ELaunch.isOffline {
+            throw ClientError.network(URLError(.notConnectedToInternet))
+        }
+        #endif
         let urlRequest = buildURLRequest(request)
 
         do {
@@ -224,3 +248,34 @@ public final class HTTPClient: Sendable {
         return UInt64(200 * jitter)
     }()
 }
+
+
+#if DEBUG
+/// Append-only request trace for isolated E2E runs. It records only method,
+/// redacted route (plus opaque digest), outcome and duration — never raw
+/// URLs, queries, headers, bodies, or credentials.
+private enum RequestTrace {
+    private static let lock = NSLock()
+
+    static func log(_ request: HTTPClient.Request, outcome: String, started: Date) {
+        guard let fileURL = E2ELaunch.traceFileURL else { return }
+        let finished = Date()
+        lock.lock()
+        defer { lock.unlock() }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let route = OpaqueIdentity.redactedRoute(request.url)
+        let line = "\(formatter.string(from: started)) | \(formatter.string(from: finished)) | "
+            + "\(request.method.rawValue) \(route) | \(outcome) | "
+            + "\(Int((finished.timeIntervalSince(started) * 1000).rounded()))ms\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+}
+#endif

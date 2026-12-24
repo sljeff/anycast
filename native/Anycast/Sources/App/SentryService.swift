@@ -1,5 +1,6 @@
 import Foundation
 import Sentry
+import AnycastKit
 
 /// sentry-cocoa bootstrap, config transplanted 1:1 from the Flutter line
 /// (lib/main.dart:54-66: full traces + profiles sampling, no manual captures
@@ -10,7 +11,7 @@ final class SentryService {
     private var started = false
 
     func start() {
-        guard !started else { return }
+        guard !E2ELaunch.isIsolated, !started else { return }
         started = true
         SentrySDK.start { options in
             options.dsn = AppConfiguration.sentryDSN
@@ -24,12 +25,14 @@ final class SentryService {
     /// what its own decisions require (K25 fallback reporting, migration
 /// counters).
     func capture(_ error: Error, context: String) {
+        guard !E2ELaunch.isIsolated else { return }
         SentrySDK.capture(error: error) { scope in
             scope.setTag(value: context, key: "migration.context")
         }
     }
 
     func captureMessage(_ message: String, context: String) {
+        guard !E2ELaunch.isIsolated else { return }
         SentrySDK.capture(message: message) { scope in
             scope.setTag(value: context, key: "migration.context")
         }

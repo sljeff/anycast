@@ -1,4 +1,5 @@
 import Foundation
+import AnycastKit
 
 /// The Search tab's recent queries: most recent first, at most `limit`,
 /// unique ignoring case, kept in `UserDefaults` as a `[String]` under
@@ -12,7 +13,7 @@ struct RecentSearchStore {
 
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = E2ELaunch.defaults()) {
         self.defaults = defaults
     }
 

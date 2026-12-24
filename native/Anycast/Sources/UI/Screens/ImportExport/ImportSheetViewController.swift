@@ -61,6 +61,7 @@ final class ImportSheetViewController: UIViewController {
     private var runIndices: [Int] = []
     private var finishedCount = 0
     private var importedTotal = 0
+    private var failureSubtitle: String?
     private var writeFailed = false
     private var inboxNote: String?
     private var importTask: Task<Void, Never>?
@@ -343,7 +344,7 @@ final class ImportSheetViewController: UIViewController {
             } else {
                 titleLabel.text = ImportCopy.resultTitle(imported: importedTotal)
                 let failed = failedIndices.count
-                subtitleLabel.text = failed > 0 ? ImportCopy.failedSummary(count: failed) : nil
+                subtitleLabel.text = failed > 0 ? failureSubtitle : nil
                 subtitleLabel.isHidden = failed == 0
                 tableView.isHidden = visibleIndices.isEmpty
             }
@@ -388,6 +389,7 @@ final class ImportSheetViewController: UIViewController {
         for index in indices { states[index] = .waiting }
         finishedCount = 0
         writeFailed = false
+        failureSubtitle = nil
         inboxNote = nil
         stage = .progress
         render()
@@ -439,6 +441,18 @@ final class ImportSheetViewController: UIViewController {
                 }
             }
             importedTotal += outcome.imported.count
+            let failedReasons = outcome.failures.map(\.reason)
+            let allRetryable = !failedReasons.isEmpty && failedReasons.allSatisfy {
+                $0 == .waiting || $0 == .rateLimited
+            }
+            let failureCount = outcome.failures.count
+            if failureCount > 0 {
+                failureSubtitle = allRetryable
+                    ? ImportCopy.waitingSummary(count: failureCount)
+                    : ImportCopy.failedSummary(count: failureCount)
+            } else {
+                failureSubtitle = nil
+            }
             if !outcome.imported.isEmpty, let count = await inboxCount() {
                 inboxNote = ImportCopy.inboxLimitNote(inboxCount: count, limit: inboxLimit())
             }
@@ -504,6 +518,7 @@ final class ImportSheetViewController: UIViewController {
         states = Array(repeating: .waiting, count: plan.entries.count)
         runIndices = []
         importedTotal = 0
+        failureSubtitle = nil
         stage = .confirm
         render()
     }

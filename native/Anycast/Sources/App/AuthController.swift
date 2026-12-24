@@ -74,6 +74,10 @@ final class AuthController {
     private(set) var isFirebaseConfigured = false
 
     func configureFirebase() {
+        guard !E2ELaunch.isIsolated else {
+            if E2ELaunch.requiresSignedOut { setCurrentUID(nil) }
+            return
+        }
         guard !isFirebaseConfigured else { return }
         if FirebaseApp.app() == nil {
             guard Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil else {
@@ -229,6 +233,10 @@ final class AuthController {
     }
 
     func restoreUser() {
+        if E2ELaunch.requiresSignedOut {
+            setCurrentUID(nil)
+            return
+        }
         guard isFirebaseConfigured else { return }
         setCurrentUID(Auth.auth().currentUser?.uid)
     }

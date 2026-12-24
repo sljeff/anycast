@@ -88,7 +88,8 @@ final class PlaylistEpisodeListBinder: NSObject {
             progressFraction: PlaylistCardDisplay.progressFraction(input),
             downloadDisplay: downloadDisplay(for: enclosureURL),
             layout: .playlist,
-            nowPlaying: isCurrent ? (playback.isPlaying ? .playing : .paused) : .none
+            nowPlaying: isCurrent ? (playback.isPlaying ? .playing : .paused) : .none,
+            accessibilityIdentity: "playlist-episode-\(OpaqueIdentity.digest(enclosureURL))"
         )
         cell.configure(content, actions: [])
         installAccessibilityReorderActions(on: cell, episode: episode)

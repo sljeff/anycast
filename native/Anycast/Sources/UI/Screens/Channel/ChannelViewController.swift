@@ -8,6 +8,8 @@ final class ChannelViewController: UIViewController {
     nonisolated enum StateKind: Hashable, Sendable {
         case loading, waiting, empty, error, accessRestricted, noChannel
         case skeleton(Int)
+        /// Compact retry row under locally cached rows when an update failed.
+        case retryBanner
     }
     nonisolated enum Item: Hashable, Sendable {
         case header, tools
@@ -591,6 +593,9 @@ final class ChannelViewController: UIViewController {
         }
         if !rows.isEmpty {
             snapshot.appendItems(rows.map { .episode($0.0) }, toSection: 1)
+            if viewModel?.fetchFailed == true {
+                snapshot.appendItems([.state(.retryBanner)], toSection: 1)
+            }
             if viewModel?.isLoadingMore == true {
                 if loadMoreSkeletonDelay.update(isLoading: true, onDue: { [weak self] in
                     self?.render()

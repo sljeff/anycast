@@ -1,5 +1,6 @@
 import QuartzCore
 import UIKit
+import AnycastKit
 
 /// Anycast 2.0 spacing scale — a strict 4-point grid with named steps
 /// (`AnycastSpacing` in anycast_theme.dart, docs/migration/09 §2.3).
@@ -131,7 +132,9 @@ nonisolated enum Motion {
     /// The action strip fades out this long before its height closes.
     static let stripFadeOut: TimeInterval = 0.12
 
-    static var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
+    static var reduceMotion: Bool {
+        E2ELaunch.isIsolated || UIAccessibility.isReduceMotionEnabled
+    }
 
     /// Posted after Reduce Motion actually changes. In-flight view animations
     /// have already been snapped to their end state when it turned on.

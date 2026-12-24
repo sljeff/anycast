@@ -58,9 +58,11 @@ enum InboxHeaderStatus {
         newCount: Int,
         lastRefresh: Date?,
         episodeCount: Int,
+        failed: Bool = false,
         now: Date = Date()
     ) -> String {
         if isUpdating { return "Updating…" }
+        if failed { return "Couldn't update" }
         let relative: String
         if let lastRefresh {
             let milliseconds = Int64(lastRefresh.timeIntervalSince1970 * 1000)
