@@ -2656,18 +2656,18 @@ struct FeedSyncClientTests {
             host.window.isHidden = true
             host.window.rootViewController = nil
         }
-        try await waitUntil { WireProtocol.apiRecords().count >= 1 && host.page.syncNeedsRetry }
-        let retry = try #require(
-            Self.descendant(in: host.page.view) {
-                ($0 as? UIButton)?.accessibilityIdentifier == "inbox-retry"
-            } as? UIButton
-        )
+        // Wait for the settled failure header, not just the internal retry
+        // flag: the status and Retry action update only after the refresh's
+        // reload finishes and isRefreshing clears.
+        try await waitUntil {
+            guard let retry = Self.inboxRetryButton(in: host.page.view),
+                  let status = Self.headerStatusLabel(in: host.page.view)
+            else { return false }
+            return !retry.isHidden && retry.isEnabled && status.text == "Couldn't update"
+        }
+        let retry = try #require(Self.inboxRetryButton(in: host.page.view))
         #expect(!retry.isHidden)
-        let status = try #require(
-            Self.descendant(in: host.page.view) {
-                ($0 as? UILabel)?.accessibilityIdentifier == "header-status"
-            } as? UILabel
-        )
+        let status = try #require(Self.headerStatusLabel(in: host.page.view))
         #expect(status.text == "Couldn't update")
         try await waitUntil {
             Self.descendant(in: host.page.view) { view in
@@ -2677,9 +2677,14 @@ struct FeedSyncClientTests {
         #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Saved Episode"])
         #expect(WireProtocol.rssRecords().isEmpty)
 
+        let refresh = try #require(host.collection.refreshControl)
         retry.sendActions(for: .touchUpInside)
         try await waitUntil {
-            WireProtocol.apiRecords().count >= 2 && !host.page.syncNeedsRetry
+            WireProtocol.apiRecords().count >= 2
+                && !refresh.isRefreshing
+                && !host.page.syncNeedsRetry
+                && Self.headerStatusLabel(in: host.page.view)?.text != "Couldn't update"
+                && (Self.inboxRetryButton(in: host.page.view)?.isHidden ?? true)
         }
         #expect(try await context.database.feedRepository().listAll().map(\.title) == ["Saved Episode"])
         #expect(WireProtocol.rssRecords().isEmpty)
@@ -2699,6 +2704,18 @@ struct FeedSyncClientTests {
             if let found = descendant(in: child, matching: matching) { return found }
         }
         return nil
+    }
+
+    private static func inboxRetryButton(in root: UIView) -> UIButton? {
+        descendant(in: root) {
+            ($0 as? UIButton)?.accessibilityIdentifier == "inbox-retry"
+        } as? UIButton
+    }
+
+    private static func headerStatusLabel(in root: UIView) -> UILabel? {
+        descendant(in: root) {
+            ($0 as? UILabel)?.accessibilityIdentifier == "header-status"
+        } as? UILabel
     }
 
     @Test("Will-enter-foreground is silent and passes the 60-second throttle")
