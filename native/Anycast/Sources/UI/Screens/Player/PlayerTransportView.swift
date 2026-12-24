@@ -180,6 +180,7 @@ final class PlayerTransportView: UIView {
 
         playPauseButton.isAccessibilityElement = true
         playPauseButton.accessibilityLabel = "Play or pause"
+        playPauseButton.accessibilityIdentifier = "player-play-pause"
         playPauseButton.enableIconLargeContentViewer()
         // The button is the accessible control. The icon only draws.
         playPauseIcon.isUserInteractionEnabled = false

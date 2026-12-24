@@ -67,23 +67,33 @@ final class StartupSequence {
     }
 
     private func run() async {
-        // 1. Sentry first: everything below is already monitored.
-        sentry.start()
-
-        // 2. Firebase + RevenueCat configuration.
-        auth.configureFirebase()
-        await purchases.configureIfPossible()
-        // 2b. The auth-state observer is the Flutter line's `authStateChanges`
-        // binding path: a uid restored late (or a post-startup sign-in) must
-        // re-bind RevenueCat, not leave the session silently anonymous. The
-        // eager bind in step 6 covers the already-restored case; `bind` is
-        // idempotent for a repeated uid.
-        auth.setUIDObserver { [weak self] uid in
-            guard let self else { return }
-            if uid != nil {
-                self.onAuthRestored?()
+        #if DEBUG
+        if E2ELaunch.isIsolated {
+            if E2ELaunch.requiresSignedOut {
+                auth.setCurrentUID(nil)
             }
-            Task { await self.bindRevenueCatWithRetry() }
+            E2ELaunch.writeIsolationRecord(uid: auth.currentUID)
+        }
+        #endif
+        if !E2ELaunch.isIsolated {
+            // 1. Sentry first: everything below is already monitored.
+            sentry.start()
+
+            // 2. Firebase + RevenueCat configuration.
+            auth.configureFirebase()
+            await purchases.configureIfPossible()
+            // 2b. The auth-state observer is the Flutter line's `authStateChanges`
+            // binding path: a uid restored late (or a post-startup sign-in) must
+            // re-bind RevenueCat, not leave the session silently anonymous. The
+            // eager bind in step 6 covers the already-restored case; `bind` is
+            // idempotent for a repeated uid.
+            auth.setUIDObserver { [weak self] uid in
+                guard let self else { return }
+                if uid != nil {
+                    self.onAuthRestored?()
+                }
+                Task { await self.bindRevenueCatWithRetry() }
+            }
         }
 
         // 3. Main database: open, validate schema, run K25 quarantine if the
@@ -94,7 +104,10 @@ final class StartupSequence {
             // K25: the quarantine report is part of the decision (05 §11) —
             // Sentry must hear about every deterministically corrupt main
             // database, even though openAt already rebuilt a fresh one.
-            let database = try await AppDatabase.openAt(paths.mainDatabaseURL) { originalURL, reason in
+            let database = try await AppDatabase.openAt(
+                paths.mainDatabaseURL,
+                localeIdentifier: E2ELaunch.isIsolated ? "en_US" : nil
+            ) { originalURL, reason in
                 let sentry = self.sentry
                 Task { @MainActor in
                     sentry.captureMessage(
@@ -257,6 +270,23 @@ struct ApplicationPaths {
 
     static func standard() -> ApplicationPaths {
         let fileManager = FileManager.default
+        if let root = E2ELaunch.rootDirectory {
+            // Explicit acceptance isolation: the test owns this directory,
+            // while the production container's files stay untouched.
+            let documents = root.appendingPathComponent("Documents", isDirectory: true)
+            let support = root.appendingPathComponent("Library/Application Support", isDirectory: true)
+            let caches = root.appendingPathComponent("Library/Caches", isDirectory: true)
+            let temporary = root.appendingPathComponent("tmp", isDirectory: true)
+            for directory in [documents, support, caches, temporary] {
+                try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            return ApplicationPaths(
+                documents: documents,
+                applicationSupport: support,
+                temporary: temporary,
+                caches: caches
+            )
+        }
         let base = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return ApplicationPaths(
             documents: base,

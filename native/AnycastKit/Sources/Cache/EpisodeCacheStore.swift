@@ -37,6 +37,7 @@ public actor EpisodeCacheStore {
     public enum DownloadError: Error, Equatable {
         case httpStatus(Int)
         case storageFailure
+        case offlineSimulated
     }
 
     // MARK: - Dependencies
@@ -141,6 +142,11 @@ public actor EpisodeCacheStore {
     public func playbackSource(for url: String) async -> PlaybackAudioSource {
         guard let remote = URL(string: url) else { return .invalid }
         if let file = await cachedAudioFile(for: url), file.isCurrent { return .file(file) }
+        #if DEBUG
+        // Offline acceptance simulation: a cache miss stays a remote source
+        // that the engine rejects, instead of starting a new download.
+        if E2ELaunch.isOffline { return .direct(remote) }
+        #endif
         return reservePlaybackAfterMiss(url: url, remote: remote)
     }
 
@@ -177,6 +183,13 @@ public actor EpisodeCacheStore {
 
     private func download(url: String, after previous: Task<URL, Error>? = nil,
                           onProgress: @escaping @Sendable (Double?) -> Void) -> Task<URL, Error> {
+        #if DEBUG
+        // Offline acceptance simulation: no new remote download may start;
+        // cached local files remain served by the read path.
+        if E2ELaunch.isOffline {
+            return Task { throw DownloadError.offlineSimulated }
+        }
+        #endif
         if let existing = inFlight[url] {
             handles[url]?.onProgress(onProgress)
             return existing

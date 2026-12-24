@@ -10,15 +10,24 @@ final class HeaderView: UIView {
         let title: String
         var statusText: String?
         var showsSettings = true
+        var statusActionTitle: String?
+        var statusActionIdentifier = "header-status-action"
+        var statusAction: (() -> Void)?
 
         init(
             title: String,
             statusText: String? = nil,
-            showsSettings: Bool = true
+            showsSettings: Bool = true,
+            statusActionTitle: String? = nil,
+            statusActionIdentifier: String = "header-status-action",
+            statusAction: (() -> Void)? = nil
         ) {
             self.title = title
             self.statusText = statusText
             self.showsSettings = showsSettings
+            self.statusActionTitle = statusActionTitle
+            self.statusActionIdentifier = statusActionIdentifier
+            self.statusAction = statusAction
         }
     }
 
@@ -26,6 +35,8 @@ final class HeaderView: UIView {
 
     private let titleLabel = UILabel()
     private let statusLabel = UILabel()
+    private let statusButton = UIButton(type: .system)
+    private var statusAction: (() -> Void)?
     private let settingsButton = AnycastIconButton(
         style: .glass,
         icon: AppIcons.settings,
@@ -55,6 +66,13 @@ final class HeaderView: UIView {
         statusLabel.accessibilityIdentifier = "header-status"
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        statusButton.titleLabel?.font = TypographyV2.meta.font()
+        statusButton.titleLabel?.adjustsFontForContentSizeCategory = true
+        statusButton.setTitleColor(Theme.primary, for: .normal)
+        statusButton.isHidden = true
+        statusButton.translatesAutoresizingMaskIntoConstraints = false
+        statusButton.addAction(UIAction { [weak self] _ in self?.statusAction?() }, for: .touchUpInside)
+
         configureActions()
 
         let titleColumn = UIStackView(arrangedSubviews: [titleLabel, statusLabel])
@@ -65,6 +83,7 @@ final class HeaderView: UIView {
 
         addSubview(titleColumn)
         addSubview(settingsButton)
+        addSubview(statusButton)
 
         NSLayoutConstraint.activate([
             titleColumn.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Spacing.pageH),
@@ -74,6 +93,9 @@ final class HeaderView: UIView {
 
             settingsButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Spacing.pageH),
             settingsButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            statusButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Spacing.pageH),
+            statusButton.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
         ])
     }
 
@@ -85,6 +107,10 @@ final class HeaderView: UIView {
         statusLabel.text = configuration.statusText
         statusLabel.isHidden = configuration.statusText == nil
         settingsButton.isHidden = !configuration.showsSettings
+        statusAction = configuration.statusAction
+        statusButton.setTitle(configuration.statusActionTitle ?? "Retry", for: .normal)
+        statusButton.accessibilityIdentifier = configuration.statusActionIdentifier
+        statusButton.isHidden = configuration.statusAction == nil || configuration.statusText == nil
     }
 
     private func configureActions() {

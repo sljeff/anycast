@@ -76,6 +76,9 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
     private var reloadGeneration = 0
     /// A refresh the reader did not ask for is running (header: "Updating…").
     private var isSilentRefreshing = false
+    /// The last sync round failed in a retryable way; local rows stay visible
+    /// and the header offers Retry.
+    private(set) var syncNeedsRetry = false
     /// Rows the last refresh added; cleared when the next refresh starts.
     private var newRowCount = 0
     private var coverPrefetcher: ImagePrefetcher?
@@ -265,11 +268,19 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
             isUpdating: isSilentRefreshing,
             newCount: newRowCount,
             lastRefresh: gate.lastRefresh,
-            episodeCount: episodes.filter { !($0.enclosureUrl.map(hiddenRemovalURLs.contains) ?? false) }.count
+            episodeCount: episodes.filter { !($0.enclosureUrl.map(hiddenRemovalURLs.contains) ?? false) }.count,
+            failed: syncNeedsRetry && !isRefreshing
         )
         // Nothing followed: there is nothing to be "updated" or "unlistened".
         let followsNothing = didLoadSubscriptions && shows.isEmpty
-        header.configure(HeaderView.Configuration(title: "Podcast", statusText: followsNothing ? nil : status))
+        let showsRetry = syncNeedsRetry && !isRefreshing && !followsNothing
+        header.configure(HeaderView.Configuration(
+            title: "Podcast",
+            statusText: followsNothing ? nil : status,
+            statusActionTitle: "Retry",
+            statusActionIdentifier: "inbox-retry",
+            statusAction: showsRetry ? { [weak self] in self?.retryAfterSyncFailure() } : nil
+        ))
     }
 
     /// The section kinds for the current content, top to bottom.
@@ -780,6 +791,7 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
         let known = Set(episodes.compactMap(\.enclosureUrl))
         let couldCount = didLoadOnce
         let outcome = await context.feedSync.performSync(subscriptions: subscriptions)
+        syncNeedsRetry = outcome.failed && outcome.retryable
         if outcome.subscriptionsChanged {
             // The shelf reloads (Obx equivalent). Posted with this page as
             // the object so its own observer does not refetch in a loop.
@@ -791,8 +803,14 @@ final class InboxPageViewController: UIViewController, TabZeroTopRefresh {
         await reload()
         if couldCount {
             newRowCount = InboxHeaderStatus.newRowCount(known: known, current: episodes)
-            refreshChromeStatus()
         }
+        refreshChromeStatus()
+    }
+
+    private func retryAfterSyncFailure() {
+        syncNeedsRetry = false
+        refreshChromeStatus()
+        callRefresh(reveals: true)
     }
 
     // MARK: - Auto-refresh timer (feed_episode.dart:121-132, K36)

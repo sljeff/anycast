@@ -235,26 +235,33 @@ struct ChannelAlternativesTests {
 
     @Test("Retry cancels an in-flight alternatives request and clears a failure after recovery")
     func retryCancelsAlternatives() async throws {
-        let harness = try await makeHarness(signedIn: false)
+        let harness = try await makeHarness(signedIn: true)
         defer { cleanup(harness) }
         let gate = DispatchSemaphore(value: 0)
-        let rssCalls = AlternativesLocked(0)
+        let previewCalls = AlternativesLocked(0)
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/discovery/podcasts/alternatives" {
                 return .response(body: Self.alternativesBody(channels: [
                     Self.channelJSON(feedURL: "https://alt.example/one.xml", title: "Alt", author: "A"),
                 ])).gated(gate)
             }
-            if record.path == "/show.xml" {
-                let attempt = rssCalls.withLock { value -> Int in
+            if record.path == "/api/v2/feeds/preview" {
+                let attempt = previewCalls.withLock { value -> Int in
                     defer { value += 1 }
                     return value
                 }
-                if attempt == 0 { return .text(404, "missing") }
-                return .response(
-                    body: Data(Self.recoveredRSS.utf8),
-                    headers: ["Content-Type": "application/rss+xml"]
-                )
+                if attempt == 0 { return .text(503, "preview down") }
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(url: harness.url),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Recovered Episode", "https://cdn.example/recovered.mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
             }
             return .text(500, "unexpected")
         }
@@ -275,6 +282,7 @@ struct ChannelAlternativesTests {
         try? await Task.sleep(for: .milliseconds(120))
         #expect(model.alternatives.isEmpty, "the stale alternatives response is dropped")
         #expect(Self.alternativesRecords().count == 1)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/") }.isEmpty)
     }
 
     @Test("Leaving/switching and session invalidation cancel pending alternatives")
@@ -417,6 +425,56 @@ struct ChannelAlternativesTests {
         // SubscriptionRow's synthesized equality includes the database id,
         // feed address, every saved metadata field and lastUpdated.
         #expect(try await repository.listAll() == before)
+        window.isHidden = true
+    }
+
+    @Test("Backend failure shows saved episodes with retry banner; no RSS fallback")
+    func backendFailureShowsSavedEpisodesAndRetryUI() async throws {
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: true)
+        defer { box.close() }
+        let url = FeedPoolTestSupport.rssURL
+        try await box.context.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Episode",
+                description: "Saved notes",
+                enclosureUrl: "https://cdn.example/saved.mp3",
+                rssFeedUrl: url
+            ),
+        ])
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" { return .text(503, "backend down") }
+            if record.path == "/api/v2/discovery/podcasts/alternatives" {
+                return .response(body: Self.alternativesBody(channels: []))
+            }
+            if record.path.hasPrefix("/api/v2/") { return .text(500, "unexpected") }
+            Issue.record("backend failure must not fetch public RSS")
+            return .text(500, "unexpected")
+        }
+        let controller = ChannelViewController(
+            context: box.context,
+            rssFeedURL: url,
+            seed: SubscriptionRow(rssFeedUrl: url, title: "Saved Show", author: "Seed Author")
+        )
+        controller.prefetchesShortShareURL = false
+        let window = Self.makeWindow()
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.loadViewIfNeeded()
+        await Self.waitUntil {
+            Self.labels(in: controller.view).contains("Showing saved episodes.")
+                && Self.button("channel-retry", in: controller.view) != nil
+                && Self.labels(in: controller.view).contains("Saved Episode")
+        }
+        controller.view.layoutIfNeeded()
+        let labels = Self.labels(in: controller.view)
+        #expect(labels.contains("Couldn’t update this show."))
+        #expect(labels.contains("Showing saved episodes."))
+        #expect(labels.contains("Saved Episode"))
+        #expect(Self.button("channel-retry", in: controller.view) != nil)
+        let collection = try #require(Self.collectionView(in: controller.view))
+        #expect(collection.numberOfItems(inSection: 1) == 2,
+                "one saved episode plus one retry banner")
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/") }.isEmpty)
         window.isHidden = true
     }
 

@@ -82,7 +82,7 @@ struct FeedPoolFetcherTests {
         OPMLParser.Entry(title: "Show \(index)", xmlURL: "https://show\(index).example/feed.xml")
     }
 
-    @Test("45 OPML addresses use preview batches of at most 20 and at most 2 in flight")
+    @Test("45 OPML addresses use sequential preview batches of at most 4")
     func batchesAndConcurrency() async throws {
         let env = makeEnvironment()
         defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
@@ -121,9 +121,9 @@ struct FeedPoolFetcherTests {
             let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
             return (body["urls"] as! [String]).count
         }.sorted()
-        #expect(batchSizes == [5, 20, 20])
-        #expect(FeedPoolWire.peakActive() <= 2)
-        #expect(progress.values.map(\.0) == [0, 20, 40])
+        #expect(batchSizes == [1] + Array(repeating: 4, count: 11))
+        #expect(FeedPoolWire.peakActive() <= 1)
+        #expect(progress.values.map(\.0) == stride(from: 0, to: 45, by: 4).map { $0 })
         #expect(fallback.requested.isEmpty)
     }
 
@@ -151,8 +151,8 @@ struct FeedPoolFetcherTests {
         #expect(!FeedPoolWire.records().contains { $0.path == "/api/v2/feeds/sync" })
     }
 
-    @Test("Every non-ok preview status and transport or malformed payload failure falls back to direct RSS")
-    func fallbackForAllStatuses() async throws {
+    @Test("Non-ok preview statuses, transport errors and malformed payloads never fetch public RSS")
+    func nonOkStatusesNeverFallbackDirect() async throws {
         let env = makeEnvironment()
         defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
         let statuses = ["pending", "unreachable", "not_a_feed", "blocked", "limited"]
@@ -178,19 +178,15 @@ struct FeedPoolFetcherTests {
             fallbackFetcher: fallback
         )
         let results = await fetcher.fetchPodcasts(urls: allURLs, onlyFirstEpisode: true)
-        #expect(results.count == allURLs.count)
-        #expect(fallback.requested == [urls])
-        #expect(fallback.onlyFirstEpisodeFlags == [true])
-        let ok = try #require(results.first { $0.subscription.rssFeedUrl == okURL })
+        #expect(results.count == 1)
+        #expect(fallback.requested.isEmpty)
+        let ok = try #require(results.first)
+        #expect(ok.subscription.rssFeedUrl == okURL)
         #expect(ok.feedId == "feed-1")
         #expect(ok.syncCursor == "cursor-preview")
-        for url in urls {
-            let direct = try #require(results.first { $0.subscription.rssFeedUrl == url })
-            #expect(direct.feedId == nil)
-            #expect(direct.syncCursor == nil)
-        }
+        #expect(FeedPoolWire.records().filter { $0.path != "/api/v2/feeds/preview" }.isEmpty)
 
-        // HTTP 503 and a malformed payload both fall back to RSS.
+        // HTTP 503 and a malformed payload both fail without RSS.
         for outcome in [
             FeedPoolWire.Outcome.text(503, "unavailable"),
             .text(200, "not-json"),
@@ -202,26 +198,89 @@ struct FeedPoolFetcherTests {
                 fallbackFetcher: fallback2
             )
             let got = await fetcher2.fetchPodcasts(urls: [allURLs[0]], onlyFirstEpisode: true)
-            #expect(got.count == 1)
-            #expect(got.first?.feedId == nil)
-            #expect(fallback2.requested == [[allURLs[0]]])
+            #expect(got.isEmpty)
+            #expect(fallback2.requested.isEmpty)
+            #expect(FeedPoolWire.records().allSatisfy { $0.path == "/api/v2/feeds/preview" })
         }
     }
 
-    @Test("Signed out makes zero preview requests and uses direct RSS")
-    func signedOutUsesDirectRSS() async throws {
+    @Test("Blocked single preview reports restricted access without fetching public RSS")
+    func blockedSinglePreviewNeverFetchesRSS() async throws {
         let env = makeEnvironment(signedIn: false)
         defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
-        FeedPoolWire.reset { _ in .text(500, "must not be called") }
-        let fallback = RecordingFallback(feeds: [directPodcast(url: "https://a.example/f", title: "A")])
+        let url = "https://restricted.example/feed.xml"
+        FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewAnswer(url: url, status: "blocked"),
+                ]))
+            }
+            Issue.record("public restricted address must not fetch RSS directly")
+            return .text(500, "unexpected")
+        }
+        let fallback = RecordingFallback(feeds: [directPodcast(url: url, title: "Direct")])
+        let fetcher = FeedPoolFetcher(api: env.api, auth: env.auth, fallbackFetcher: fallback)
+        let outcome = await fetcher.fetchPodcastOutcome(url: url)
+        #expect(outcome == .accessRestricted)
+        #expect(fallback.requested.isEmpty)
+        let records = FeedPoolWire.records()
+        #expect(records.count == 1)
+        #expect(records.first?.token == nil)
+        #expect(records.first?.headers["Authorization"] == nil)
+    }
+
+    @Test("Signed-out public import/paste use anonymous preview with no Authorization and zero RSS")
+    func signedOutUsesAnonymousPreview() async throws {
+        let env = makeEnvironment(signedIn: false)
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
+        let url = "https://a.example/feed.xml"
+        FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+                let urls = body["urls"] as! [String]
+                return .response(body: FeedPoolTestSupport.previewResponse(
+                    urls.map { FeedPoolTestSupport.previewOK(url: $0) }
+                ))
+            }
+            Issue.record("signed-out public preview must not fetch RSS: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let fallback = RecordingFallback(feeds: [directPodcast(url: url, title: "A")])
         let fetcher = FeedPoolFetcher(
             api: env.api, auth: env.auth,
             fallbackFetcher: fallback
         )
-        let got = await fetcher.fetchPodcasts(urls: ["https://a.example/f"], onlyFirstEpisode: true)
+        let got = await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: true)
         #expect(got.count == 1)
-        #expect(FeedPoolWire.apiRecords().isEmpty)
-        #expect(fallback.requested == [["https://a.example/f"]])
+        #expect(got.first?.feedId == "feed-1")
+        #expect(fallback.requested.isEmpty)
+        let records = FeedPoolWire.records()
+        #expect(records.map(\.path) == ["/api/v2/feeds/preview"])
+        #expect(records.first?.token == nil)
+        #expect(records.first?.headers["Authorization"] == nil)
+    }
+
+    @Test("Private/local boundary addresses still use the local reader and never call preview")
+    func boundaryUsesLocalReader() async throws {
+        let env = makeEnvironment(signedIn: false)
+        defer { UserDefaults.standard.removePersistentDomain(forName: env.suite) }
+        let localURL = "http://localhost:8080/feed.xml"
+        let privateURL = "http://192.168.1.20/feed.xml"
+        FeedPoolWire.reset { record in
+            Issue.record("boundary addresses must not call the public preview: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let fallback = RecordingFallback(feeds: [
+            directPodcast(url: localURL, title: "Local"),
+            directPodcast(url: privateURL, title: "Private"),
+        ])
+        let fetcher = FeedPoolFetcher(api: env.api, auth: env.auth, fallbackFetcher: fallback)
+        let got = await fetcher.fetchPodcasts(urls: [localURL, privateURL], onlyFirstEpisode: true)
+        #expect(Set(got.compactMap { $0.subscription.rssFeedUrl }) == [localURL, privateURL])
+        #expect(fallback.requested == [[localURL, privateURL]])
+        #expect(FeedPoolWire.records().isEmpty)
     }
 
     @Test("Import reports only entries that neither preview nor direct RSS could serve")
@@ -246,15 +305,15 @@ struct FeedPoolFetcherTests {
         )
         let outcome = await importer.run(entries)
         #expect(!outcome.cancelled && !outcome.writeFailed)
-        #expect(direct.requested.flatMap { $0 }.sorted() == [urls[0], urls[2], urls[3]])
-        #expect(outcome.imported.compactMap(\.rssFeedUrl).sorted() == [urls[1], urls[2]])
-        #expect(outcome.failedEntries.sorted { $0.xmlURL < $1.xmlURL } == [entries[0], entries[3]])
+        #expect(direct.requested.isEmpty, "public non-ok answers never fall back to RSS")
+        #expect(outcome.imported.compactMap(\.rssFeedUrl) == [urls[1]])
+        #expect(outcome.failedEntries.sorted { $0.xmlURL < $1.xmlURL } == [entries[0], entries[2], entries[3]])
+        #expect(FeedPoolWire.records().allSatisfy { $0.path == "/api/v2/feeds/preview" })
     }
 
-    @Test("A missing token sends no preview or episode requests and never prompts for login",
+    @Test("A missing token uses anonymous public preview/episodes with no Authorization and zero RSS",
           arguments: [false, true])
-    func missingTokenUsesDirectRSS(signedIn: Bool) async throws {
-        // Also exercise a still-present UID whose token cannot be obtained.
+    func missingTokenUsesAnonymousPublicAPI(signedIn: Bool) async throws {
         let calls = FeedPoolLocked(0)
         let api = APIClient(
             client: HTTPClient(protocolClasses: [FeedPoolWire.self]),
@@ -263,11 +322,11 @@ struct FeedPoolFetcherTests {
         )
         let box = try await FeedPoolTestSupport.makeContext(signedIn: signedIn, apiOverride: api)
         defer { box.close() }
-        try await checkDirectPaths(box)
+        try await checkAnonymousPaths(box)
         if signedIn { #expect(calls.get() > 0, "exercise the nil token rather than just a missing UID") }
     }
 
-    private func checkDirectPaths(_ box: FeedPoolContextBox) async throws {
+    private func checkAnonymousPaths(_ box: FeedPoolContextBox) async throws {
         let prompts = FeedPoolLocked(0)
         box.auth.onAuthRequired = { prompts.update { $0 + 1 } }
         let imported = entry(1)
@@ -275,13 +334,26 @@ struct FeedPoolFetcherTests {
         let paste = "https://paste.example/paste.xml"
         let feeds = [imported.xmlURL, show, paste]
         FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
             if record.path == "/api/v2/discovery/resolve" { return .text(503, "unavailable") }
-            guard record.method == "GET", feeds.contains(record.url.absoluteString) else {
-                return .text(404, "unexpected")
+            if record.path == "/api/v2/feeds/preview" {
+                let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+                let urls = body["urls"] as! [String]
+                return .response(body: FeedPoolTestSupport.previewResponse(
+                    urls.map { FeedPoolTestSupport.previewOK(url: $0, feedId: "feed-\($0)") }
+                ))
             }
-            return .response(body: FeedPoolTestSupport.rssXML(
-                title: record.path, episodes: [("Direct episode", "https://cdn.example\(record.path).mp3")]
-            ))
+            if record.path.hasPrefix("/api/v2/feeds/") && record.path.hasSuffix("/episodes") {
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Pool episode", "https://cdn.example\(record.path).mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
+            }
+            Issue.record("public address must not be fetched directly: \(record.path)")
+            return .text(500, "unexpected")
         }
         let db = box.context.database
         let outcome = await PodcastImporter(database: db, context: box.context).run([imported])
@@ -289,28 +361,30 @@ struct FeedPoolFetcherTests {
         let store = ChannelSessionStore()
         let model = store.entry(context: box.context, rssFeedURL: show).model
         await model.prepare()
-        #expect(model.episodes.map(\.title) == ["Direct episode"])
-        let followed = await model.subscribe()
-        #expect(followed)
+        #expect(model.episodes.map(\.title) == ["Pool episode"])
+        #expect(!model.fetchFailed)
+        _ = await model.subscribe()
         #expect(try await db.subscriptionRepository().get(byRSSFeedURL: show) != nil)
-        #expect(try await db.feedSyncStateRepository().listAll().isEmpty)
+        #expect(try await db.feedSyncStateRepository().get(rssFeedURL: show) != nil)
 
         let page = SearchFeedAddressViewController(context: box.context)
         page.loadViewIfNeeded()
         page.load(address: paste)
         for _ in 0..<100 where page.phase == .loading {
-            try await Task.sleep(for: .milliseconds(20))
+            try? await Task.sleep(for: .milliseconds(20))
         }
         guard case .loaded(let data) = page.phase else {
-            Issue.record("The pasted address should load from RSS when resolve is unavailable")
+            Issue.record("The pasted address should load from anonymous public preview")
             return
         }
         #expect(data.subscription.rssFeedUrl == paste)
-        #expect(data.feedId == nil)
+        #expect(data.feedId != nil)
         let records = FeedPoolWire.records()
         #expect(records.filter { $0.path == "/api/v2/discovery/resolve" }.count == 1)
-        #expect(FeedPoolWire.apiRecords().isEmpty)
-        #expect(records.filter { $0.method == "GET" }.map(\.url.absoluteString).sorted() == feeds.sorted())
+        #expect(records.allSatisfy { $0.path.hasPrefix("/api/v2/") })
+        #expect(records.allSatisfy { $0.token == nil && $0.headers["Authorization"] == nil })
+        #expect(records.contains { $0.path == "/api/v2/feeds/preview" })
+        #expect(records.contains { $0.path.hasPrefix("/api/v2/feeds/") && $0.path.hasSuffix("/episodes") })
         #expect(prompts.get() == 0)
     }
 
@@ -373,10 +447,10 @@ struct FeedPoolFetcherTests {
         )
         let importer = PodcastImporter(database: database, fetcher: fetcher)
         let outcome = await importer.run([OPMLParser.Entry(title: "Direct", xmlURL: directURL)])
-        #expect(outcome.imported.count == 1)
-        #expect(outcome.addedEpisodeCount == 1)
+        #expect(outcome.imported.isEmpty)
+        #expect(fallback.requested.isEmpty, "pending public feed must not fall back to RSS")
         #expect(try await database.feedSyncStateRepository().get(rssFeedURL: directURL) == nil)
-        #expect(try await database.feedRepository().list(byRSSFeedURL: directURL).count == 1)
+        #expect(try await database.feedRepository().list(byRSSFeedURL: directURL).isEmpty)
 
         let nullURL = "https://empty-newest.example/feed.xml"
         FeedPoolWire.reset { _ in
@@ -457,10 +531,8 @@ struct FeedPoolFetcherTests {
                     FeedPoolTestSupport.previewAnswer(url: pendingAddress, status: "pending"),
                 ]))
             }
-            return .response(body: FeedPoolTestSupport.rssXML(
-                title: "Direct Paste",
-                episodes: [("Direct Ep", "https://direct.example/ep.mp3")]
-            ))
+            Issue.record("pending public paste must not fetch RSS directly")
+            return .text(500, "unexpected")
         }
         let page2 = SearchFeedAddressViewController(context: box.context)
         page2.loadViewIfNeeded()
@@ -468,14 +540,11 @@ struct FeedPoolFetcherTests {
         for _ in 0..<100 where page2.phase == .loading {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        guard case .loaded = page2.phase else {
-            Issue.record("expected direct fallback loaded")
-            return
-        }
+        #expect(page2.phase == .notAFeed)
         #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/discovery/resolve" }.count == 1)
         #expect(FeedPoolWire.apiRecords().map(\.path) == ["/api/v2/feeds/preview"])
-        let direct = FeedPoolWire.records().filter { $0.url.absoluteString == pendingAddress }
-        #expect(direct.map(\.method) == ["GET"])
+        #expect(FeedPoolWire.records().allSatisfy { $0.path.hasPrefix("/api/v2/") })
+        #expect(!FeedPoolWire.records().contains { $0.url.absoluteString == pendingAddress })
     }
 
     @Test("Paste Follow captures its load snapshot and is skipped after an account switch and new load")
@@ -625,40 +694,36 @@ struct FeedPoolFetcherTests {
             fallbackFetcher: fallback
         )
         let results = await fetcher.fetchPodcasts(urls: request, onlyFirstEpisode: true)
-        #expect(results.count == request.count, sourceLocation: sourceLocation)
+        #expect(results.isEmpty, sourceLocation: sourceLocation)
+        #expect(fallback.requested.isEmpty, sourceLocation: sourceLocation)
         #expect(
-            results.allSatisfy { $0.feedId == nil && $0.syncCursor == nil },
-            sourceLocation: sourceLocation
-        )
-        #expect(fallback.requested == [request], sourceLocation: sourceLocation)
-        #expect(
-            FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 1,
+            FeedPoolWire.records().map(\.path) == ["/api/v2/feeds/preview"],
             sourceLocation: sourceLocation
         )
     }
 
-    @Test("Batch preview reordered answer URLs fall back to direct RSS")
+    @Test("Batch preview reordered answer URLs fail without direct RSS")
     func previewReorderedMismatchFallback() async throws {
         let a = "https://a.example/feed.xml"
         let b = "https://b.example/feed.xml"
         try await expectMismatchFallback(request: [a, b], answers: [b, a])
     }
 
-    @Test("Batch preview duplicate answer URL falls back to direct RSS")
+    @Test("Batch preview duplicate answer URL fails without direct RSS")
     func previewDuplicateMismatchFallback() async throws {
         let a = "https://a.example/feed.xml"
         let b = "https://b.example/feed.xml"
         try await expectMismatchFallback(request: [a, b], answers: [a, a])
     }
 
-    @Test("Single preview wrong answer URL falls back to direct RSS")
+    @Test("Single preview wrong answer URL fails without direct RSS")
     func previewSingleWrongURLFallback() async throws {
         let a = "https://a.example/feed.xml"
         let wrong = "https://wrong.example/feed.xml"
         try await expectMismatchFallback(request: [a], answers: [wrong])
     }
 
-    @Test("Preview 401 performs exactly one POST, never refreshes, and falls back without a login sheet")
+    @Test("Preview 401 performs one POST, never refreshes, and never fetches RSS")
     func preview401SinglePost() async throws {
         let auth = AuthController()
         auth.setCurrentUID("uid-a")
@@ -695,9 +760,7 @@ struct FeedPoolFetcherTests {
             api: api, auth: auth
         )
         let results = await fetcher.fetchPodcasts(urls: [url], onlyFirstEpisode: true)
-        #expect(results.count == 1)
-        #expect(results.first?.feedId == nil)
-        #expect(results.first?.syncCursor == nil)
+        #expect(results.isEmpty)
         let previewRecords = FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }
         #expect(previewRecords.count == 1)
         #expect(previewRecords.first?.method == "POST")
@@ -706,7 +769,354 @@ struct FeedPoolFetcherTests {
         #expect(pinnedCalls.get().first?.force == false)
         #expect(refreshCalls.get() == 0)
         #expect(authRequired.get() == 0)
-        #expect(FeedPoolWire.records().filter { $0.path != "/api/v2/feeds/preview" }.count == 1)
+        #expect(FeedPoolWire.records().filter { $0.path != "/api/v2/feeds/preview" }.isEmpty,
+                "401 must not silently fetch public RSS")
+    }
+
+    @Test("20 new public feeds import as five sequential batches of 4 for anonymous and signed-in callers",
+          arguments: [false, true])
+    func twentyNewFeedsImportInBatches(signedIn: Bool) async throws {
+        let env = makeEnvironment(signedIn: signedIn)
+        let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let urls = (0..<20).map { "https://batch-\($0).example.test/feed.xml" }
+        let indexByURL = Dictionary(uniqueKeysWithValues: urls.enumerated().map { ($0.element, $0.offset) })
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else {
+                Issue.record("public import must only use preview, got \(record.path)")
+                return .text(500, "unexpected")
+            }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            let answers = requested.map { url -> [String: Any] in
+                let index = indexByURL[url] ?? -1
+                return FeedPoolTestSupport.previewOK(
+                    url: url,
+                    feedId: "feed-\(index)",
+                    channel: FeedPoolTestSupport.channel(title: "Show \(index)"),
+                    newest: FeedPoolTestSupport.episode(
+                        guid: "guid-\(index)",
+                        enclosureUrl: "https://cdn.example.test/\(index).mp3",
+                        title: "Episode \(index)",
+                        pubDateMs: 1_765_022_400_000 + Int64(index)
+                    ),
+                    syncCursor: "cursor-\(index)"
+                )
+            }
+            return .response(body: FeedPoolTestSupport.previewResponse(answers))
+        }
+        let fallback = RecordingFallback(
+            feeds: urls.map { directPodcast(url: $0, title: "Direct") }
+        )
+        let fetcher = FeedPoolFetcher(
+            api: env.api, auth: env.auth, fallbackFetcher: fallback
+        )
+        let importer = PodcastImporter(
+            database: database, auth: env.auth, fetcher: fetcher
+        )
+        let entries = urls.enumerated().map { index, url in
+            OPMLParser.Entry(title: "Show \(index)", xmlURL: url)
+        }
+        let outcome = await importer.run(entries)
+        #expect(!outcome.cancelled && !outcome.writeFailed)
+        #expect(outcome.failures.isEmpty)
+        #expect(outcome.imported.count == 20)
+        #expect(outcome.imported.compactMap(\.rssFeedUrl) == urls)
+        #expect(outcome.addedEpisodeCount == 20)
+
+        let records = FeedPoolWire.records()
+        #expect(records.count == 5)
+        #expect(records.allSatisfy { $0.path == "/api/v2/feeds/preview" && $0.method == "POST" })
+        let batches = records.map { record -> [String] in
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            return body["urls"] as! [String]
+        }
+        #expect(batches.map(\.count) == [4, 4, 4, 4, 4])
+        #expect(batches.flatMap { $0 } == urls)
+        #expect(FeedPoolWire.peakActive() <= 1)
+        for record in records {
+            if signedIn {
+                #expect(record.token == "test-token")
+                #expect(record.headers["Authorization"] == "Bearer test-token")
+            } else {
+                #expect(record.token == nil)
+                #expect(record.headers["Authorization"] == nil)
+            }
+        }
+        #expect(fallback.requested.isEmpty)
+        let subscriptions = try await database.subscriptionRepository().listAll()
+        #expect(subscriptions.count == 20)
+        #expect(Set(subscriptions.compactMap(\.rssFeedUrl)) == Set(urls))
+        #expect(try await database.feedRepository().count() == 20)
+        let states = try await database.feedSyncStateRepository().listAll()
+        #expect(states.count == 20)
+        #expect(Set(states.map(\.feedId)) == Set((0..<20).map { "feed-\($0)" }))
+    }
+
+    @Test("Duplicate entry URLs in one import are fetched once and stored once")
+    func duplicateEntriesDeduplicated() async throws {
+        let env = makeEnvironment(signedIn: false)
+        let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let u0 = "https://dup-0.example.test/feed.xml"
+        let u1 = "https://dup-1.example.test/feed.xml"
+        let u2 = "https://dup-2.example.test/feed.xml"
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else { return .text(500, "unexpected") }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            return .response(body: FeedPoolTestSupport.previewResponse(
+                requested.map {
+                    FeedPoolTestSupport.previewOK(
+                        url: $0,
+                        feedId: "feed-\($0)",
+                        channel: FeedPoolTestSupport.channel(title: "Show \($0)"),
+                        newest: FeedPoolTestSupport.episode(
+                            guid: "guid-\($0)",
+                            enclosureUrl: "https://cdn.example.test/\($0).mp3"
+                        )
+                    )
+                }
+            ))
+        }
+        let fallback = RecordingFallback()
+        let fetcher = FeedPoolFetcher(api: env.api, auth: env.auth, fallbackFetcher: fallback)
+        let importer = PodcastImporter(database: database, auth: env.auth, fetcher: fetcher)
+        let entries = [
+            OPMLParser.Entry(title: "A", xmlURL: u0),
+            OPMLParser.Entry(title: "B", xmlURL: u1),
+            OPMLParser.Entry(title: "A again", xmlURL: u0),
+            OPMLParser.Entry(title: "C", xmlURL: u2),
+            OPMLParser.Entry(title: "B again", xmlURL: u1),
+        ]
+        let outcome = await importer.run(entries)
+        #expect(!outcome.cancelled && !outcome.writeFailed)
+        #expect(outcome.failures.isEmpty)
+        #expect(outcome.imported.compactMap(\.rssFeedUrl) == [u0, u1, u2])
+        let records = FeedPoolWire.records()
+        #expect(records.count == 1)
+        let requestBody = try JSONSerialization.jsonObject(with: records[0].body) as! [String: Any]
+        #expect(requestBody["urls"] as! [String] == [u0, u1, u2])
+        #expect(try await database.subscriptionRepository().listAll().count == 3)
+        #expect(try await database.feedRepository().count() == 3)
+        #expect(fallback.requested.isEmpty)
+    }
+
+    @Test("429 honors Retry-After, stops preview requests, stays rateLimited, and recovers after the window")
+    func rateLimitStopsAndRetryAfterWindow() async throws {
+        let env = makeEnvironment(signedIn: false)
+        let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let nowMs = FeedPoolLocked<Int64>(1_000_000)
+        let urls = (0..<10).map { "https://limited-\($0).example.test/feed.xml" }
+        let attempts = FeedPoolLocked(0)
+        let rateBody = Data(
+            #"{"error":{"code":"RATE_LIMITED","message":"Too many requests","retryable":true}}"#.utf8
+        )
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else {
+                Issue.record("rate-limited import must not fetch RSS: \(record.path)")
+                return .text(500, "unexpected")
+            }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            _ = body["urls"] as! [String]
+            attempts.update { $0 + 1 }
+            return .response(
+                status: 429, body: rateBody,
+                headers: ["Content-Type": "application/json", "Retry-After": "120"]
+            )
+        }
+        let fallback = RecordingFallback(
+            feeds: urls.map { directPodcast(url: $0, title: "Direct") }
+        )
+        let fetcher = FeedPoolFetcher(
+            api: env.api, auth: env.auth, fallbackFetcher: fallback,
+            nowEpochMilliseconds: { nowMs.get() }
+        )
+        let importer = PodcastImporter(database: database, auth: env.auth, fetcher: fetcher)
+        let entries = urls.map { OPMLParser.Entry(title: $0, xmlURL: $0) }
+
+        let limited = await importer.run(entries)
+        #expect(attempts.get() == 1)
+        let firstBatchBody = try JSONSerialization.jsonObject(
+            with: FeedPoolWire.records()[0].body
+        ) as! [String: Any]
+        #expect((firstBatchBody["urls"] as! [String]).count == 4)
+        #expect(limited.imported.isEmpty)
+        #expect(limited.failures.count == 10)
+        #expect(limited.failures.allSatisfy { $0.reason == .rateLimited })
+        #expect(limited.retryAfterSeconds == 120)
+        #expect(fallback.requested.isEmpty)
+        #expect(FeedPoolWire.records().count == 1)
+
+        FeedPoolWire.resetHandler { record in
+            guard record.path == "/api/v2/feeds/preview" else { return .text(500, "unexpected") }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            return .response(body: FeedPoolTestSupport.previewResponse(
+                requested.enumerated().map { index, url in
+                    FeedPoolTestSupport.previewOK(
+                        url: url,
+                        feedId: "feed-\(url)",
+                        channel: FeedPoolTestSupport.channel(title: "Show \(index)-\(url)"),
+                        newest: FeedPoolTestSupport.episode(
+                            guid: "guid-\(url)",
+                            enclosureUrl: "https://cdn.example.test/\(index).mp3"
+                        )
+                    )
+                }
+            ))
+        }
+        let stillLimited = await importer.run(entries)
+        #expect(attempts.get() == 1, "must not hit preview while Retry-After is active")
+        #expect(stillLimited.imported.isEmpty)
+        #expect(stillLimited.failures.allSatisfy { $0.reason == .rateLimited })
+        #expect(stillLimited.retryAfterSeconds == 120)
+        #expect(FeedPoolWire.records().count == 1)
+        #expect(fallback.requested.isEmpty)
+
+        nowMs.update { $0 + 121_000 }
+        let recovered = await importer.run(entries)
+        #expect(recovered.failures.isEmpty)
+        #expect(recovered.imported.count == 10)
+        #expect(recovered.addedEpisodeCount == 10)
+        #expect(attempts.get() == 1)
+        #expect(FeedPoolWire.records().count == 4)
+        #expect(fallback.requested.isEmpty)
+        #expect(try await database.subscriptionRepository().listAll().count == 10)
+    }
+
+    @Test("Pending and limited preview answers stay waiting, stop later batches, and never become unreachable")
+    func waitingStatusesNotUnreachable() async throws {
+        let env = makeEnvironment(signedIn: false)
+        let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let urls = (0..<8).map { "https://waiting-\($0).example.test/feed.xml" }
+        let calls = FeedPoolLocked(0)
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else {
+                Issue.record("waiting import must not fetch RSS: \(record.path)")
+                return .text(500, "unexpected")
+            }
+            calls.update { $0 + 1 }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            let answers = requested.map { url -> [String: Any] in
+                switch url {
+                case urls[0]: return FeedPoolTestSupport.previewAnswer(url: url, status: "pending")
+                case urls[1]: return FeedPoolTestSupport.previewAnswer(url: url, status: "limited")
+                case urls[2]: return FeedPoolTestSupport.previewAnswer(url: url, status: "unreachable")
+                default: return FeedPoolTestSupport.previewOK(url: url)
+                }
+            }
+            return .response(body: FeedPoolTestSupport.previewResponse(answers))
+        }
+        let fallback = RecordingFallback(feeds: urls.map { directPodcast(url: $0, title: "Direct") })
+        let fetcher = FeedPoolFetcher(api: env.api, auth: env.auth, fallbackFetcher: fallback)
+        let states = await fetcher.fetchPodcastStates(urls: urls, onlyFirstEpisode: true)
+        #expect(calls.get() == 1)
+        #expect(states[0] == .waiting)
+        #expect(states[1] == .waiting)
+        #expect(states[2] == .failed)
+        #expect(states[3].data != nil)
+        for index in 4..<8 { #expect(states[index] == .waiting) }
+        #expect(fallback.requested.isEmpty)
+
+        calls.set(0)
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else {
+                Issue.record("waiting import must not fetch RSS: \(record.path)")
+                return .text(500, "unexpected")
+            }
+            calls.update { $0 + 1 }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            let answers = requested.map { url -> [String: Any] in
+                switch url {
+                case urls[0]: return FeedPoolTestSupport.previewAnswer(url: url, status: "pending")
+                case urls[1]: return FeedPoolTestSupport.previewAnswer(url: url, status: "limited")
+                case urls[2]: return FeedPoolTestSupport.previewAnswer(url: url, status: "unreachable")
+                default: return FeedPoolTestSupport.previewOK(url: url)
+                }
+            }
+            return .response(body: FeedPoolTestSupport.previewResponse(answers))
+        }
+        let importer = PodcastImporter(database: database, auth: env.auth, fetcher: fetcher)
+        let entries = urls.map { OPMLParser.Entry(title: $0, xmlURL: $0) }
+        let outcome = await importer.run(entries)
+        #expect(calls.get() == 1)
+        #expect(outcome.imported.compactMap(\.rssFeedUrl) == [urls[3]])
+        #expect(outcome.failures.count == 7)
+        #expect(Set(outcome.failures.filter { $0.reason == .waiting }.map(\.entry.xmlURL))
+            == Set([urls[0], urls[1], urls[4], urls[5], urls[6], urls[7]]))
+        #expect(outcome.failures.first { $0.entry.xmlURL == urls[2] }?.reason == .unreachable)
+        #expect(!outcome.failures.contains { $0.reason == .rateLimited })
+        #expect(ImportFailureReason.waiting.text == "Still preparing. Try again shortly.")
+        #expect(ImportCopy.waitingSummary(count: 6) == "6 couldn\u{2019}t be imported yet")
+        #expect(fallback.requested.isEmpty)
+    }
+
+    @Test("Account switch between batches stops remaining chunks and writes nothing")
+    func importMidSwitchBetweenBatches() async throws {
+        let env = makeEnvironment()
+        let (database, dbURL) = try await FeedPoolTestSupport.makeDatabase()
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: env.suite)
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let gate = DispatchSemaphore(value: 0)
+        let requests = FeedPoolLocked(0)
+        FeedPoolWire.reset { record in
+            guard record.path == "/api/v2/feeds/preview" else { return .text(500, "unexpected") }
+            let body = try! JSONSerialization.jsonObject(with: record.body) as! [String: Any]
+            let requested = body["urls"] as! [String]
+            let response = FeedPoolTestSupport.previewResponse(
+                requested.map { FeedPoolTestSupport.previewOK(url: $0) }
+            )
+            requests.update { $0 + 1 }
+            if requests.get() == 2 { return .response(body: response).gated(gate) }
+            return .response(body: response)
+        }
+        let fallback = RecordingFallback()
+        let fetcher = FeedPoolFetcher(api: env.api, auth: env.auth, fallbackFetcher: fallback)
+        let importer = PodcastImporter(database: database, auth: env.auth, fetcher: fetcher)
+        let entries = (0..<10).map { entry($0) }
+        let task = Task { await importer.run(entries) }
+        for _ in 0..<200 {
+            if FeedPoolWire.records().filter({ $0.path == "/api/v2/feeds/preview" }).count == 2 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 2)
+        env.auth.setCurrentUID("uid-b")
+        gate.signal()
+        let outcome = await task.value
+        #expect(outcome.cancelled)
+        #expect(outcome.imported.isEmpty)
+        #expect(outcome.failures.isEmpty)
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 2)
+        #expect(fallback.requested.isEmpty)
+        #expect(try await database.subscriptionRepository().listAll().isEmpty)
+        #expect(await (try? database.feedRepository().count()) == 0)
+        #expect(try await database.feedSyncStateRepository().listAll().isEmpty)
     }
 
     @Test("Import mid-switch stops further preview batches and writes nothing")
@@ -738,19 +1148,19 @@ struct FeedPoolFetcherTests {
         let entries = (0..<45).map { entry($0) }
         let task = Task { await importer.run(entries) }
         for _ in 0..<200 {
-            if FeedPoolWire.records().filter({ $0.path == "/api/v2/feeds/preview" }).count == 2 {
+            if FeedPoolWire.records().filter({ $0.path == "/api/v2/feeds/preview" }).count == 1 {
                 break
             }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 2)
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 1)
         env.auth.setCurrentUID("uid-b")
         gate.signal()
-        gate.signal()
         let outcome = await task.value
+        #expect(outcome.cancelled)
         #expect(outcome.imported.isEmpty)
         #expect(outcome.addedEpisodeCount == 0)
-        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 2)
+        #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/preview" }.count == 1)
         #expect(fallback.requested.isEmpty)
         #expect(try await database.subscriptionRepository().listAll().isEmpty)
         #expect(await (try? database.feedRepository().count()) == 0)

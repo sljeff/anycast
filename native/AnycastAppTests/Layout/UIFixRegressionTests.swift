@@ -959,41 +959,98 @@ struct UIFixRegressionTests {
     /// plate heights stay fixed (the filler's transparent gap changes).
     @Test("Inbox add-to-playlist: row animates away first, then the fly-in")
     func inboxAddToPlaylistRemovesRowBeforeFlyIn() async throws {
-        guard let context = await Self.liveContext(),
-              let window = Self.keyWindow() else {
-            print("[uifix] shell not ready; skipping"); return
-        }
-        context.tabs.select(0)
-        try await Self.settle(window, seconds: 1.5)
+        // Deterministic, isolated fixture: in-memory SQLite + temporary
+        // directory + its own window. Never reads or writes the live app
+        // container, and always has two visible cards for the neighbor probe.
+        let memoryURL = try #require(URL(string: "file::memory:"))
+        #expect(memoryURL.path == ":memory:")
+        let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("uifix-inbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        guard let inbox = Self.find(InboxPageViewController.self, in: window.rootViewController),
-              let collection = Self.firstView(in: inbox.view, where: { $0 is UICollectionView })
-                as? UICollectionView else {
-            print("[uifix] inbox missing; skipping"); return
-        }
-        let rowsBefore = (try? await context.database.feedRepository().listAll()) ?? []
-        // A card that is not the currently playing episode — adding the
-        // playing episode is the skip-insert branch and never lands in the
-        // playlist.
-        let playingURL = context.playback.currentEpisode?.enclosureUrl
-        guard let episodeIndex = rowsBefore.firstIndex(where: {
-            guard let url = $0.enclosureUrl, !url.isEmpty else { return false }
-            return url != playingURL
-        }) else {
-            print("[uifix] seeded inbox empty; skipping"); return
-        }
-        let episodeRow = rowsBefore[episodeIndex]
-        guard let url = episodeRow.enclosureUrl else { return }
+        let paths = ApplicationPaths(
+            documents: directory, applicationSupport: directory,
+            temporary: directory, caches: directory
+        )
+        let settings = AppSettings.defaults(localeIdentifier: "en_US")
+        let api = APIClient(client: HTTPClient(), tokenProvider: { nil })
+        let cache = EpisodeCacheStore(
+            meta: CacheMetaDatabase(queue: nil), directory: directory, maxObjects: { 10 }
+        )
+        let playback = PlaybackService(
+            engine: AVPlayerEngine(), cache: cache,
+            store: DatabasePlaybackStore(database: database),
+            settings: settings, session: AudioSessionController(),
+            nowPlaying: NowPlayingController(artworkProvider: NowPlayingArtworkProvider(
+                coverMeta: CacheMetaDatabase(queue: nil), coverDirectory: directory,
+                fetchImage: { _ in nil }
+            ))
+        )
+        let subtitles = SubtitlePollController(api: api, subtitles: database.subtitleRepository())
+        let context = UIContext(
+            database: database, api: api, paths: paths, playback: playback,
+            cacheStore: cache, sleepTimer: SleepTimerController(), subtitles: subtitles,
+            translations: TranslationPollController(
+                api: api, translations: database.translationRepository(),
+                subtitles: database.subtitleRepository(),
+                targetLanguage: { "en" }, subtitleStatuses: { [:] }
+            ),
+            settingsBox: SettingsBox(settings), auth: AuthController(),
+            purchases: RevenueCatController()
+        )
 
-        // Resolve the card's index path: card cells all share the cards
-        // section; the displayed order is the repository order (no filter).
-        guard let cardSection = collection.indexPathsForVisibleItems
-            .first(where: { collection.cellForItem(at: $0) is InboxEpisodeCardCell })?.section,
-              let cell = collection.cellForItem(
-                  at: IndexPath(item: episodeIndex, section: cardSection)
-              ) as? InboxEpisodeCardCell else {
-            print("[uifix] target card not visible; skipping"); return
+        let rows = (0..<3).map { index in
+            FeedEpisodeRow(
+                title: "Deterministic episode \(index) — neighbor probe",
+                description: nil,
+                duration: 600_000,
+                enclosureUrl: "https://example.invalid/uifix-\(index).mp3",
+                pubDate: Int64(3 - index) * 1_000,
+                channelTitle: "Deterministic show"
+            )
         }
+        try await database.feedRepository().insertMany(rows)
+
+        let inbox = InboxPageViewController(context: context)
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.windowLevel = .alert + 1
+        window.rootViewController = inbox
+        inbox.loadViewIfNeeded()
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let collection = try #require(
+            Self.firstView(in: inbox.view, where: { $0 is UICollectionView }) as? UICollectionView
+        )
+        for _ in 0..<100 {
+            if collection.numberOfSections > 0,
+               collection.numberOfItems(inSection: collection.numberOfSections - 1) == rows.count {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        window.layoutIfNeeded()
+        collection.layoutIfNeeded()
+        let cardSection = try #require(collection.numberOfSections > 0 ? collection.numberOfSections - 1 : nil)
+        #expect(collection.numberOfItems(inSection: cardSection) == rows.count)
+
+        let episodeIndex = 0
+        let episodeRow = rows[episodeIndex]
+        let url = try #require(episodeRow.enclosureUrl)
+        let cell = try #require(
+            collection.cellForItem(at: IndexPath(item: episodeIndex, section: cardSection))
+                as? InboxEpisodeCardCell
+        )
         inbox.actionController.close(animated: false)
         cell.onCardTap?()
         try await Self.settle(window, seconds: 0.4)
@@ -1017,10 +1074,10 @@ struct UIFixRegressionTests {
             .sorted { $0.item < $1.item }
             .compactMap { collection.cellForItem(at: $0) as? InboxEpisodeCardCell }
             .first
-        guard let neighbor = neighborCandidate else {
-            Issue.record("no second visible inbox card — the neighbor-stillness probe has nothing to track")
-            return
-        }
+        let neighbor = try #require(
+            neighborCandidate,
+            "no second visible inbox card — the neighbor-stillness probe has nothing to track"
+        )
         weak let neighborCell = neighbor
 
         // The collection view's OWN count (the visual list), not the data
@@ -1086,7 +1143,9 @@ struct UIFixRegressionTests {
                     "fly-in (\(fly)s) started before the row left the screen (\(gone)s)")
         }
         // The filler gains the gap, but its plate height must stay fixed.
-        #expect(!neighborHeights.isEmpty, "the neighbor probe never sampled its cell")
+        print("[uifix] neighbor probe sampled \(neighborHeights.count) frames at height \(neighborHeights.first ?? 0)")
+        #expect(neighborHeights.count >= 2,
+                "the neighbor probe sampled \(neighborHeights.count) frames; expected at least 2")
         #expect(neighborHeights.allSatisfy { abs($0 - (neighborHeights.first ?? $0)) < 1.5 },
                 "neighbor card height changed mid-removal (\(neighborHeights)) — the list re-estimated its cards")
 
@@ -1107,11 +1166,6 @@ struct UIFixRegressionTests {
             .listEpisodes(playlistId: ChannelPlaylistLogic.defaultPlaylistID)) ?? []
         #expect(playlistAfter.contains { $0.enclosureUrl == url },
                 "episode never landed in the playlist")
-
-        // Restore the fixture (the live container must not leak this add):
-        // back out of the playlist, return the inbox row.
-        try? await context.database.playlistRepository().removeEpisode(byEnclosureURL: url)
-        try? await context.database.feedRepository().insertMany([episodeRow])
     }
 
     // MARK: - Podcast tab shows shelf

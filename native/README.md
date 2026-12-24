@@ -139,12 +139,21 @@ that is how the snapshot, layout and smoke suites reach the real screens.
 
 `scripts/preview_device.sh` builds a separately installed development copy
 under your own Apple Developer team and bundle id (default
-`com.qy9albh92w.anycast.dev`), then installs and launches it on a connected
+`com.kindjeff.anycast.dev`), then installs and launches it on a connected
 iPhone. Put `ANYCAST_PREVIEW_TEAM=<team id>` in `native/.preview.env`
 (gitignored). The preview drops the Sign in with Apple and App Group
 entitlements, so Apple sign-in and the share-extension hand-off are
 unavailable, and it starts without the store app's data. It never touches
 `project.yml`, signing scripts, or store state.
+
+Before a physical-device build or preview install,
+`scripts/check_device_config.py` requires both gitignored configuration
+plists, a non-empty `PURCHASES_IOS_API_KEY`, a `GoogleService-Info.plist`
+`BUNDLE_ID` equal to the built app's bundle id, and a `REVERSED_CLIENT_ID`
+matching the Google callback URL scheme. A mismatch fails the build/install
+instead of shipping a broken sign-in or purchase configuration. The checked-in
+`project.yml` bundle id is `com.kindjeff.anycast`; a preview override must
+match the configuration it builds with.
 
 ## Conventions
 

@@ -1,4 +1,5 @@
 import UIKit
+import AnycastKit
 
 /// The one clock every skeleton on screen sweeps to. The epoch is the first
 /// moment any skeleton asked for it; each sweep animation starts at that
@@ -125,6 +126,26 @@ final class SkeletonBlocksView: UIView {
         refreshSweep()
     }
 
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        refreshSweep()
+    }
+
+    /// Hidden tabs/views and offscreen recycled cells stay in the window
+    /// hierarchy; animating their skeleton would never finish and needlessly
+    /// keeps the app busy.
+    private var isEffectivelyVisible: Bool {
+        guard let window, !isHidden, alpha > 0.01,
+              bounds.width > 0, bounds.height > 0
+        else { return false }
+        var ancestor = superview
+        while let view = ancestor {
+            if view.isHidden || view.alpha <= 0.01 { return false }
+            ancestor = view.superview
+        }
+        return convert(bounds, to: window).intersects(window.bounds)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         refreshBlocks()
@@ -189,7 +210,8 @@ final class SkeletonBlocksView: UIView {
     /// the right one. The start time is the shared epoch, never "now".
     func refreshSweep() {
         highlightLayer.removeAnimation(forKey: Self.sweepKey)
-        let sweeps = window != nil && !isHidden && !blocks.isEmpty && !reduceMotion()
+        let sweeps = isEffectivelyVisible && !blocks.isEmpty && !reduceMotion()
+            && !E2ELaunch.isIsolated
         highlightLayer.isHidden = !sweeps
         guard sweeps else { return }
 

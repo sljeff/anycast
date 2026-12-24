@@ -1414,7 +1414,10 @@ final class SubtitlesPageViewController: UIViewController {
         guard let request, isSubtitlesVisible, viewIfLoaded?.window != nil else { return }
         alignmentRequest = request
         let api = context.api
-        alignmentTask = Task(priority: .utility) { [weak self] in
+        // Alignment gates the visible gaps and seek mapping on this page, so
+        // it must not inherit background/utility QoS where the PCM extraction
+        // can be starved under CPU contention.
+        alignmentTask = Task(priority: .userInitiated) { [weak self] in
             let store = AudioAlignmentStore.shared
             let resolved = try? await store.resolve(request, api: api)
             guard !Task.isCancelled, let self, self.alignmentRequest == request else { return }

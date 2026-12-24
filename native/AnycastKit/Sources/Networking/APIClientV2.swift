@@ -1025,6 +1025,36 @@ extension APIClient {
         return first
     }
 
+    /// Resolve the optional credential for public feed endpoints. Signed-out
+    /// callers (nil/empty UID) never touch a token provider and send no
+    /// Authorization header. A missing or failed token also falls back to the
+    /// anonymous route; an account mismatch still propagates so a switch
+    /// cancels stale work.
+    func v2TokenForPublicRequest(
+        expectedUID: String?,
+        expectedGeneration: UInt64
+    ) async throws -> String? {
+        guard let uid = expectedUID, !uid.isEmpty else { return nil }
+        if let pinnedTokenProvider {
+            do {
+                let token = try await pinnedTokenProvider(uid, expectedGeneration, false)
+                return token?.isEmpty == false ? token : nil
+            } catch let error as APIError where error == .uidMismatch {
+                throw error
+            } catch {
+                return nil
+            }
+        }
+        do {
+            let token = try await tokenProvider()
+            return token?.isEmpty == false ? token : nil
+        } catch let error as APIError where error == .uidMismatch {
+            throw error
+        } catch {
+            return nil
+        }
+    }
+
     /// UID-pinned variant of `authorizedV2Send`: credentials come only from
     /// the single pinned provider closure, which captures the exact active
     /// user object and re-verifies uid/session/generation after token fetches

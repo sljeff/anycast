@@ -151,6 +151,7 @@ final class PlaylistEpisodeListViewController: UIViewController, ScrollEdgePage 
 
     private func buildCollectionView() {
         collectionView.backgroundColor = .clear
+        collectionView.accessibilityIdentifier = "playlist-episodes-list"
         // Default .automatic adjustment: the shell's floating mini player
         // avoidance arrives through additionalSafeAreaInsets — .never here
         // let the bar cover the last card.

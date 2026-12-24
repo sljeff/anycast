@@ -118,9 +118,9 @@ struct SkeletonReuseTests {
 
         // The one row plate holds the title and host labels (the failure
         // message label lives outside it and stays hidden).
-        guard let plate = page.view.subviewsRecursive().first(where: {
+        guard let openControl = page.view.subviewsRecursive().first(where: {
             ($0 as? UIControl)?.accessibilityIdentifier == "search-feed-row"
-        }) else {
+        }), let plate = openControl.superview else {
             Issue.record("feed row plate not found")
             return
         }

@@ -151,6 +151,24 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        #if DEBUG
+        if E2ELaunch.isIsolated, e2eCaretTimer == nil {
+            // The system caret blink is an infinite CAAnimation that makes
+            // XCTest wait 60 s for idle after every action. Isolated acceptance
+            // runs drop the caret view; normal debug and release keep it.
+            e2eCaretTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                func strip(_ layer: CALayer) {
+                    if layer.animation(forKey: "_uitcvba") != nil {
+                        layer.removeAnimation(forKey: "_uitcvba")
+                        (layer.delegate as? UIView)?.removeFromSuperview()
+                    }
+                    for sub in layer.sublayers ?? [] { strip(sub) }
+                }
+                strip(self.view.window?.layer ?? self.view.layer)
+            }
+        }
+        #endif
         Theme.installPageBase(on: view)
         buildViewHierarchy()
         setResultsVisible(false)
@@ -237,6 +255,14 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
     /// Whether a pasted feed address replaces both.
     private(set) var isShowingFeedAddress = false
 
+    /// Dismisses only the active search field for this submit: the iOS 18
+    /// standalone field or the iOS 26 system search bar field. No window or
+    /// navigation-stack endEditing, so immediate re-editing and input on a
+    /// newly presented screen are never stolen.
+    private func dismissSearchKeyboard() {
+        activeSearchField.resignFirstResponder()
+    }
+
     /// A pasted web address is read as a feed instead of searched.
     private func showFeedAddress(_ address: String) {
         setResultsVisible(false)
@@ -269,6 +295,7 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
     /// here; `recordRecentHitIfNeeded` writes it once a segment has rows.
     func search(_ text: String) {
         performSearch(text, channels: nil, episodes: nil)
+        dismissSearchKeyboard()
     }
 
     /// `channels` and `episodes` override the transport for this search only.
@@ -280,10 +307,7 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
     ) {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        searchField.text = query
-        searchController.searchBar.text = query
-        searchField.resignFirstResponder()
-        searchController.searchBar.resignFirstResponder()
+        activeSearchField.text = query
         // A web address or invalid website share link is not a keyword
         // search: open the feed-address page and leave Recent alone.
         switch FeedAddress.parseResult(query) {
@@ -432,6 +456,10 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
         }
     }
 
+    #if DEBUG
+    private var e2eCaretTimer: Timer?
+    #endif
+
     private var activeSearchField: UITextField {
         if #available(iOS 26.0, *) {
             return searchController.searchBar.searchTextField
@@ -495,8 +523,8 @@ final class SearchPageViewController: UIViewController, UISearchBarDelegate {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // Leaving the tab takes the keyboard down with it.
-        view.endEditing(true)
+        // Leaving the tab dismisses only the active search control.
+        dismissSearchKeyboard()
     }
 
     // MARK: - Build
@@ -762,6 +790,7 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
     private func build() {
         collectionView.backgroundColor = .clear
         collectionView.keyboardDismissMode = .interactive
+        collectionView.accessibilityIdentifier = "search-channels-list"
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.dataSource = self
         collectionView.delegate = self
@@ -886,6 +915,7 @@ final class SearchChannelsPageViewController: UIViewController, UICollectionView
                     imageURL: channel.imageUrl
                 )
             )
+            cell.contentView.accessibilityIdentifier = "search-channel-\(OpaqueIdentity.digest(channel.rssFeedUrl ?? ""))"
             cell.onTap = { [weak self] content in
                 guard let self else { return }
                 let seed = SubscriptionRow(
@@ -1053,6 +1083,7 @@ final class SearchEpisodesPageViewController: UIViewController, UICollectionView
     private func build() {
         collectionView.backgroundColor = .clear
         collectionView.keyboardDismissMode = .interactive
+        collectionView.accessibilityIdentifier = "search-episodes-list"
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.dataSource = self
         collectionView.delegate = self

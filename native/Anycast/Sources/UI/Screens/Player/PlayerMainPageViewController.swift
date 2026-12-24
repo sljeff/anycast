@@ -414,6 +414,7 @@ private final class PlayerTitleBlockView: UIView {
         titleLabel.numberOfLines = 2
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.accessibilityIdentifier = "player-title"
         titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         var channelConfig = UIButton.Configuration.plain()

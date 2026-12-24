@@ -39,6 +39,15 @@ final class ChannelStateCell: UICollectionViewCell {
                     : "This feed may no longer work.",
                 actions: [button]
             ))
+        case .retryBanner:
+            let button = AnycastButton.make(.secondary, title: "Retry", image: AppIcons.retry)
+            button.accessibilityIdentifier = "channel-retry"
+            button.addAction(UIAction { _ in retry() }, for: .touchUpInside)
+            state.configure(.init(
+                title: "Couldn’t update this show.",
+                message: "Showing saved episodes.",
+                actions: [button]
+            ))
         case .empty:
             state.configure(.init(title: "No episodes yet."))
         case .noChannel:

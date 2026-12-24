@@ -459,4 +459,97 @@ extension APIClient {
             feeds: FeedSyncRequest.feeds(subscriptions: subscriptions, syncStates: syncStates)
         )
     }
+
+    /// POST /api/v2/feeds/sync without any Authorization header. Public feed
+    /// sync does not require an account, token, or synthetic UID.
+    public func syncFeedsPublicV2(
+        appVersion: String = FeedSyncRequest.currentAppVersion,
+        feeds: [FeedSyncRequestFeed]
+    ) async throws -> FeedSyncResponse {
+        let body = try Self.encodeFeedSyncRequest(appVersion: appVersion, feeds: feeds)
+        let url = v2Host.appendingPathComponent("api/v2/feeds/sync")
+        let request = HTTPClient.Request(
+            url: url,
+            method: .POST,
+            headers: ["Content-Type": "application/json"],
+            body: body,
+            timeout: 10
+        )
+        let response = try await client.send(request, maxAttempts: 1)
+        return try Self.decodeSyncResponse(response)
+    }
+
+    /// Public sync that uses pinned credentials when they are available and
+    /// falls back to the anonymous route (no Authorization) when the caller is
+    /// signed out or no token can be obtained. A UID mismatch still propagates
+    /// so account switches cancel the in-flight work.
+    public func syncFeedsOptionalAuthV2(
+        expectedUID: String?,
+        expectedGeneration: UInt64,
+        appVersion: String = FeedSyncRequest.currentAppVersion,
+        feeds: [FeedSyncRequestFeed]
+    ) async throws -> FeedSyncResponse {
+        let body = try Self.encodeFeedSyncRequest(appVersion: appVersion, feeds: feeds)
+        let url = v2Host.appendingPathComponent("api/v2/feeds/sync")
+        let token = try await v2TokenForPublicRequest(
+            expectedUID: expectedUID,
+            expectedGeneration: expectedGeneration
+        )
+        guard let token, !token.isEmpty else {
+            let request = HTTPClient.Request(
+                url: url,
+                method: .POST,
+                headers: ["Content-Type": "application/json"],
+                body: body,
+                timeout: 10
+            )
+            let response = try await client.send(request, maxAttempts: 1)
+            return try Self.decodeSyncResponse(response)
+        }
+        func makeRequest(token: String) -> HTTPClient.Request {
+            HTTPClient.Request(
+                url: url,
+                method: .POST,
+                headers: [
+                    "Authorization": "Bearer \(token)",
+                    "Content-Type": "application/json",
+                ],
+                body: body,
+                timeout: 10
+            )
+        }
+        var response = try await client.send(makeRequest(token: token), maxAttempts: 1)
+        if response.status == 401,
+           let uid = expectedUID, !uid.isEmpty {
+            let refreshed: String?
+            if let pinnedTokenProvider {
+                do {
+                    refreshed = try await pinnedTokenProvider(uid, expectedGeneration, true)
+                } catch let error as APIError where error == .uidMismatch {
+                    throw error
+                } catch {
+                    refreshed = nil
+                }
+            } else if let forceRefreshTokenProvider {
+                refreshed = try? await forceRefreshTokenProvider()
+            } else {
+                refreshed = nil
+            }
+            if let refreshed, !refreshed.isEmpty {
+                response = try await client.sendOnce(makeRequest(token: refreshed))
+            }
+        }
+        return try Self.decodeSyncResponse(response)
+    }
+
+    private static func decodeSyncResponse(_ response: HTTPClient.Response) throws -> FeedSyncResponse {
+        guard response.status == 200 else {
+            throw Self.decodeV2Error(from: response)
+        }
+        do {
+            return try JSONDecoder().decode(FeedSyncResponse.self, from: response.body)
+        } catch {
+            throw APIError.invalidJSON
+        }
+    }
 }

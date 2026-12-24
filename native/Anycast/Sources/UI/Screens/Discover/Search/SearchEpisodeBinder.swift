@@ -83,7 +83,8 @@ final class SearchEpisodeBinder {
                 feedDurationMilliseconds: episode.duration,
                 facts: .init(inPlaylist: inPlaylist),
                 live: .init()
-            )
+            ),
+            accessibilityIdentity: "search-episode-\(OpaqueIdentity.digest(enclosureURL))"
         )
         cell.configure(content, actions: detailActions(for: item))
         cell.onCardTap = { [weak self] in

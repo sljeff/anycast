@@ -681,9 +681,9 @@ struct ShareDeepLinkRSSOutcomeTests {
         #expect(await fetcher.fetchPodcastOutcome(url: "https://feeds.example.test/show.xml") == .accessRestricted)
     }
 
-    @Test("Blocked pool preview falls through to direct RSS so the direct result decides")
-    func blockedPreviewUsesDirectOutcome() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(signedIn: true)
+    @Test("Blocked pool preview reports restricted access without any public RSS fallback")
+    func blockedPreviewNeverFallsBackDirect() async throws {
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         defer { FeedPoolWire.reset { _ in .text(404, "missing") } }
         let url = FeedPoolTestSupport.rssURL
@@ -695,11 +695,7 @@ struct ShareDeepLinkRSSOutcomeTests {
                 ]))
             }
             if record.path == "/show.xml" {
-                return .response(
-                    status: 200,
-                    body: FeedPoolTestSupport.rssXML(title: "Direct Show", episodes: [("Ep", "https://cdn.example/ep.mp3")]),
-                    headers: ["Content-Type": "application/rss+xml"]
-                )
+                Issue.record("blocked public preview must never fall back to direct RSS")
             }
             return .text(404, "missing")
         }
@@ -708,34 +704,39 @@ struct ShareDeepLinkRSSOutcomeTests {
             userAgent: "test"
         )
         let pool = FeedPoolFetcher(api: box.context.api, auth: box.context.auth, fallbackFetcher: direct)
-        let success = await pool.fetchPodcastOutcome(url: url)
-        if case .success(let data) = success {
-            #expect(data.subscription.title == "Direct Show")
-        } else {
-            Issue.record("blocked preview must not short-circuit direct success, got \(success)")
-        }
+        let outcome = await pool.fetchPodcastOutcome(url: url)
+        #expect(outcome == .accessRestricted)
+        let records = FeedPoolWire.records()
+        #expect(records.map(\.path) == ["/api/v2/feeds/preview"])
+        #expect(records.first?.token == nil)
+        #expect(records.first?.headers["Authorization"] == nil)
 
+        // A non-ok public answer without a restricted host fails without fetching RSS.
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
-                    FeedPoolTestSupport.previewAnswer(url: url, status: "blocked"),
+                    FeedPoolTestSupport.previewAnswer(url: url, status: "unreachable"),
                 ]))
             }
-            if record.path == "/show.xml" {
-                return .text(403, "Forbidden")
-            }
+            Issue.record("failed public preview must never fall back to direct RSS")
             return .text(404, "missing")
         }
-        let restricted = await pool.fetchPodcastOutcome(url: url)
-        #expect(restricted == .accessRestricted)
+        let failed = await pool.fetchPodcastOutcome(url: url)
+        #expect(failed == .failed)
+        #expect(FeedPoolWire.records().map(\.path) == ["/api/v2/feeds/preview"])
     }
 
     @Test("Channel shows restricted-host copy while preserving healthy alternatives")
     func channelRestrictedUX() async throws {
-        let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
+        let box = try await FeedPoolTestSupport.makeContext(signedIn: true)
         defer { box.close() }
         let altFeed = "https://alt.example/healthy.xml"
         FeedPoolWire.reset { record in
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewAnswer(url: FeedPoolTestSupport.rssURL, status: "blocked"),
+                ]))
+            }
             if record.path == "/api/v2/discovery/podcasts/alternatives" {
                 let channels: [[String: Any]] = [[
                     "feed_url": altFeed,
@@ -757,11 +758,7 @@ struct ShareDeepLinkRSSOutcomeTests {
                 return .response(body: body)
             }
             if record.path == "/show.xml" {
-                return .response(
-                    status: 403,
-                    body: Data("<html><head><title>403 Forbidden</title></head><body>denied by IP ACL = not in whitelist</body></html>".utf8),
-                    headers: ["Content-Type": "text/html"]
-                )
+                Issue.record("blocked preview must not fetch public RSS directly")
             }
             return .text(404, "missing")
         }
@@ -793,6 +790,7 @@ struct ShareDeepLinkRSSOutcomeTests {
         #expect(labels.contains(ChannelStateCell.accessRestrictedMessage))
         #expect(labels.contains("Healthy Alt"))
         #expect(Self.button("channel-retry", in: controller.view) != nil)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/") }.isEmpty)
         window.isHidden = true
     }
 
@@ -841,10 +839,14 @@ struct ShareDeepLinkChannelModelTests {
         try? FileManager.default.removeItem(at: harness.dbURL)
     }
 
-    private func model(_ harness: Harness, signedIn: Bool) -> ChannelViewModel {
+    private func model(
+        _ harness: Harness,
+        signedIn: Bool,
+        rssFeedURL: String = FeedPoolTestSupport.rssURL
+    ) -> ChannelViewModel {
         ChannelViewModel(
-            rssFeedURL: FeedPoolTestSupport.rssURL,
-            seed: SubscriptionRow(rssFeedUrl: FeedPoolTestSupport.rssURL, title: "Show"),
+            rssFeedURL: rssFeedURL,
+            seed: SubscriptionRow(rssFeedUrl: rssFeedURL, title: "Show"),
             fetcher: harness.rss,
             subscriptions: harness.database.subscriptionRepository(),
             feeds: harness.database.feedRepository(),
@@ -899,10 +901,61 @@ struct ShareDeepLinkChannelModelTests {
         #expect(missing == nil)
     }
 
-    @Test("Player link resolves a direct RSS episode and returns nil when missing")
+    @Test("Signed-out player link resolves an episode through anonymous pool pages with no RSS")
+    func signedOutPlayerResolvesAnonymousPool() async throws {
+        let harness = try await makeHarness(signedIn: false)
+        defer { cleanup(harness) }
+        let ep1 = "https://cdn.example/ep1.mp3"
+        let ep2 = "https://cdn.example/ep2.mp3"
+        FeedPoolWire.reset { record in
+            #expect(record.headers["Authorization"] == nil)
+            #expect(record.token == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(
+                        url: FeedPoolTestSupport.rssURL,
+                        newest: FeedPoolTestSupport.episode(
+                            guid: "g1", enclosureUrl: ep1, title: "Ep 1"
+                        ),
+                        historyComplete: true
+                    ),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/\(FeedPoolTestSupport.feedID)/episodes" {
+                let cursor = record.queryItems.first { $0.name == "cursor" }?.value
+                if cursor == nil {
+                    return .response(body: FeedPoolTestSupport.episodesResponse(
+                        [FeedPoolTestSupport.episode(guid: "g1", enclosureUrl: ep1, title: "Ep 1")],
+                        nextCursor: "page-2",
+                        historyComplete: true
+                    ))
+                }
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    [FeedPoolTestSupport.episode(guid: "g2", enclosureUrl: ep2, title: "Ep 2")],
+                    nextCursor: nil,
+                    historyComplete: true
+                ))
+            }
+            Issue.record("signed-out share player resolution must not fetch RSS: \(record.path)")
+            return .text(404, "missing")
+        }
+        let model = model(harness, signedIn: false)
+        await model.prepare()
+        let found = await model.resolveEpisodeForDeepLink(enclosureURL: ep2)
+        #expect(found?.title == "Ep 2")
+        #expect(found?.enclosureUrl == ep2)
+        let records = FeedPoolWire.records()
+        #expect(records.allSatisfy {
+            $0.path.hasPrefix("/api/v2/feeds/") && $0.token == nil && $0.headers["Authorization"] == nil
+        })
+        #expect(records.contains { $0.path == "/api/v2/feeds/\(FeedPoolTestSupport.feedID)/episodes" })
+    }
+
+    @Test("Player link resolves a local-boundary RSS episode and returns nil when missing")
     func resolvesDirectEpisode() async throws {
         let harness = try await makeHarness(signedIn: false)
         defer { cleanup(harness) }
+        let localURL = "http://localhost:8080/show.xml"
         let ep2 = "https://cdn.example/ep2.mp3"
         FeedPoolWire.reset { record in
             if record.path == "/show.xml" {
@@ -917,18 +970,20 @@ struct ShareDeepLinkChannelModelTests {
             }
             return .text(404, "missing")
         }
-        let model = model(harness, signedIn: false)
+        let model = model(harness, signedIn: false, rssFeedURL: localURL)
         await model.prepare()
         let found = await model.resolveEpisodeForDeepLink(enclosureURL: ep2)
         #expect(found?.title == "Ep 2")
         let missing = await model.resolveEpisodeForDeepLink(enclosureURL: "https://cdn.example/none.mp3")
         #expect(missing == nil)
+        #expect(FeedPoolWire.apiRecords().isEmpty)
     }
 
     @Test("Cancelling a player-link resolution returns nil without poisoning the shared model")
     func cancelledResolutionLeavesModelLoaded() async throws {
         let harness = try await makeHarness(signedIn: false)
         defer { cleanup(harness) }
+        let localURL = "http://localhost:8080/show.xml"
         let ep1 = "https://cdn.example/ep1.mp3"
         let gate = DispatchSemaphore(value: 0)
         FeedPoolWire.reset { record in
@@ -941,7 +996,7 @@ struct ShareDeepLinkChannelModelTests {
             }
             return .text(404, "missing")
         }
-        let model = model(harness, signedIn: false)
+        let model = model(harness, signedIn: false, rssFeedURL: localURL)
         let task = Task {
             await model.resolveEpisodeForDeepLink(enclosureURL: ep1)
         }
@@ -954,8 +1009,8 @@ struct ShareDeepLinkChannelModelTests {
         #expect(model.episodes.map(\.title) == ["Ep 1"])
     }
 
-    @Test("A blocked pool preview falls back to direct RSS and reports restricted access")
-    func blockedPreviewFallsBackDirect() async throws {
+    @Test("A blocked pool preview reports restricted access without any RSS fallback")
+    func blockedPreviewReportsRestrictedWithoutDirect() async throws {
         let harness = try await makeHarness(signedIn: true)
         defer { cleanup(harness) }
         FeedPoolWire.reset { record in
@@ -980,6 +1035,7 @@ struct ShareDeepLinkChannelModelTests {
         #expect(model.fetchFailed)
         #expect(model.accessRestricted)
         #expect(model.episodes.isEmpty)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/") }.isEmpty)
     }
 
     @Test("Cancelling before loadViewIfNeeded latches and prevents all fetches and playback mutations")
@@ -1021,6 +1077,7 @@ struct ShareDeepLinkChannelModelTests {
         let box = try await FeedPoolTestSupport.makeContext(signedIn: false)
         defer { box.close() }
         defer { FeedPoolWire.reset { _ in .text(404, "missing") } }
+        let localURL = "http://localhost:8080/show.xml"
         let ep1 = "https://cdn.example/ep1.mp3"
         let gate = DispatchSemaphore(value: 0)
         let requested = FeedPoolLocked(false)
@@ -1037,8 +1094,8 @@ struct ShareDeepLinkChannelModelTests {
         }
         let controller = ChannelViewController(
             context: box.context,
-            rssFeedURL: FeedPoolTestSupport.rssURL,
-            seed: SubscriptionRow(rssFeedUrl: FeedPoolTestSupport.rssURL, title: "Show"),
+            rssFeedURL: localURL,
+            seed: SubscriptionRow(rssFeedUrl: localURL, title: "Show"),
             autoPlayEnclosureURL: ep1,
             startSeconds: 30
         )

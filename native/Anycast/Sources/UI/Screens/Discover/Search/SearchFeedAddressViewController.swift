@@ -223,6 +223,9 @@ final class SearchFeedAddressViewController: UIViewController {
     private var topConstraint: NSLayoutConstraint?
 
     private let plate = UIControl()
+    /// The row's open-show button: covers everything left of Follow and owns
+    /// the row's accessible label so Follow stays independently reachable.
+    private let openButton = UIButton(type: .custom)
     /// The loading rule: the skeleton row shows only past 300 ms.
     private let skeletonDelay = LoadingDelay()
     private var skeletonView: SkeletonBlocksView?
@@ -560,8 +563,9 @@ final class SearchFeedAddressViewController: UIViewController {
             guard matches() else { return .failed }
             return outcome
         }
-        let fetcher = RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
-        return await fetcher.fetchPodcastOutcome(url: address, onlyFirstEpisode: true)
+        // Public addresses require the public preview service; never fetch
+        // public RSS directly merely because no context was supplied.
+        return .failed
     }
 
     private static func follow(
@@ -656,8 +660,11 @@ final class SearchFeedAddressViewController: UIViewController {
         plate.backgroundColor = Theme.surface
         plate.layer.cornerRadius = Radius.card
         plate.layer.cornerCurve = .continuous
-        plate.accessibilityIdentifier = "search-feed-row"
         plate.addAction(UIAction { [weak self] _ in self?.openShow() }, for: .touchUpInside)
+
+        openButton.backgroundColor = .clear
+        openButton.accessibilityIdentifier = "search-feed-row"
+        openButton.addAction(UIAction { [weak self] _ in self?.openShow() }, for: .touchUpInside)
 
         coverView.contentMode = .scaleAspectFill
         coverView.clipsToBounds = true
@@ -681,15 +688,17 @@ final class SearchFeedAddressViewController: UIViewController {
         let texts = UIStackView(arrangedSubviews: [titleLabel, hostLabel])
         texts.axis = .vertical
         texts.spacing = Spacing.xxs
-        let row = UIStackView(arrangedSubviews: [coverView, texts, followButton])
+        let row = UIStackView(arrangedSubviews: [coverView, texts])
         row.axis = .horizontal
         row.alignment = .center
         row.spacing = Spacing.gap
-        row.isUserInteractionEnabled = true
+        row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
+        followButton.translatesAutoresizingMaskIntoConstraints = false
         plate.addSubview(row)
-        // Touches on the labels fall through to the plate; the button keeps its own.
-        for item in [coverView, texts] { item.isUserInteractionEnabled = false }
+        plate.addSubview(openButton)
+        plate.addSubview(followButton)
+        openButton.translatesAutoresizingMaskIntoConstraints = false
 
         messageLabel.text = Self.notAFeedText
         messageLabel.font = TypographyV2.body.font()
@@ -714,7 +723,15 @@ final class SearchFeedAddressViewController: UIViewController {
             row.topAnchor.constraint(equalTo: plate.topAnchor, constant: Spacing.gap),
             row.bottomAnchor.constraint(equalTo: plate.bottomAnchor, constant: -Spacing.gap),
             row.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: Spacing.gap),
-            row.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -Spacing.gap),
+            row.trailingAnchor.constraint(equalTo: followButton.leadingAnchor, constant: -Spacing.gap),
+
+            followButton.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -Spacing.gap),
+            followButton.centerYAnchor.constraint(equalTo: plate.centerYAnchor),
+
+            openButton.topAnchor.constraint(equalTo: plate.topAnchor),
+            openButton.bottomAnchor.constraint(equalTo: plate.bottomAnchor),
+            openButton.leadingAnchor.constraint(equalTo: plate.leadingAnchor),
+            openButton.trailingAnchor.constraint(equalTo: followButton.leadingAnchor),
 
             messageLabel.topAnchor.constraint(equalTo: plate.topAnchor, constant: Spacing.gap),
             messageLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Spacing.pageH + Spacing.gap),
@@ -735,6 +752,7 @@ final class SearchFeedAddressViewController: UIViewController {
             messageLabel.isHidden = true
             plate.isUserInteractionEnabled = false
             followButton.isHidden = true
+            openButton.isHidden = true
             coverView.kf.cancelDownloadTask()
             coverView.image = nil
             titleLabel.text = "Placeholder show title"
@@ -766,6 +784,8 @@ final class SearchFeedAddressViewController: UIViewController {
             plate.isHidden = false
             messageLabel.isHidden = true
             plate.isUserInteractionEnabled = true
+            plate.isAccessibilityElement = false
+            openButton.isHidden = false
             let title = data.subscription.title ?? ""
             let shownFeed = resolvedFeedAddress
             titleLabel.text = title
@@ -779,12 +799,12 @@ final class SearchFeedAddressViewController: UIViewController {
                 top: Spacing.md, leading: Spacing.cardInner, bottom: Spacing.md, trailing: Spacing.cardInner
             )
             followButton.configuration = configuration
+            followButton.accessibilityLabel = isFollowing ? "Following" : "Follow"
             followButton.isEnabled = !isFollowing
-            plate.isAccessibilityElement = true
-            plate.accessibilityLabel = "\(title), \(FeedAddress.host(of: shownFeed))"
-            plate.accessibilityTraits = .button
-            plate.accessibilityHint = "Opens the show"
-            plate.accessibilityCustomActions = isFollowing ? [] : [
+            openButton.accessibilityLabel = "\(title), \(FeedAddress.host(of: shownFeed))"
+            openButton.accessibilityTraits = .button
+            openButton.accessibilityHint = "Opens the show"
+            openButton.accessibilityCustomActions = isFollowing ? [] : [
                 UIAccessibilityCustomAction(name: "Follow") { [weak self] _ in
                     self?.followTapped()
                     return true

@@ -1,4 +1,5 @@
 import UIKit
+import AnycastKit
 
 /// The scene's root: owns URL routing and installs the tab shell once the
 /// startup DAG hands over the `UIContext` (semantic base until then — the first
@@ -32,6 +33,10 @@ final class RootViewController: UIViewController {
     /// that arrived before the shell (cold start can precede startup-ready);
     /// flushed once `install(_:)` provides the context.
     private var pendingURLs: [URL] = []
+    #if DEBUG
+    /// Hidden accessibility probe carrying isolated-run proof for UI tests.
+    private var isolationProbe: UIView?
+    #endif
 
     /// Test seam: lets routing tests observe the validated destination instead
     /// of presenting a real sheet. Production leaves this nil.
@@ -58,6 +63,30 @@ final class RootViewController: UIViewController {
         Theme.installPageBase(on: view)
     }
 
+    #if DEBUG
+    private func installIsolationProbeIfNeeded(uid: String?) {
+        guard let value = E2ELaunch.isolationProbeValue(uid: uid) else { return }
+        let probe = UILabel()
+        probe.text = ""
+        probe.isUserInteractionEnabled = false
+        probe.backgroundColor = .clear
+        probe.isAccessibilityElement = true
+        probe.accessibilityTraits = .staticText
+        probe.accessibilityIdentifier = "e2e-isolation-probe"
+        probe.accessibilityLabel = "e2e-isolation-probe"
+        probe.accessibilityValue = value
+        probe.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(probe)
+        NSLayoutConstraint.activate([
+            probe.widthAnchor.constraint(equalToConstant: 44),
+            probe.heightAnchor.constraint(equalToConstant: 44),
+            probe.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            probe.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        ])
+        isolationProbe = probe
+    }
+    #endif
+
     /// Composition-root callback target (AppEnvironment.onShellReady).
     func install(_ context: UIContext) {
         guard tabShell == nil else { return }
@@ -65,6 +94,31 @@ final class RootViewController: UIViewController {
         let shell = MainTabBarController(context: context)
         tabShell = shell
         self.context = context
+        #if DEBUG
+        installIsolationProbeIfNeeded(uid: context.auth.currentUID)
+        if E2ELaunch.isIsolated {
+            // XCTest waits for app idle and treats system repeat-forever
+            // animations (refresh control, caret, shimmer) as busy. Isolated
+            // acceptance runs strip those animations; normal debug and release
+            // keep them.
+            Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let window = self?.view.window else { return }
+                    func strip(_ layer: CALayer) {
+                        if let keys = layer.animationKeys() {
+                            for key in keys {
+                                if let anim = layer.animation(forKey: key), anim.repeatCount > 100 {
+                                    layer.removeAnimation(forKey: key)
+                                }
+                            }
+                        }
+                        for sub in layer.sublayers ?? [] { strip(sub) }
+                    }
+                    strip(window.layer)
+                }
+            }
+        }
+        #endif
 
         // Late-bound wiring (weak, UI-side objects die with the scene).
         context.tabs.tabBarController = shell
