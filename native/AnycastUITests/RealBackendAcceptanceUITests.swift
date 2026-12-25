@@ -47,9 +47,13 @@ final class RealBackendAcceptanceUITests: XCTestCase {
 
     private static let backend = "https://api.anycast.website/api/v2/discovery"
     private static let restrictedFeed = "https://feed.firstory.me/rss/user/cm3o5681s06e801v3fxpj"
+    private static let externalFeed = "https://feed.xyzfm.space/x734thm8c63f"
+    private static let externalFeedTitle = "外部性"
+    private static let externalFeedHost = "feed.xyzfm.space"
     private static let subscriptionFeed = "https://anchor.fm/s/10c39788c/podcast/rss"
     private static let restrictedMessage =
         "This podcast's host restricts external apps from loading its feed."
+    private static let notAFeedMessage = "That address isn\u{2019}t a podcast feed."
 
     override func setUpWithError() throws {
         let env = ProcessInfo.processInfo.environment
@@ -193,7 +197,15 @@ final class RealBackendAcceptanceUITests: XCTestCase {
             throw FlowError("helper timeout \(route)")
         }
         guard box.error == nil, let http = box.response, let data = box.data else {
-            throw FlowError("helper transport error \(route): \(String(describing: box.error))")
+            let nsError = box.error.map { $0 as NSError }
+            let domain = nsError.map { error in
+                String(error.domain.filter { character in
+                    character.isASCII && (character.isLetter || character.isNumber
+                        || character == "." || character == "_" || character == "-")
+                })
+            } ?? "missing-response"
+            let code = nsError?.code ?? -1
+            throw FlowError("helper transport error \(route) domain=\(domain) code=\(code)")
         }
         print("E2E_HELPER_NET_END|GET|\(route)|status=\(http.statusCode)|\(utcNow())")
         guard (200..<300).contains(http.statusCode),
@@ -202,6 +214,71 @@ final class RealBackendAcceptanceUITests: XCTestCase {
             throw FlowError("helper HTTP \(http.statusCode) \(route)")
         }
         return object
+    }
+
+    private struct PreviewProbe {
+        let status: String
+        let feedId: String?
+        let channelTitle: String?
+        let newestEpisodeTitle: String?
+    }
+
+    /// Anonymous production preview used only as the expected-data oracle for
+    /// UI assertions. Never sends Authorization.
+    private func apiPublicPreview(_ feedURL: String) throws -> PreviewProbe {
+        guard let url = URL(string: "https://api.anycast.website/api/v2/feeds/preview") else {
+            throw FlowError("invalid preview endpoint")
+        }
+        let route = "api.anycast.website/api/v2/feeds/preview [\(opaqueDigest(feedURL, length: 12))]"
+        print("E2E_HELPER_NET_START|POST|\(route)|\(utcNow())")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("curl/8.7.1", forHTTPHeaderField: "User-Agent")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["urls": [feedURL]])
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = HTTPBox()
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            box.set(data: data, response: response as? HTTPURLResponse, error: error)
+            semaphore.signal()
+        }.resume()
+        guard semaphore.wait(timeout: .now() + 35) == .success else {
+            throw FlowError("helper timeout \(route)")
+        }
+        guard box.error == nil, let http = box.response, let data = box.data else {
+            let nsError = box.error.map { $0 as NSError }
+            let domain = nsError.map { error in
+                String(error.domain.filter { character in
+                    character.isASCII && (character.isLetter || character.isNumber
+                        || character == "." || character == "_" || character == "-")
+                })
+            } ?? "missing-response"
+            let code = nsError?.code ?? -1
+            throw FlowError("helper transport error \(route) domain=\(domain) code=\(code)")
+        }
+        print("E2E_HELPER_NET_END|POST|\(route)|status=\(http.statusCode)|\(utcNow())")
+        guard (200..<300).contains(http.statusCode),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let feeds = object["feeds"] as? [[String: Any]]
+        else {
+            throw FlowError("helper HTTP \(http.statusCode) \(route)")
+        }
+        let matches = feeds.filter { ($0["url"] as? String) == feedURL }
+        guard matches.count == 1,
+              let status = matches[0]["status"] as? String
+        else {
+            throw FlowError("helper preview expected exactly one matching feed entry, got \(matches.count) \(route)")
+        }
+        let answer = matches[0]
+        let channel = answer["channel"] as? [String: Any]
+        let newest = answer["newest_episode"] as? [String: Any]
+        return PreviewProbe(
+            status: status,
+            feedId: answer["feed_id"] as? String,
+            channelTitle: channel?["title"] as? String,
+            newestEpisodeTitle: newest?["title"] as? String
+        )
     }
 
     private func apiChartTop(categoryID: Int) throws -> String {
@@ -331,7 +408,8 @@ final class RealBackendAcceptanceUITests: XCTestCase {
         if app.keyboards.firstMatch.exists {
             for label in ["search", "Search", "Return", "return"] {
                 let key = app.keyboards.buttons[label]
-                if key.exists {
+                // A hardware keyboard can leave an offscreen software key in the accessibility tree.
+                if key.exists && key.isHittable && app.frame.contains(key.frame) {
                     key.tap()
                     return
                 }
@@ -709,33 +787,157 @@ final class RealBackendAcceptanceUITests: XCTestCase {
 
     func testExternalRestrictedRSS() {
         flow("restricted_rss") {
+            let before = try apiPublicPreview(Self.restrictedFeed)
+            note("restricted_preview_before=\(before.status)")
             let app = makeApp(flowName: "restricted-rss")
             try launch(app)
             try assertIsolation(app, flowName: "restricted-rss")
             try openSearchTab(app)
             try submitSearch(app, text: Self.restrictedFeed, paste: true)
             let message = app.staticTexts["search-feed-message"]
-            try waitFor(25, "restricted feed message in Search") {
-                message.exists && message.label == Self.restrictedMessage
+            let row = app.descendants(matching: .any)
+                .matching(identifier: "search-feed-row").firstMatch
+            let restrictedText = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS[c] %@", "restricts external apps")
+            ).firstMatch
+            var uiState: String?
+            try waitFor(25, "feed-address result for restricted preview status \(before.status)") {
+                if row.exists && row.isHittable && row.label.contains("feed.firstory.me")
+                    && !message.exists {
+                    uiState = "loaded"
+                    return true
+                }
+                if message.exists && message.label == Self.restrictedMessage {
+                    uiState = "blocked"
+                    return true
+                }
+                if message.exists && message.label == Self.notAFeedMessage {
+                    uiState = "not_a_feed"
+                    return true
+                }
+                return false
             }
-            try check(!app.otherElements["search-feed-row"].exists
-                      && !app.buttons["search-feed-row"].exists,
-                      "restricted feed unexpectedly rendered a loaded row")
-            shot("restricted-search-feed")
+            let after = try apiPublicPreview(Self.restrictedFeed)
+            note("restricted_preview_status_before=\(before.status) after=\(after.status) ui=\(uiState ?? "unknown")")
+            try check(before.status != "ok" && after.status != "ok",
+                      "restricted host preview unexpectedly returned ok (before=\(before.status) after=\(after.status))")
+            let nonBlockedStatuses: Set<String> = ["pending", "unreachable", "not_a_feed", "limited"]
+            switch uiState {
+            case "blocked":
+                try check(before.status == "blocked" && after.status == "blocked",
+                          "restricted copy shown while anonymous preview status before=\(before.status) after=\(after.status)")
+                try check(!row.exists, "blocked preview unexpectedly rendered a loaded row")
+                shot("restricted-search-feed-blocked")
+            case "not_a_feed":
+                try check(nonBlockedStatuses.contains(before.status)
+                          && nonBlockedStatuses.contains(after.status),
+                          "not-a-feed copy shown while anonymous preview status before=\(before.status) after=\(after.status)")
+                try check(!row.exists, "non-ok preview unexpectedly rendered a loaded row")
+                try check(!restrictedText.exists,
+                          "pending/unreachable preview was rendered as host-restricted copy")
+                shot("restricted-search-feed-\(after.status)")
+            case "loaded":
+                throw FlowError("restricted host unexpectedly previewed as ok; scenario must be updated")
+            default:
+                throw FlowError("unknown restricted feed UI state")
+            }
 
             let encoded = formEncode(Self.restrictedFeed)
             let channelLink = URL(string: "anycast://channel?rssfeedurl=\(encoded)")!
             app.open(channelLink)
-            let restrictedText = app.descendants(matching: .any).matching(
-                NSPredicate(format: "label CONTAINS[c] %@", "restricts external apps")
+            if uiState == "blocked" {
+                try waitFor(25, "restricted copy on Channel sheet") {
+                    restrictedText.exists
+                }
+                try waitFor(10, "Channel retry affordance") {
+                    app.buttons["channel-retry"].exists
+                }
+                shot("restricted-channel")
+            } else {
+                try waitFor(25, "Channel non-blocked failure state") {
+                    app.buttons["channel-retry"].exists
+                }
+                try waitFor(10, "Channel non-blocked failure copy") {
+                    app.descendants(matching: .any).matching(
+                        NSPredicate(format: "label CONTAINS[c] %@", "may no longer work")
+                    ).firstMatch.exists
+                }
+                try check(!restrictedText.exists,
+                          "pending/unreachable Channel rendered host-restricted copy")
+                shot("restricted-channel-not-blocked")
+            }
+        }
+    }
+
+    // MARK: - 3b. Anonymous external show: real title, episode, follow + home sync
+
+    func testExternalShowAnonymousTitleEpisodeAndSync() {
+        flow("external_show_anonymous_sync") {
+            let preview = try apiPublicPreview(Self.externalFeed)
+            try check(preview.status == "ok",
+                      "external show anonymous preview status=\(preview.status)")
+            let title = try requireValue(preview.channelTitle, "external show channel title")
+            try check(title == Self.externalFeedTitle,
+                      "unexpected external show title \(title)")
+            let episodeTitle = try requireValue(preview.newestEpisodeTitle, "external show newest episode title")
+            try check(!episodeTitle.isEmpty, "external show newest episode title is empty")
+            let feedId = try requireValue(preview.feedId, "external show feed id")
+            let episodesRoute = "https://api.anycast.website/api/v2/feeds/\(feedId)/episodes"
+            let episodesDigest = opaqueDigest(episodesRoute, length: 12)
+            note("external_show_title=\(title) newest_episode=\(episodeTitle) episodes_route_digest=\(episodesDigest)")
+            let expectedRowLabel = "\(title), \(Self.externalFeedHost)"
+
+            let app = makeApp(flowName: "external-show")
+            try launch(app)
+            try assertIsolation(app, flowName: "external-show")
+            try openSearchTab(app)
+            try submitSearch(app, text: Self.externalFeed, paste: true)
+
+            let row = app.descendants(matching: .any)
+                .matching(identifier: "search-feed-row").firstMatch
+            try waitFor(30, "anonymous external show row \(expectedRowLabel)") {
+                row.exists && row.label == expectedRowLabel
+            }
+            let message = app.staticTexts["search-feed-message"]
+            try check(!message.exists || message.label.isEmpty,
+                      "external show search row showed error: \(message.exists ? message.label : "")")
+            shot("external-show-search")
+
+            row.tap()
+            try waitFor(25, "external show Channel sheet") {
+                app.buttons["channel-follow"].exists
+            }
+            try waitFor(20, "external show title in Channel") {
+                app.staticTexts[title].firstMatch.exists
+            }
+            let episode = app.descendants(matching: .any).matching(
+                NSPredicate(format: "identifier == 'episode-card-title' AND label == %@", episodeTitle)
             ).firstMatch
-            try waitFor(25, "restricted copy on Channel sheet") {
-                restrictedText.exists
+            try waitFor(30, "external show real episode \(episodeTitle) in Channel") {
+                episode.exists
             }
-            try waitFor(10, "Channel retry affordance") {
-                app.buttons["channel-retry"].exists
+            shot("external-show-channel")
+
+            let follow = app.buttons["channel-follow"]
+            try waitFor(6, "external show Follow control") {
+                follow.exists && follow.label == "Follow"
             }
-            shot("restricted-channel")
+            let followAt = utcNow()
+            note("external_show_follow_at=\(followAt)")
+            follow.tap()
+            try waitFor(12, "external show followed anonymously") {
+                follow.exists && follow.label == "Following"
+            }
+            shot("external-show-followed")
+
+            try dismissSheet(app, marker: "channel-follow")
+            try closeSearch(app)
+            try ensurePodcastTab(app)
+            let cover = app.buttons["shows-shelf-cover-0"]
+            try waitFor(15, "external show on home shelf after anonymous follow") {
+                cover.exists && cover.label == title
+            }
+            shot("external-show-home")
         }
     }
 
