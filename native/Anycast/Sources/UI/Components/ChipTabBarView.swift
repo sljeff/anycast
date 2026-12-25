@@ -51,6 +51,7 @@ final class ChipTabBarView: UIView {
             chip.isAccessibilityElement = true
             chip.accessibilityTraits = [.button]
             chip.accessibilityLabel = title
+            chip.accessibilityIdentifier = "chip-\(index)-\(title)"
             chip.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tabTapped(_:))))
 
             let label = UILabel()

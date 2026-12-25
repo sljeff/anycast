@@ -92,6 +92,10 @@ struct EpisodeCardContent {
     /// Show cards: the meta line's relationship states. Nil = the card has
     /// only `rightText` (and `inPlaylist`) to say.
     var showMeta: ShowMeta?
+
+    /// Optional automation identity (the episode's enclosure URL). It only
+    /// labels the cover accessibility element for UI tests.
+    var accessibilityIdentity: String? = nil
 }
 
 /// Shared covered episode card. The list owns its action group; this cell
@@ -294,6 +298,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
             descriptionLabel.text = ""
         }
 
+        coverView.accessibilityIdentifier = content.accessibilityIdentity ?? "episode-card-cover"
         let url = content.imageURL.flatMap(URL.init(string:))
         if url != renderedCoverURL {
             renderedCoverURL = url
@@ -636,6 +641,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         coverView.isAccessibilityElement = true
         coverView.accessibilityTraits = [.button]
         coverView.accessibilityLabel = "Episode details"
+        coverView.accessibilityIdentifier = "episode-card-cover"
         cardContainer.addSubview(coverView)
         coverView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(coverTapped)))
 
@@ -735,6 +741,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         downloadCircle.isAccessibilityElement = true
         downloadCircle.accessibilityTraits = [.button]
         downloadCircle.accessibilityLabel = "Download"
+        downloadCircle.accessibilityIdentifier = "episode-download"
         downloadCircle.enableIconLargeContentViewer(title: "Download", image: AppIcons.download)
         downloadCircle.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(downloadTapped)))
         cardTapGuard.download = downloadCircle
@@ -755,6 +762,7 @@ final class EpisodeCardCell: UICollectionViewCell, ListActionGapHosting {
         downloadDoneIcon.isHidden = true
         downloadDoneIcon.isAccessibilityElement = true
         downloadDoneIcon.accessibilityLabel = "Downloaded"
+        downloadDoneIcon.accessibilityIdentifier = "episode-downloaded"
         cardContainer.addSubview(downloadDoneIcon)
 
         actionSpacer.isUserInteractionEnabled = false

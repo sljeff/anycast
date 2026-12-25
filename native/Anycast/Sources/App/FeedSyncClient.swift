@@ -3,9 +3,10 @@ import UIKit
 import os
 import AnycastKit
 
-/// Runs one Inbox sync round using `POST /api/v2/feeds/sync`, plus bounded
-/// single-source direct fallbacks and short foreground rechecks for answers
-/// that are still `pending`.
+/// Runs one Inbox sync round using `POST /api/v2/feeds/sync` (optionally
+/// authenticated when signed in, anonymous otherwise), plus local-boundary
+/// direct refreshes and short foreground rechecks for answers that are still
+/// `pending`. Public RSS is never fetched directly.
 ///
 /// The client keeps a single main sync round in flight, pins every await and
 /// write transaction to `(uid, authGeneration)` plus a process-local round
@@ -19,6 +20,13 @@ final class FeedSyncClient {
         var subscriptionsChanged: Bool = false
         var usedDirectFetch: Bool = false
         var responseReceived: Bool = false
+        /// The round could not update all public sources (backend error,
+        /// public `direct_only`, or a failed local boundary fetch). Local rows
+        /// stay readable.
+        var failed: Bool = false
+        /// A user-initiated retry can make progress (backend/network/boundary
+        /// failures); false for clean rounds.
+        var retryable: Bool = false
     }
 
     private struct AuthPin: Equatable, Sendable {
@@ -52,6 +60,12 @@ final class FeedSyncClient {
     private struct DirectSaveResult: Sendable {
         var episodesSaved = false
         var subscriptionsSaved = false
+    }
+
+    private struct DirectFetchResult {
+        var changed = false
+        var subscriptionsChanged = false
+        var failed = false
     }
 
     private struct PageResult {
@@ -264,19 +278,10 @@ final class FeedSyncClient {
         guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else { return Outcome() }
         let snapshotMap = snapshotsByURL(snapshots)
 
-        guard let uid = pin.uid else {
-            return await directFallbackAll(
-                snapshots: snapshotMap,
-                orderedURLs: snapshots.compactMap { snapshotURL($0) },
-                authPin: pin,
-                roundValidity: roundValidity,
-                responseReceived: false
-            )
-        }
         return await performSignedInRound(
             snapshots: snapshots,
             snapshotMap: snapshotMap,
-            uid: uid,
+            uid: pin.uid,
             pin: pin,
             roundID: roundID,
             roundValidity: roundValidity
@@ -318,7 +323,6 @@ final class FeedSyncClient {
     private func schedulePendingRechecks(urls: [String], pin: AuthPin) {
         cancelPendingRechecks()
         guard !urls.isEmpty,
-              let uid = pin.uid,
               isCurrent(pin),
               isForeground,
               !Task.isCancelled
@@ -339,9 +343,7 @@ final class FeedSyncClient {
                 guard !Task.isCancelled,
                       self.isCurrent(pin),
                       self.isForeground,
-                      !self.mainSyncInFlight,
-                      let currentUID = self.normalizedUID(self.auth.currentUID),
-                      currentUID == uid
+                      !self.mainSyncInFlight
                 else { break }
                 let result = await self.performPendingRecheck(urls: remaining, pin: pin)
                 if Task.isCancelled { break }
@@ -357,7 +359,7 @@ final class FeedSyncClient {
         urls: [String],
         pin: AuthPin
     ) async -> PendingRecheckResult {
-        guard isCurrent(pin), let uid = pin.uid, isForeground, !Task.isCancelled,
+        guard isCurrent(pin), isForeground, !Task.isCancelled,
               !mainSyncInFlight
         else {
             return PendingRecheckResult(remainingPendingURLs: [], subscriptions: [])
@@ -391,7 +393,7 @@ final class FeedSyncClient {
             initialBatches: batches,
             initialSnapshots: snapshotMap,
             pin: pin,
-            uid: uid,
+            uid: pin.uid,
             roundValidity: roundValidity,
             countsAvailability: false,
             isPendingRecheck: true,
@@ -405,7 +407,10 @@ final class FeedSyncClient {
             return PendingRecheckResult(remainingPendingURLs: [], subscriptions: activeURLs)
         }
         if !run.directOnlyURLs.isEmpty {
-            let directURLs = run.directOnlyURLs.filter { run.activeSnapshots[$0] != nil }
+            let directURLs = run.directOnlyURLs.filter {
+                run.activeSnapshots[$0] != nil
+                    && FeedSyncURLBoundary.requiresDirectFetch($0)
+            }
             if !directURLs.isEmpty {
                 let direct = await runDirectFetch(
                     urls: directURLs,
@@ -428,12 +433,12 @@ final class FeedSyncClient {
         return PendingRecheckResult(remainingPendingURLs: remaining, subscriptions: activeURLs)
     }
 
-    // MARK: - Signed-in round
+    // MARK: - Sync round
 
     private func performSignedInRound(
         snapshots: [FeedSyncSubscriptionSnapshot],
         snapshotMap: [String: FeedSyncSubscriptionSnapshot],
-        uid: String,
+        uid: String?,
         pin: AuthPin,
         roundID: UUID,
         roundValidity: RoundValidity
@@ -441,36 +446,6 @@ final class FeedSyncClient {
         _ = roundID
         var outcome = Outcome()
         let nowMs = nowEpochMilliseconds()
-
-        if let retryUntil = retryAfterUntilMs, nowMs < retryUntil {
-            let boundaryURLs = snapshots.compactMap(snapshotURL).filter {
-                FeedSyncURLBoundary.requiresDirectFetch($0)
-            }
-            if !boundaryURLs.isEmpty {
-                let direct = await runDirectFetch(
-                    urls: boundaryURLs,
-                    snapshots: snapshotMap,
-                    authPin: pin,
-                    roundValidity: roundValidity
-                )
-                guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else {
-                    return Outcome()
-                }
-                outcome.usedDirectFetch = true
-                outcome.changed = direct.changed
-                outcome.subscriptionsChanged = direct.subscriptionsChanged
-            }
-            return outcome
-        }
-        if let openUntil = circuitOpenUntilMs, nowMs < openUntil {
-            return await directFallbackAll(
-                snapshots: snapshotMap,
-                orderedURLs: snapshots.compactMap(snapshotURL),
-                authPin: pin,
-                roundValidity: roundValidity,
-                responseReceived: false
-            )
-        }
 
         var localBoundaryURLs: [String] = []
         var syncURLs: [String] = []
@@ -481,6 +456,39 @@ final class FeedSyncClient {
             } else {
                 syncURLs.append(url)
             }
+        }
+
+        if let retryUntil = retryAfterUntilMs, nowMs < retryUntil {
+            if !syncURLs.isEmpty {
+                outcome.failed = true
+                outcome.retryable = true
+            }
+            if !localBoundaryURLs.isEmpty {
+                outcome = await mergeBoundaryDirectFetch(
+                    urls: localBoundaryURLs,
+                    snapshots: snapshotMap,
+                    into: outcome,
+                    authPin: pin,
+                    roundValidity: roundValidity
+                )
+            }
+            return outcome
+        }
+        if let openUntil = circuitOpenUntilMs, nowMs < openUntil {
+            if !syncURLs.isEmpty {
+                outcome.failed = true
+                outcome.retryable = true
+            }
+            if !localBoundaryURLs.isEmpty {
+                outcome = await mergeBoundaryDirectFetch(
+                    urls: localBoundaryURLs,
+                    snapshots: snapshotMap,
+                    into: outcome,
+                    authPin: pin,
+                    roundValidity: roundValidity
+                )
+            }
+            return outcome
         }
 
         let initialBatches: [QueueBatch] = chunk(
@@ -499,63 +507,45 @@ final class FeedSyncClient {
             durationLimit: maxRoundDuration
         )
         outcome = run.outcome
-        var didWholeRoundDirect = false
 
         if !run.cancelledOrStale, isCurrent(pin), !Task.isCancelled, roundValidity.isValid {
-            if run.openedAvailabilityCircuit {
-                let direct = await directFallbackAll(
-                    snapshots: run.activeSnapshots,
-                    orderedURLs: snapshots.compactMap(snapshotURL)
-                        .filter { run.activeSnapshots[$0] != nil },
-                    authPin: pin,
-                    roundValidity: roundValidity,
-                    responseReceived: run.outcome.responseReceived
-                )
-                guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else {
-                    return outcome
-                }
-                outcome.changed = outcome.changed || direct.changed
-                outcome.subscriptionsChanged = outcome.subscriptionsChanged
-                    || direct.subscriptionsChanged
-                outcome.usedDirectFetch = outcome.usedDirectFetch || direct.usedDirectFetch
-                outcome.responseReceived = outcome.responseReceived || direct.responseReceived
-                didWholeRoundDirect = true
+            if run.openedAvailabilityCircuit || run.stoppedWithError {
+                outcome.failed = true
+                outcome.retryable = true
             }
-        }
-
-        if !didWholeRoundDirect,
-           !run.cancelledOrStale,
-           isCurrent(pin),
-           !Task.isCancelled,
-           roundValidity.isValid {
-            var directURLs: [String] = []
-            for url in localBoundaryURLs + run.directOnlyURLs
-            where run.activeSnapshots[url] != nil && !directURLs.contains(url) {
-                directURLs.append(url)
+            // A public `direct_only` answer is no longer bypassed with a
+            // private direct RSS fetch; keep the local rows and let the user
+            // retry the backend later. Local/private boundary addresses still
+            // run their local fetch below.
+            let publicDirectOnly = run.directOnlyURLs.filter {
+                run.activeSnapshots[$0] != nil
+                    && !FeedSyncURLBoundary.requiresDirectFetch($0)
             }
-            if !directURLs.isEmpty {
-                let direct = await runDirectFetch(
-                    urls: directURLs,
+            if !publicDirectOnly.isEmpty {
+                outcome.failed = true
+                outcome.retryable = true
+            }
+            let directURLs = localBoundaryURLs + run.directOnlyURLs.filter {
+                run.activeSnapshots[$0] != nil
+                    && FeedSyncURLBoundary.requiresDirectFetch($0)
+            }
+            var uniqueDirectURLs: [String] = []
+            for url in directURLs where !uniqueDirectURLs.contains(url) {
+                uniqueDirectURLs.append(url)
+            }
+            if !uniqueDirectURLs.isEmpty {
+                outcome = await mergeBoundaryDirectFetch(
+                    urls: uniqueDirectURLs,
                     snapshots: run.activeSnapshots,
+                    into: outcome,
                     authPin: pin,
                     roundValidity: roundValidity
                 )
-                guard isCurrent(pin), !Task.isCancelled, roundValidity.isValid else {
-                    return outcome
-                }
-                outcome.usedDirectFetch = true
-                outcome.changed = outcome.changed || direct.changed
-                outcome.subscriptionsChanged = outcome.subscriptionsChanged
-                    || direct.subscriptionsChanged
-                if direct.changed || direct.subscriptionsChanged {
-                    onPageCommitted?(direct.changed, direct.subscriptionsChanged)
-                }
             }
         }
 
-        if !didWholeRoundDirect,
+        if !run.cancelledOrStale,
            !run.stoppedWithError,
-           !run.cancelledOrStale,
            isCurrent(pin),
            !Task.isCancelled,
            roundValidity.isValid {
@@ -567,13 +557,43 @@ final class FeedSyncClient {
         return outcome
     }
 
+    private func mergeBoundaryDirectFetch(
+        urls: [String],
+        snapshots: [String: FeedSyncSubscriptionSnapshot],
+        into base: Outcome,
+        authPin: AuthPin,
+        roundValidity: RoundValidity
+    ) async -> Outcome {
+        let direct = await runDirectFetch(
+            urls: urls,
+            snapshots: snapshots,
+            authPin: authPin,
+            roundValidity: roundValidity
+        )
+        guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
+            return Outcome()
+        }
+        var outcome = base
+        outcome.usedDirectFetch = outcome.usedDirectFetch || !urls.isEmpty
+        outcome.changed = outcome.changed || direct.changed
+        outcome.subscriptionsChanged = outcome.subscriptionsChanged || direct.subscriptionsChanged
+        if direct.failed {
+            outcome.failed = true
+            outcome.retryable = true
+        }
+        if direct.changed || direct.subscriptionsChanged {
+            onPageCommitted?(direct.changed, direct.subscriptionsChanged)
+        }
+        return outcome
+    }
+
     // MARK: - Bounded page queue
 
     private func processQueue(
         initialBatches: [QueueBatch],
         initialSnapshots: [String: FeedSyncSubscriptionSnapshot],
         pin: AuthPin,
-        uid: String,
+        uid: String?,
         roundValidity: RoundValidity,
         countsAvailability: Bool,
         isPendingRecheck: Bool,
@@ -828,7 +848,7 @@ final class FeedSyncClient {
     private func requestPage(
         feeds: [FeedSyncRequestFeed],
         pin: AuthPin,
-        uid: String,
+        uid: String?,
         pageIndex: Int,
         countsAvailability: Bool
     ) async -> PageResult {
@@ -846,7 +866,7 @@ final class FeedSyncClient {
             return stoppedPageResult()
         }
         do {
-            let response = try await api.syncFeedsV2(
+            let response = try await api.syncFeedsOptionalAuthV2(
                 expectedUID: uid,
                 expectedGeneration: pin.generation,
                 appVersion: appVersion,
@@ -1045,54 +1065,21 @@ final class FeedSyncClient {
 
     // MARK: - Direct fetch fallback
 
-    private func directFallbackAll(
-        snapshots: [String: FeedSyncSubscriptionSnapshot],
-        orderedURLs: [String],
-        authPin: AuthPin,
-        roundValidity: RoundValidity,
-        responseReceived: Bool
-    ) async -> Outcome {
-        guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
-            return Outcome()
-        }
-        let urls = orderedURLs.filter { snapshots[$0] != nil }
-        let direct = await runDirectFetch(
-            urls: urls,
-            snapshots: snapshots,
-            authPin: authPin,
-            roundValidity: roundValidity
-        )
-        guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
-            return Outcome()
-        }
-        var outcome = Outcome(
-            changed: direct.changed,
-            subscriptionsChanged: direct.subscriptionsChanged,
-            usedDirectFetch: !urls.isEmpty,
-            responseReceived: responseReceived
-        )
-        if direct.changed || direct.subscriptionsChanged {
-            onPageCommitted?(direct.changed, direct.subscriptionsChanged)
-        }
-        if !isCurrent(authPin) || !roundValidity.isValid {
-            outcome = Outcome()
-        }
-        return outcome
-    }
-
     private func runDirectFetch(
         urls: [String],
         snapshots: [String: FeedSyncSubscriptionSnapshot],
         authPin: AuthPin,
         roundValidity: RoundValidity
-    ) async -> (changed: Bool, subscriptionsChanged: Bool) {
+    ) async -> DirectFetchResult {
         var uniqueURLs: [String] = []
-        for url in urls where !url.isEmpty && snapshots[url] != nil {
+        for url in urls
+        where !url.isEmpty && snapshots[url] != nil
+            && FeedSyncURLBoundary.requiresDirectFetch(url) {
             if !uniqueURLs.contains(url) { uniqueURLs.append(url) }
         }
-        guard !uniqueURLs.isEmpty else { return (false, false) }
+        guard !uniqueURLs.isEmpty else { return DirectFetchResult() }
         guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
-            return (false, false)
+            return DirectFetchResult()
         }
 
         var expectedSyncCursors: [String: FeedSyncCursorExpectation] = [:]
@@ -1111,14 +1098,14 @@ final class FeedSyncClient {
 
         await beforeDirectFetchHookForTesting?(uniqueURLs)
         guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
-            return (false, false)
+            return DirectFetchResult(failed: true)
         }
 
-        var changed = false
-        var subscriptionsChanged = false
+        var result = DirectFetchResult()
         var index = 0
         while index < uniqueURLs.count {
             guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
+                result.failed = true
                 break
             }
             let end = min(index + RSSFetcher.batchConcurrent, uniqueURLs.count)
@@ -1129,7 +1116,11 @@ final class FeedSyncClient {
                 urls: chunk, onlyFirstEpisode: false
             )
             guard isCurrent(authPin), !Task.isCancelled, roundValidity.isValid else {
+                result.failed = true
                 break
+            }
+            if results.contains(where: { $0 == nil }) {
+                result.failed = true
             }
             let save = await saveDirectBatch(
                 results,
@@ -1139,11 +1130,11 @@ final class FeedSyncClient {
                 authPin: authPin,
                 roundValidity: roundValidity
             )
-            changed = changed || save.episodesSaved || save.subscriptionsSaved
-            subscriptionsChanged = subscriptionsChanged || save.subscriptionsSaved
+            result.changed = result.changed || save.episodesSaved || save.subscriptionsSaved
+            result.subscriptionsChanged = result.subscriptionsChanged || save.subscriptionsSaved
             index = end
         }
-        return (changed, subscriptionsChanged)
+        return result
     }
 
     private func saveDirectBatch(

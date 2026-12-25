@@ -701,18 +701,21 @@ final class ChannelViewModel {
     private func loadInitial(generation: UInt64, pin: FeedPoolSessionPin) async {
         guard loadGeneration == generation, !Task.isCancelled else { return }
         guard requireCurrentSession(pin) else { return }
-        let poolAllowed = pin.uid != nil
-            && api != nil
-            && !FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL)
-        guard poolAllowed, let api else {
+        if FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL) {
+            // Local/private boundary addresses keep the local RSS reader.
             clearPoolState()
             await fetchFeed(generation: generation, pin: pin)
+            return
+        }
+        guard let api else {
+            clearPoolState()
+            await failWithoutDirectFetch(generation: generation, pin: pin)
             return
         }
         do {
             let response = try await fetchPreview(
                 api: api,
-                expectedUID: pin.uid ?? "",
+                expectedUID: pin.uid,
                 expectedGeneration: pin.generation
             )
             guard !Task.isCancelled, loadGeneration == generation else { return }
@@ -723,7 +726,7 @@ final class ChannelViewModel {
                   answer.url == rssFeedURL
             else {
                 previewBlocked = false
-                await fallbackDirect(generation: generation, pin: pin)
+                await failWithoutDirectFetch(generation: generation, pin: pin)
                 return
             }
             previewBlocked = answer.status == .blocked
@@ -733,7 +736,7 @@ final class ChannelViewModel {
                   let syncCursor = answer.syncCursor,
                   let historyComplete = answer.historyComplete
             else {
-                await fallbackDirect(generation: generation, pin: pin)
+                await failWithoutDirectFetch(generation: generation, pin: pin)
                 return
             }
             applyPreviewOk(
@@ -748,7 +751,7 @@ final class ChannelViewModel {
             guard loadGeneration == generation, !Task.isCancelled else { return }
             guard requireCurrentSession(pin) else { return }
             previewBlocked = false
-            await fallbackDirect(generation: generation, pin: pin)
+            await failWithoutDirectFetch(generation: generation, pin: pin)
         }
     }
 
@@ -805,13 +808,13 @@ final class ChannelViewModel {
 
     private func fetchPreview(
         api: APIClient,
-        expectedUID: String,
+        expectedUID: String?,
         expectedGeneration: UInt64
     ) async throws -> FeedPoolPreviewResponse {
         let id = UUID()
         let url = rssFeedURL
         let task = Task {
-            try await api.previewFeedsV2(
+            try await api.previewFeedsOptionalAuthV2(
                 expectedUID: expectedUID,
                 expectedGeneration: expectedGeneration,
                 urls: [url]
@@ -927,45 +930,41 @@ final class ChannelViewModel {
     ) async {
         guard loadGeneration == generation, !Task.isCancelled else { return }
         guard requireCurrentSession(pin) else { return }
-        let trusted: TrustedPoolPreview? = {
-            guard poolActive,
-                  let feedId = poolFeedId, let syncCursor = poolSyncCursor
-            else { return nil }
-            return TrustedPoolPreview(
-                feedId: feedId,
-                syncCursor: syncCursor,
-                newestEpisode: poolNewestEpisode
-            )
-        }()
-        directFallbackToken &+= 1
-        let fallbackToken = directFallbackToken
-        directFallbackTask?.cancel()
-        directFallbackInFlight = true
-        directFallbackFailed = false
+        if FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL) {
+            // Only explicit local/private boundary addresses retain the local
+            // direct reader.
+            resetDirectFallbackState()
+            clearPoolState()
+            _ = await fetchFeed(generation: generation, pin: pin)
+            return
+        }
+        await failWithoutDirectFetch(generation: generation, pin: pin)
+    }
+
+    /// Backend failure for a public source: keep local/pool rows visible,
+    /// cancel stale page work, and expose the retryable failed state.
+    private func failWithoutDirectFetch(
+        generation: UInt64,
+        pin: FeedPoolSessionPin
+    ) async {
+        guard loadGeneration == generation, !Task.isCancelled else { return }
+        guard requireCurrentSession(pin) else { return }
         loadGeneration &+= 1
-        let directGeneration = loadGeneration
         cancelActivePageRequests()
         historyFallbackTask?.cancel()
         historyFallbackTask = nil
-        clearPoolState()
-        fallbackTrustedPreview = trusted
-        // The full direct fetch takes over the shared channel model. Keep it
-        // on a task owned by this model so closing search only stops search
-        // paging and never cancels the transfer already in progress.
-        let task = Task { [weak self] in
-            guard let self else { return }
-            let succeeded = await self.fetchFeed(generation: directGeneration, pin: pin)
-            guard self.directFallbackToken == fallbackToken else { return }
-            self.directFallbackInFlight = false
-            self.directFallbackFailed = !succeeded
-            if succeeded { self.fallbackTrustedPreview = nil }
-            self.directFallbackTask = nil
-            let waiters = self.directFallbackWaiters
-            self.directFallbackWaiters.removeAll()
-            for waiter in waiters { waiter.resume() }
+        historyFallbackStarted = false
+        resetDirectFallbackState()
+        pageFetchInFlight = false
+        oldestFetchInFlight = false
+        isLoading = false
+        isLoadingMore = false
+        fetchFailed = true
+        accessRestricted = previewBlocked
+        previewBlocked = false
+        if episodes.isEmpty {
+            startAlternativesIfNeeded()
         }
-        directFallbackTask = task
-        await task.value
     }
 
     private func fetchDirectOutcome() async -> RSSFetchOutcome {
@@ -1084,6 +1083,11 @@ final class ChannelViewModel {
         guard !historyFallbackStarted, poolActive else { return }
         guard loadGeneration == generation, requireCurrentSession(pin) else { return }
         historyFallbackStarted = true
+        guard FeedSyncURLBoundary.requiresDirectFetch(rssFeedURL) else {
+            // Public sources keep the pool pages they have; never fill an
+            // incomplete history by silently fetching the RSS feed direct.
+            return
+        }
         historyFallbackTask?.cancel()
         historyFallbackTask = Task { [weak self] in
             guard let self else { return }
@@ -1214,7 +1218,7 @@ final class ChannelViewModel {
     /// when scrolling near the bottom; no-op when no cursor remains or the
     /// complete list is already local.
     func loadMoreIfNeeded() async {
-        guard !isLoading, !isLoadingMore, poolActive else { return }
+        guard !isLoading, !isLoadingMore, !fetchFailed, poolActive else { return }
         guard let pin = activeSessionPin, requireCurrentSession(pin) else { return }
         guard !allEpisodesComplete else { return }
         let generation = loadGeneration

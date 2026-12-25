@@ -127,6 +127,15 @@ public final class AVPlayerEngine: PlaybackEngine {
     private var loadID = UUID()
 
     public func load(progressive handle: ProgressiveAudioHandle, initialPositionMilliseconds: Int64) {
+        #if DEBUG
+        // Offline acceptance simulation blocks progressive stream reloads
+        // too and clears any previously attached item before failing.
+        if E2ELaunch.isOffline {
+            unload()
+            events?(.failed("Offline (test simulation)"))
+            return
+        }
+        #endif
         let identifier = UUID()
         loadID = identifier
         var url = URL(string: "anycast-stream://\(identifier.uuidString)/episode")!
@@ -149,6 +158,16 @@ public final class AVPlayerEngine: PlaybackEngine {
     public func load(url: URL, initialPositionMilliseconds: Int64) {
         loader = nil
         loadID = UUID()
+        #if DEBUG
+        // Offline acceptance simulation: cached local files remain playable,
+        // but a remote stream fails exactly like a disconnected network.
+        if E2ELaunch.isOffline, !url.isFileURL {
+            // Fail closed: never leave the previous item loaded/playing.
+            unload()
+            events?(.failed("Offline (test simulation)"))
+            return
+        }
+        #endif
         attach(AVPlayerItem(url: url), initialPositionMilliseconds: initialPositionMilliseconds)
     }
 

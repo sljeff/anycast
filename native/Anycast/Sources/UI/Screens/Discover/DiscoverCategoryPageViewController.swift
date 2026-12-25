@@ -271,6 +271,7 @@ final class DiscoverCategoryPageViewController: UIViewController, UICollectionVi
                 imageURL: channel.imageUrl
             )
         )
+        cell.contentView.accessibilityIdentifier = "discover-card-\(OpaqueIdentity.digest(channel.rssFeedUrl ?? ""))"
         // PodcastCard tap → Channel sheet (card.dart:330-342); the card row
         // seeds the channel header immediately from the latest model row.
         cell.onTap = { [weak self] content in

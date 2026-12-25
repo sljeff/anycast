@@ -67,6 +67,194 @@ struct ChannelPoolLoadingTests {
         }
     }
 
+    @Test("Signed-out public show loads preview and episodes anonymously, without Authorization or RSS")
+    func signedOutAnonymousChannelFirstOpen() async throws {
+        let harness = try await makeHarness(signedIn: false)
+        defer { cleanup(harness) }
+        try await harness.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Episode",
+                enclosureUrl: "https://cdn.example/saved.mp3",
+                rssFeedUrl: harness.url
+            ),
+        ])
+        FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(url: harness.url),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Pool Ep", "https://cdn.example/pool.mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
+            }
+            Issue.record("anonymous public channel must not fetch RSS: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness)
+        await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Pool Ep"])
+        #expect(!model.fetchFailed)
+        #expect(!model.isLoading)
+        #expect(FeedPoolWire.records().map(\.path) == [
+            "/api/v2/feeds/preview",
+            "/api/v2/feeds/feed-1/episodes",
+        ])
+        #expect(FeedPoolWire.records().allSatisfy {
+            $0.token == nil && $0.headers["Authorization"] == nil
+        })
+    }
+
+    @Test("Signed-out public follow previews, subscribes and writes sync state anonymously with zero RSS")
+    func signedOutAnonymousChannelSubscribe() async throws {
+        let harness = try await makeHarness(signedIn: false)
+        defer { cleanup(harness) }
+        FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(
+                        url: harness.url,
+                        newest: FeedPoolTestSupport.episode(
+                            guid: "signed-out-newest",
+                            enclosureUrl: "https://cdn.example/newest.mp3",
+                            title: "Newest"
+                        ),
+                        syncCursor: "cursor-signed-out"
+                    ),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Pool Ep", "https://cdn.example/pool.mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
+            }
+            Issue.record("signed-out subscribe must not fetch RSS: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness)
+        await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Pool Ep"])
+        let inserted = await model.subscribe()
+        #expect(inserted)
+        let stored = try await harness.database.feedRepository().list(byRSSFeedURL: harness.url)
+        #expect(stored.map(\.title) == ["Newest"])
+        #expect(try await harness.database.subscriptionRepository().get(byRSSFeedURL: harness.url) != nil)
+        let state = try #require(
+            await harness.database.feedSyncStateRepository().get(rssFeedURL: harness.url)
+        )
+        #expect(state.feedId == "feed-1")
+        #expect(state.syncCursor == "cursor-signed-out")
+        let records = FeedPoolWire.records()
+        #expect(records.allSatisfy { $0.path.hasPrefix("/api/v2/feeds/") })
+        #expect(records.allSatisfy { $0.token == nil && $0.headers["Authorization"] == nil })
+    }
+
+    @Test("Signed-out channel paging uses anonymous episodes requests and never fetches RSS")
+    func signedOutAnonymousChannelPaging() async throws {
+        let harness = try await makeHarness(signedIn: false)
+        defer { cleanup(harness) }
+        FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(url: harness.url),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                let cursor = record.queryItems.first { $0.name == "cursor" }?.value
+                if cursor == nil {
+                    return .response(body: FeedPoolTestSupport.episodesResponse(
+                        FeedPoolTestSupport.episodes(titles: [
+                            ("Ep2", "https://cdn.example/ep2.mp3"),
+                        ]),
+                        nextCursor: "n2"
+                    ))
+                }
+                #expect(cursor == "n2")
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Ep1", "https://cdn.example/ep1.mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
+            }
+            Issue.record("anonymous public channel must not fetch RSS: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness)
+        await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Ep2"])
+        await model.loadMoreIfNeeded()
+        #expect(model.episodes.map(\.title) == ["Ep2", "Ep1"])
+        #expect(FeedPoolWire.records().allSatisfy {
+            $0.token == nil && $0.headers["Authorization"] == nil
+        })
+        #expect(FeedPoolWire.apiRecords().count == 3)
+        #expect(FeedPoolWire.records().count == 3)
+    }
+
+    @Test("Signed-out channel failure keeps saved rows, offers retry, and recovers anonymously")
+    func signedOutAnonymousChannelFailureAndRetry() async throws {
+        let harness = try await makeHarness(signedIn: false)
+        defer { cleanup(harness) }
+        try await harness.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Episode",
+                enclosureUrl: "https://cdn.example/saved.mp3",
+                rssFeedUrl: harness.url
+            ),
+        ])
+        let previewCalls = FeedPoolLocked(0)
+        FeedPoolWire.reset { record in
+            #expect(record.token == nil)
+            #expect(record.headers["Authorization"] == nil)
+            if record.path == "/api/v2/feeds/preview" {
+                let call = previewCalls.get()
+                previewCalls.set(call + 1)
+                if call == 0 { return .text(503, "backend down") }
+                return .response(body: FeedPoolTestSupport.previewResponse([
+                    FeedPoolTestSupport.previewOK(url: harness.url),
+                ]))
+            }
+            if record.path == "/api/v2/feeds/feed-1/episodes" {
+                return .response(body: FeedPoolTestSupport.episodesResponse(
+                    FeedPoolTestSupport.episodes(titles: [
+                        ("Recovered Pool Ep", "https://cdn.example/recovered.mp3"),
+                    ]),
+                    nextCursor: nil
+                ))
+            }
+            Issue.record("anonymous public channel must not fetch RSS: \(record.path)")
+            return .text(500, "unexpected")
+        }
+        let model = makeModel(harness)
+        await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Saved Episode"])
+        #expect(model.fetchFailed)
+        #expect(FeedPoolWire.apiRecords().count == 1)
+        #expect(FeedPoolWire.records().count == 1)
+
+        await model.retryFetch()
+        #expect(!model.fetchFailed)
+        #expect(model.episodes.map(\.title) == ["Recovered Pool Ep"])
+        #expect(FeedPoolWire.records().allSatisfy {
+            $0.token == nil && $0.headers["Authorization"] == nil
+        })
+        #expect(FeedPoolWire.records().count == 3)
+    }
+
     @Test("Open loads preview then newest first page without auth or limit; seed and author fill")
     func opensWithPreviewAndFirstPage() async throws {
         let harness = try await makeHarness()
@@ -152,7 +340,7 @@ struct ChannelPoolLoadingTests {
         #expect(FeedPoolWire.records().filter { $0.path == "/api/v2/feeds/sync" }.isEmpty)
     }
 
-    @Test("Scrolling to the bottom fetches the next newest page with cursor; next failure falls back to RSS")
+    @Test("Scrolling to the bottom fetches the next newest page with cursor without RSS")
     func nextNewestPage() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
@@ -320,8 +508,8 @@ struct ChannelPoolLoadingTests {
         #expect(ChannelSearchFilter.apply("Ep1", to: model.showEpisodes).map(\.title) == ["Ep1"])
     }
 
-    @Test("history_complete false keeps pool rows, then replaces with direct RSS; direct failure keeps pool rows")
-    func incompleteHistoryDirectFallback() async throws {
+    @Test("history_complete false keeps pool rows and never fetches RSS")
+    func incompleteHistoryKeepsPoolRows() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
         FeedPoolWire.reset { record in
@@ -346,35 +534,23 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
-        await wait { model.episodes.map(\.title) == ["RSS Latest", "RSS Old"] }
-        #expect(model.episodes.map(\.title) == ["RSS Latest", "RSS Old"])
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
-
-        FeedPoolWire.reset { record in
-            if record.path == "/api/v2/feeds/preview" {
-                return .response(body: FeedPoolTestSupport.previewResponse([
-                    FeedPoolTestSupport.previewOK(url: harness.url, historyComplete: false),
-                ]))
-            }
-            if record.path == "/api/v2/feeds/feed-1/episodes" {
-                return .response(body: FeedPoolTestSupport.episodesResponse(
-                    FeedPoolTestSupport.episodes(titles: [("Pool Ep", "https://cdn.example/pool.mp3")]),
-                    nextCursor: nil
-                ))
-            }
-            return .text(500, "rss down")
-        }
-        let model2 = makeModel(harness)
-        await model2.prepare()
-        try await Task.sleep(for: .milliseconds(120))
-        #expect(model2.episodes.map(\.title) == ["Pool Ep"], "failed direct fetch keeps pool pages")
-        #expect(!model2.fetchFailed)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(model.episodes.map(\.title) == ["Pool Ep"])
+        #expect(!model.fetchFailed)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
-    @Test("Preview and page failures fall back to direct RSS; retry uses the pool flow again")
-    func failureFallbacksAndRetry() async throws {
+    @Test("Preview and page failures keep saved rows and mark retryable; retry uses the pool flow again")
+    func failureKeepsLocalRowsAndRetryUsesPool() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
+        try await harness.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Local",
+                enclosureUrl: "https://local.example/saved.mp3",
+                rssFeedUrl: harness.url
+            ),
+        ])
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .text(503, "down")
@@ -389,11 +565,13 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
-        #expect(model.episodes.map(\.title) == ["Direct Ep"])
-        #expect(model.channel.title == "Direct")
+        #expect(model.episodes.map(\.title) == ["Saved Local"])
+        #expect(model.channel.title == "Seed Show")
+        #expect(model.fetchFailed)
         #expect(FeedPoolWire.apiRecords().count == 1)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
 
-        // Page failure after an ok preview falls back to direct RSS.
+        // Page failure after an ok preview keeps the locally saved rows.
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -409,8 +587,10 @@ struct ChannelPoolLoadingTests {
         }
         let model2 = makeModel(harness)
         await model2.prepare()
-        #expect(model2.episodes.map(\.title) == ["Fallback"])
+        #expect(model2.episodes.map(\.title) == ["Saved Local"])
+        #expect(model2.fetchFailed)
         #expect(FeedPoolWire.apiRecords().count == 2)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
 
         // Retry after a total failure runs preview + page again.
         FeedPoolWire.reset { record in
@@ -428,10 +608,10 @@ struct ChannelPoolLoadingTests {
             return .text(500, "unexpected")
         }
         let failed = makeModel(harness)
-        // Make the first attempt fail all the way to direct.
-        FeedPoolWire.reset { _ in .text(500, "down") }
+        FeedPoolWire.reset { _ in .text(503, "down") }
         await failed.prepare()
         #expect(failed.fetchFailed)
+        #expect(failed.episodes.map(\.title) == ["Saved Local"])
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -450,6 +630,7 @@ struct ChannelPoolLoadingTests {
         #expect(!failed.fetchFailed)
         #expect(failed.episodes.map(\.title) == ["Retry Pool"])
         #expect(FeedPoolWire.apiRecords().count == 2)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
     @Test("Follow from Oldest writes preview newest, subscription and sync state atomically; null newest writes no episode")
@@ -536,10 +717,18 @@ struct ChannelPoolLoadingTests {
         #expect(stateNull.syncCursor == "cursor-null")
     }
 
-    @Test("Follow after direct fallback writes episode and subscription but no sync state")
-    func directFollowAfterFallbackWritesNoSyncState() async throws {
+    @Test("Follow after backend failure uses saved local episode and writes no sync state")
+    func followAfterFailureUsesLocalEpisodeWithoutSyncState() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
+        try await harness.database.feedRepository().insertMany([
+            FeedEpisodeRow(
+                title: "Saved Direct Show",
+                enclosureUrl: "https://direct.example/ep.mp3",
+                pubDate: 1_700_000_000_000,
+                rssFeedUrl: harness.url
+            ),
+        ])
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .text(503, "unavailable")
@@ -555,9 +744,11 @@ struct ChannelPoolLoadingTests {
         let model = makeModel(harness)
         await model.prepare()
         #expect(FeedPoolWire.apiRecords().map(\.path) == ["/api/v2/feeds/preview"])
-        #expect(model.episodes.map(\.title) == ["Direct Ep"])
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(model.episodes.map(\.title) == ["Saved Direct Show"])
+        #expect(model.fetchFailed)
         let inserted = await model.subscribe()
-        #expect(inserted)
+        #expect(!inserted, "the saved local episode is already in the inbox")
         #expect(try await harness.database.feedSyncStateRepository().get(rssFeedURL: harness.url) == nil)
         #expect(try await harness.database.feedRepository().list(byRSSFeedURL: harness.url).count == 1)
         #expect(try await harness.database.subscriptionRepository().listAll().count == 1)
@@ -708,11 +899,10 @@ struct ChannelPoolLoadingTests {
         #expect(FeedPoolWire.apiRecords().count == 2)
     }
 
-    @Test("history_complete false direct replacement cancels a late pool page and keeps direct rows")
-    func historyDirectReplacementCancelsLatePage() async throws {
+    @Test("history_complete false keeps pool paging and never fetches RSS")
+    func historyIncompleteKeepsPoolPaging() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
-        let rssGate = DispatchSemaphore(value: 0)
         let pageGate = DispatchSemaphore(value: 0)
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
@@ -743,24 +933,25 @@ struct ChannelPoolLoadingTests {
                     ("Direct New", "https://direct.example/new.mp3"),
                     ("Direct Old", "https://direct.example/old.mp3"),
                 ]
-            )).gated(rssGate)
+            ))
         }
         let model = makeModel(harness)
         await model.prepare()
-        await wait { FeedPoolWire.records().contains { !$0.path.hasPrefix("/api/v2/feeds/") } }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(model.episodes.map(\.title) == ["Pool"])
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
         let lateTask = Task { await model.loadMoreIfNeeded() }
         await wait { FeedPoolWire.apiRecords().filter { $0.method == "GET" }.count == 2 }
-        rssGate.signal()
-        await wait { model.episodes.map(\.title) == ["Direct New", "Direct Old"] }
         pageGate.signal()
         await lateTask.value
-        try? await Task.sleep(for: .milliseconds(100))
-        #expect(model.episodes.map(\.title) == ["Direct New", "Direct Old"])
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
+        await wait { model.episodes.map(\.title) == ["Pool", "Late Pool"] }
+        #expect(model.episodes.map(\.title) == ["Pool", "Late Pool"])
+        #expect(!model.fetchFailed)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
-    @Test("Concurrent Oldest and Newest failures trigger exactly one direct fallback")
-    func concurrentFailuresSingleFallback() async throws {
+    @Test("Concurrent Oldest and Newest failures keep loaded rows and mark retryable without RSS")
+    func concurrentFailuresKeepRowsAndMarkRetryable() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
         let newestGate = DispatchSemaphore(value: 0)
@@ -795,6 +986,7 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
+        #expect(model.episodes.map(\.title) == ["Ep3", "Ep2"])
         let newestTask = Task { await model.loadMoreIfNeeded() }
         await wait { FeedPoolWire.apiRecords().filter { $0.method == "GET" }.count == 2 }
         model.isReversed = true
@@ -802,10 +994,11 @@ struct ChannelPoolLoadingTests {
         newestGate.signal()
         oldestGate.signal()
         await newestTask.value
-        await wait { model.episodes.map(\.title) == ["Only Direct"] }
-        try? await Task.sleep(for: .milliseconds(150))
-        #expect(model.episodes.map(\.title) == ["Only Direct"])
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
+        await wait { model.fetchFailed }
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(model.episodes.map(\.title) == ["Ep3", "Ep2"])
+        #expect(model.fetchFailed)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
     @Test("First newest page already at the end makes both orders and search local-only")
@@ -978,8 +1171,8 @@ struct ChannelPoolLoadingTests {
         #expect(FeedPoolWire.records().count == requestsAfterSearch)
     }
 
-    @Test("Cyclic cursor stops search paging and falls back once to direct RSS")
-    func cyclicCursorDirectFallback() async throws {
+    @Test("Cyclic cursor stops search paging, keeps loaded rows and never fetches RSS")
+    func cyclicCursorStopsWithoutDirectRSS() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
         FeedPoolWire.reset { record in
@@ -1030,13 +1223,14 @@ struct ChannelPoolLoadingTests {
             .compactMap { $0.queryItems.first { $0.name == "cursor" }?.value }
         #expect(getCursors == ["cA", "cB"])
         #expect(FeedPoolWire.apiRecords().filter { $0.method == "GET" }.count == 3)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
-        #expect(model.episodes.map(\.title) == ["Direct 1", "Direct 2"])
-        #expect(model.searchEpisodes.map(\.title) == ["Direct 1", "Direct 2"])
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(model.episodes.map(\.title) == ["EpA", "EpB", "EpC"])
+        #expect(model.searchEpisodes.map(\.title) == ["EpA", "EpB", "EpC"])
+        #expect(model.fetchFailed)
     }
 
-    @Test("Single preview with wrong answer URL falls back to direct RSS")
-    func singlePreviewWrongURLFallback() async throws {
+    @Test("Single preview with wrong answer URL marks retryable and never fetches RSS")
+    func singlePreviewWrongURLMarksRetryable() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
         FeedPoolWire.reset { record in
@@ -1055,10 +1249,11 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
-        #expect(model.episodes.map(\.title) == ["Direct Ep"])
-        #expect(model.channel.title == "URL Fallback")
+        #expect(model.episodes.isEmpty)
+        #expect(model.channel.title == "Seed Show")
+        #expect(model.fetchFailed)
         #expect(FeedPoolWire.apiRecords().filter { $0.method == "GET" }.isEmpty)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
     @Test("ChannelSessionStore isolates context, UID and auth generation")
@@ -1248,12 +1443,11 @@ struct ChannelPoolLoadingTests {
         #expect(FeedPoolWire.records().count == baseline)
     }
 
-    @Test("Late Oldest failure during search keeps the continuation cursor for retry after search exits")
-    func lateOldestFailureDuringSearchKeepsCursor() async throws {
+    @Test("Late Oldest failure during search keeps loaded rows and marks retryable without RSS")
+    func lateOldestFailureDuringSearchKeepsRows() async throws {
         let harness = try await makeHarness()
         defer { cleanup(harness) }
         let nextGate = DispatchSemaphore(value: 0)
-        let attempts = FeedPoolLocked(0)
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -1273,17 +1467,7 @@ struct ChannelPoolLoadingTests {
                             nextCursor: "o2"
                         ))
                     }
-                    attempts.update { $0 + 1 }
-                    let attempt = attempts.get()
-                    if attempt == 1 {
-                        return .text(503, "late oldest next failure").gated(nextGate)
-                    }
-                    return .response(body: FeedPoolTestSupport.episodesResponse(
-                        FeedPoolTestSupport.episodes(titles: [
-                            ("Old 3", "https://cdn.example/old3.mp3"),
-                        ]),
-                        nextCursor: nil
-                    ))
+                    return .text(503, "late oldest next failure").gated(nextGate)
                 }
                 return .response(body: FeedPoolTestSupport.episodesResponse(
                     FeedPoolTestSupport.episodes(titles: [
@@ -1297,8 +1481,7 @@ struct ChannelPoolLoadingTests {
         }
         let model = makeModel(harness)
         await model.prepare()
-        await wait { FeedPoolWire.records().contains { !$0.path.hasPrefix("/api/v2/feeds/") } }
-        try? await Task.sleep(for: .milliseconds(100))
+        await wait { !model.isLoading && model.episodes.map(\.title) == ["New 2", "New 1"] }
         model.isReversed = true
         await wait { model.showEpisodes.map(\.title) == ["Old 1", "Old 2"] }
         let moreTask = Task { await model.loadMoreIfNeeded() }
@@ -1314,28 +1497,23 @@ struct ChannelPoolLoadingTests {
         let baseline = FeedPoolWire.records().count
         nextGate.signal()
         await moreTask.value
+        await wait { model.fetchFailed }
         try? await Task.sleep(for: .milliseconds(100))
-        #expect(FeedPoolWire.records().count == baseline, "late failure triggers no direct fallback")
+        #expect(FeedPoolWire.records().count == baseline, "failure must not trigger RSS or more requests")
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
         model.endSearch()
         #expect(!model.searchResultsActive)
         await model.loadMoreIfNeeded()
-        await wait { model.showEpisodes.map(\.title) == ["Old 1", "Old 2", "Old 3"] }
-        #expect(model.showEpisodes.map(\.title) == ["Old 1", "Old 2", "Old 3"])
-        let o2Requests = FeedPoolWire.apiRecords().filter {
-            $0.method == "GET"
-                && $0.queryItems.first { $0.name == "order" }?.value == "oldest"
-                && $0.queryItems.first { $0.name == "cursor" }?.value == "o2"
-        }
-        #expect(o2Requests.count == 2, "cursor was preserved and retried")
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1,
-                "only the original background direct fetch ran")
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
+        #expect(model.fetchFailed)
+        #expect(model.showEpisodes.map(\.title) == ["Old 1", "Old 2"])
     }
 
-    private func makeFollowDuringDirectFallbackHarness(
-        directSucceeds: Bool
-    ) async throws -> (Harness, ChannelViewModel, Task<Void, Never>, Task<Bool, Never>, DispatchSemaphore) {
+    @Test("Follow during a failing background page commits trusted preview and never fetches RSS")
+    func followDuringFailingPageUsesTrustedPreview() async throws {
         let harness = try await makeHarness()
-        let rssGate = DispatchSemaphore(value: 0)
+        defer { cleanup(harness) }
+        let nextGate = DispatchSemaphore(value: 0)
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -1346,6 +1524,7 @@ struct ChannelPoolLoadingTests {
                             enclosureUrl: "https://cdn.example/preview-newest.mp3",
                             title: "Preview Newest"
                         ),
+                        historyComplete: false,
                         syncCursor: "cursor-preview"
                     ),
                 ]))
@@ -1357,99 +1536,64 @@ struct ChannelPoolLoadingTests {
                     if cursor == nil {
                         return .response(body: FeedPoolTestSupport.episodesResponse(
                             FeedPoolTestSupport.episodes(titles: [
-                                ("Ep1", "https://cdn.example/ep1.mp3"),
-                                ("Ep2", "https://cdn.example/ep2.mp3"),
+                                ("Old 1", "https://cdn.example/old1.mp3"),
+                                ("Old 2", "https://cdn.example/old2.mp3"),
                             ]),
                             nextCursor: "o2"
                         ))
                     }
-                    return .text(503, "oldest next down")
+                    return .text(503, "oldest next down").gated(nextGate)
                 }
                 return .response(body: FeedPoolTestSupport.episodesResponse(
                     FeedPoolTestSupport.episodes(titles: [
-                        ("Ep3", "https://cdn.example/ep3.mp3"),
-                        ("Ep2", "https://cdn.example/ep2.mp3"),
+                        ("New 2", "https://cdn.example/new2.mp3"),
+                        ("New 1", "https://cdn.example/new1.mp3"),
                     ]),
-                    nextCursor: "n2"
+                    nextCursor: nil
                 ))
             }
-            if directSucceeds {
-                return .response(body: FeedPoolTestSupport.rssXML(
-                    title: "Direct Follow",
-                    episodes: [
-                        ("Direct Latest", "https://direct.example/latest.mp3"),
-                        ("Direct Old", "https://direct.example/old.mp3"),
-                    ]
-                )).gated(rssGate)
-            }
-            return .text(500, "direct rss down").gated(rssGate)
+            return .response(body: FeedPoolTestSupport.rssXML(
+                title: "Direct Follow",
+                episodes: [("Direct Latest", "https://direct.example/latest.mp3")]
+            ))
         }
         let model = makeModel(harness)
         await model.prepare()
         model.isReversed = true
-        await wait { model.showEpisodes.map(\.title) == ["Ep1", "Ep2"] }
+        await wait { model.showEpisodes.map(\.title) == ["Old 1", "Old 2"] }
         let moreTask = Task { await model.loadMoreIfNeeded() }
-        await wait { FeedPoolWire.records().contains { !$0.path.hasPrefix("/api/v2/feeds/") } }
+        await wait {
+            FeedPoolWire.apiRecords().contains {
+                $0.queryItems.first { $0.name == "order" }?.value == "oldest"
+                    && $0.queryItems.first { $0.name == "cursor" }?.value == "o2"
+            }
+        }
         let followTask = Task { await model.subscribe() }
-        try? await Task.sleep(for: .milliseconds(100))
-        #expect(try await harness.database.subscriptionRepository().listAll().isEmpty)
-        #expect(await (try? harness.database.feedRepository().count()) == 0)
-        #expect(try await harness.database.feedSyncStateRepository().listAll().isEmpty)
-        return (harness, model, moreTask, followTask, rssGate)
-    }
-
-    @Test("Follow during a successful direct switch waits and commits the full direct latest episode without sync state")
-    func followWaitsForSuccessfulDirectFallback() async throws {
-        let (harness, model, moreTask, followTask, gate) =
-            try await makeFollowDuringDirectFallbackHarness(directSucceeds: true)
-        defer { cleanup(harness) }
-        gate.signal()
-        await moreTask.value
-        let inserted = await followTask.value
-        #expect(inserted)
-        let stored = try await harness.database.feedRepository().list(byRSSFeedURL: harness.url)
-        #expect(stored.map(\.title) == ["Direct Latest"])
-        #expect(stored.first?.enclosureUrl == "https://direct.example/latest.mp3")
-        #expect(try await harness.database.feedSyncStateRepository().get(rssFeedURL: harness.url) == nil)
-        let subscription = try #require(
-            try await harness.database.subscriptionRepository().get(byRSSFeedURL: harness.url)
-        )
-        #expect(subscription.rssFeedUrl == harness.url)
-        #expect(model.isLoading == false)
-    }
-
-    @Test("Follow during a failed direct switch never stores the partial Oldest first as newest; uses trusted preview")
-    func followDuringFailedDirectFallbackUsesTrustedPreview() async throws {
-        let (harness, model, moreTask, followTask, gate) =
-            try await makeFollowDuringDirectFallbackHarness(directSucceeds: false)
-        defer { cleanup(harness) }
-        gate.signal()
-        await moreTask.value
         let inserted = await followTask.value
         #expect(inserted)
         let stored = try await harness.database.feedRepository().list(byRSSFeedURL: harness.url)
         #expect(stored.map(\.title) == ["Preview Newest"])
         #expect(stored.first?.enclosureUrl == "https://cdn.example/preview-newest.mp3")
-        #expect(stored.first?.guid == "preview-newest")
-        #expect(stored.first?.title != "Ep1" && stored.first?.title != "Ep2")
         let state = try #require(
             await harness.database.feedSyncStateRepository().get(rssFeedURL: harness.url)
         )
         #expect(state.feedId == "feed-1")
         #expect(state.syncCursor == "cursor-preview")
-        #expect(try await harness.database.subscriptionRepository().get(byRSSFeedURL: harness.url) != nil)
-        #expect(model.fetchFailed)
+        nextGate.signal()
+        await moreTask.value
+        await wait { model.fetchFailed }
+        #expect(model.showEpisodes.map(\.title) == ["Old 1", "Old 2"])
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
-    @Test("Closing search does not cancel the shared direct fallback already taking over the channel")
-    func closingSearchKeepsSharedDirectFallback() async throws {
+    @Test("Closing search keeps loaded pool rows after a backend failure and never fetches RSS")
+    func closingSearchKeepsRowsAfterBackendFailure() async throws {
         let box = try await FeedPoolTestSupport.makeContext()
         let url = "https://search-takeover.example/feed.xml"
         defer {
             ChannelSessionStore.shared.remove(rssFeedURL: url)
             box.close()
         }
-        let rssGate = DispatchSemaphore(value: 0)
         FeedPoolWire.reset { record in
             if record.path == "/api/v2/feeds/preview" {
                 return .response(body: FeedPoolTestSupport.previewResponse([
@@ -1475,7 +1619,7 @@ struct ChannelPoolLoadingTests {
                     ("Direct 1", "https://direct.example/1.mp3"),
                     ("Direct 2", "https://direct.example/2.mp3"),
                 ]
-            )).gated(rssGate)
+            ))
         }
         let entry = ChannelSessionStore.shared.entry(
             context: box.context, rssFeedURL: url,
@@ -1488,15 +1632,13 @@ struct ChannelPoolLoadingTests {
             context: box.context, rssFeedURL: url, searchText: ""
         )
         search.loadViewIfNeeded()
-        await wait { FeedPoolWire.records().contains { !$0.path.hasPrefix("/api/v2/feeds/") } }
+        await wait { model.fetchFailed }
         search.viewWillDisappear(false)
         #expect(!model.searchResultsActive)
-        rssGate.signal()
-        await wait { model.episodes.map(\.title) == ["Direct 1", "Direct 2"] }
-        #expect(model.episodes.map(\.title) == ["Direct 1", "Direct 2"],
-                "shared channel receives the full direct list after search exits")
+        #expect(model.episodes.map(\.title) == ["Ep3", "Ep2"],
+                "loaded pool rows stay visible after the failure")
         #expect(!model.isLoading && !model.isLoadingMore)
-        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.count == 1)
+        #expect(FeedPoolWire.records().filter { !$0.path.hasPrefix("/api/v2/feeds/") }.isEmpty)
     }
 
     @Test("Closing search clears display state so Oldest loads after failed background direct fallback")
@@ -1738,15 +1880,17 @@ struct ChannelPoolLoadingTests {
         #expect(preserved.channel.email == "seed@example.test")
     }
 
-    @Test("Direct RSS fallback fills missing channel metadata while keeping seed artwork")
-    func directRSSFillsMissingMetadataWithArtwork() async throws {
-        let harness = try await makeHarness()
+    @Test("Local boundary RSS fills missing channel metadata while keeping seed artwork")
+    func localBoundaryRSSFillsMissingMetadataWithArtwork() async throws {
+        for signedIn in [false, true] {
+        let localURL = "http://localhost:8080/feed.xml"
+        let harness = try await makeHarness(url: localURL, signedIn: signedIn)
         defer { cleanup(harness) }
         let seedArtwork = "https://seed.example/art.jpg"
         let model = ChannelViewModel(
-            rssFeedURL: harness.url,
+            rssFeedURL: localURL,
             seed: SubscriptionRow(
-                rssFeedUrl: harness.url, title: "Seed Show", imageUrl: seedArtwork
+                rssFeedUrl: localURL, title: "Seed Show", imageUrl: seedArtwork
             ),
             fetcher: harness.rss,
             subscriptions: harness.database.subscriptionRepository(),
@@ -1776,8 +1920,9 @@ struct ChannelPoolLoadingTests {
         </rss>
         """
         FeedPoolWire.reset { record in
-            if record.path == "/api/v2/feeds/preview" {
-                return .text(503, "pool down")
+            if record.path.hasPrefix("/api/v2/feeds/") {
+                Issue.record("local boundary address must not call the pool API")
+                return .text(500, "unexpected")
             }
             return .response(
                 body: Data(xml.utf8),
@@ -1793,6 +1938,8 @@ struct ChannelPoolLoadingTests {
         #expect(model.channel.categories == "News,Tech")
         #expect(model.channel.email == "direct@example.test")
         #expect(model.episodes.map(\.title) == ["Direct Episode"])
+        #expect(FeedPoolWire.apiRecords().isEmpty)
+        }
     }
 
 }
