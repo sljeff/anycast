@@ -8,7 +8,7 @@
 # touches production. Each flow uses an isolated app data root under the
 # simulator container (Documents/e2e-runs/<run-id>-<flow>) and starts signed
 # out; the existing app container data is hashed before/after and left intact.
-# The script fails unless the xcresult contains exactly the six expected test
+# The script fails unless the xcresult contains exactly the seven expected test
 # cases, none skipped, with paired E2E flow timestamps and an app-side
 # isolation handshake (run id, isolated root, uid nil).
 #
@@ -195,6 +195,7 @@ done
 VALIDATION_STATUS=0
 python3 - "$RUN_DIR" "$CONTAINER" "$RUN_ID" "$STATUS" <<'PY' || VALIDATION_STATUS=$?
 import hashlib, json, os, pathlib, plistlib, re, subprocess, sys
+from datetime import datetime, timezone
 
 run = pathlib.Path(sys.argv[1])
 container = pathlib.Path(sys.argv[2])
@@ -209,6 +210,7 @@ expected_tests = {
     "testSearchPaginationDedupeChineseAndEnglish",
     "testShareLinkPasteAndConsecutiveDeepLinkTimestamps",
     "testTemporarySubscriptionPersistAndUnfollow",
+    "testExternalShowAnonymousTitleEpisodeAndSync",
 }
 expected_flows = {
     "cold_start_home_charts": "cold-start-charts",
@@ -217,12 +219,13 @@ expected_flows = {
     "temporary_subscription": "temp-subscription",
     "playback_and_offline_cache": "playback-offline",
     "share_links_and_timestamps": "share-links",
+    "external_show_anonymous_sync": "external-show",
 }
 
 if xcode_status != 0:
     failures.append(f"xcodebuild exited {xcode_status}")
 
-# 1. xcresult must contain exactly the six expected UI tests, all passed, none skipped.
+# 1. xcresult must contain exactly the seven expected UI tests, all passed, none skipped.
 result_path = run / "result.xcresult"
 tests_json = None
 summary = None
@@ -273,7 +276,7 @@ if tests_json is not None:
         if result != "Passed":
             failures.append(f"{method} result={result} at {path}")
 if summary is not None:
-    for key, expected in [("passedTests", 6), ("failedTests", 0), ("skippedTests", 0), ("totalTestCount", 6), ("expectedFailures", 0)]:
+    for key, expected in [("passedTests", 7), ("failedTests", 0), ("skippedTests", 0), ("totalTestCount", 7), ("expectedFailures", 0)]:
         if summary.get(key) != expected:
             failures.append(f"xcresult summary {key}={summary.get(key)} (expected {expected})")
 
@@ -367,6 +370,87 @@ for flow, suffix in expected_flows.items():
                 line,
             ):
                 failures.append(f"{flow} network trace line {index} not sanitized route format")
+        if flow == "external_show_anonymous_sync":
+            marker = re.search(
+                r"^E2E_NOTE\|external_show_title=.* episodes_route_digest=([0-9a-f]{12})$",
+                log, re.M,
+            )
+            entries = []
+            redacted = []
+            for line in net_text.splitlines():
+                if not line.strip():
+                    continue
+                parts = [part.strip() for part in line.split("|")]
+                if len(parts) < 5:
+                    continue
+                route_parts = parts[2].split()
+                if len(route_parts) < 2:
+                    continue
+                start, method, route, status = parts[0], route_parts[0], route_parts[1], parts[3]
+                entries.append((start, method, route, status))
+                if route == "redacted":
+                    match = re.search(r"\[([0-9a-f]{12})\]$", parts[2])
+                    if match:
+                        redacted.append((method, match.group(1), status))
+                    else:
+                        failures.append("external show redacted trace missing digest")
+            follow_marker = re.search(
+                r"^E2E_NOTE\|external_show_follow_at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)$",
+                log, re.M,
+            )
+            follow_at = None
+            if not follow_marker:
+                failures.append("external show flow missing Follow timestamp marker")
+            else:
+                try:
+                    follow_at = datetime.strptime(
+                        follow_marker.group(1), "%Y-%m-%dT%H:%M:%S.%fZ"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    failures.append("external show flow Follow timestamp marker malformed")
+            sync_entries = [
+                (start, method, route, status) for start, method, route, status in entries
+                if method == "POST" and route == "api.anycast.website/api/v2/feeds/sync" and status == "200"
+            ]
+            if not sync_entries:
+                failures.append("external show flow missing anonymous home sync request")
+            elif follow_at is not None:
+                sync_after_follow = False
+                for start, _method, _route, _status in sync_entries:
+                    try:
+                        started_at = datetime.strptime(start, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                            tzinfo=timezone.utc
+                        )
+                    except ValueError:
+                        failures.append("external show sync trace timestamp malformed")
+                        continue
+                    if started_at >= follow_at:
+                        sync_after_follow = True
+                        break
+                if not sync_after_follow:
+                    failures.append("external show anonymous home sync request predates Follow timestamp")
+            if not any(
+                method == "POST" and route == "api.anycast.website/api/v2/feeds/preview" and status == "200"
+                for _start, method, route, status in entries
+            ):
+                failures.append("external show flow missing anonymous preview request")
+            if not marker:
+                failures.append("external show flow missing episodes route digest marker")
+            else:
+                allowed_digest = marker.group(1)
+                if not any(
+                    method == "GET" and digest == allowed_digest and status == "200"
+                    for method, digest, status in redacted
+                ):
+                    failures.append("external show flow missing GET 200 anonymous episodes request")
+                unexpected = [
+                    (method, digest, status) for method, digest, status in redacted
+                    if not (method == "GET" and digest == allowed_digest and status == "200")
+                ]
+                if unexpected:
+                    failures.append(
+                        f"external show flow made unexpected dynamic/public request(s): {unexpected}"
+                    )
     if flow == "playback_and_offline_cache":
         if net.exists() and "offline-simulated" not in net.read_text(errors="replace"):
             failures.append("playback flow has no offline-simulated request trace")
