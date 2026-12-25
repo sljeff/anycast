@@ -40,7 +40,7 @@ struct SubtitleMigrationTests {
             )
         }
         #expect(version == Schema.version)
-        #expect(Schema.version == 9)
+        #expect(Schema.version == 10)
         #expect(journalMode.lowercased() != "wal", "journal must remain rollback, never WAL")
 
         let upgradedSubtitleColumns = try await columnDescriptors(upgraded, table: "subtitle")
@@ -209,10 +209,92 @@ struct SubtitleMigrationTests {
     private func writeVersion5Database(at url: URL) throws {
         let queue = try DatabaseQueue(path: url.path)
         try queue.write { db in
-            for sql in Schema.tableCreators
-            where !sql.contains("CREATE TABLE IF NOT EXISTS subtitle (")
-                && !sql.contains("CREATE TABLE IF NOT EXISTS feedEpisode (")
-                && !sql.contains("CREATE TABLE feedSyncState") {
+            // Hard-coded released v5 DDL (independent of the current
+            // Schema.tableCreators; v7+/v10 tables are created by upgrades).
+            for sql in [
+                """
+                CREATE TABLE playlistEpisode (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  description TEXT,
+                  duration INTEGER,
+                  enclosureUrl TEXT UNIQUE,
+                  pubDate INTEGER,
+                  imageUrl TEXT,
+                  channelTitle TEXT,
+                  rssFeedUrl TEXT,
+                  playlistId INTEGER,
+                  position REAL,
+                  playedDuration INTEGER
+                )
+                """,
+                """
+                CREATE TABLE subscription (
+                  id INTEGER PRIMARY KEY,
+                  rssFeedUrl TEXT UNIQUE,
+                  title TEXT UNIQUE,
+                  description TEXT,
+                  imageUrl TEXT,
+                  link TEXT,
+                  categories TEXT,
+                  author TEXT,
+                  email TEXT,
+                  lastUpdated INTEGER
+                )
+                """,
+                """
+                CREATE TABLE playlist (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  position INTEGER
+                )
+                """,
+                """
+                CREATE TABLE player (
+                  id INTEGER PRIMARY KEY,
+                  currentPlaylistId INTEGER
+                )
+                """,
+                """
+                CREATE TABLE settings (
+                  id INTEGER PRIMARY KEY,
+                  darkMode INTEGER,
+                  speed REAL,
+                  skipSilence INTEGER,
+                  autoSleepTimer TEXT,
+                  maxCacheCount INTEGER,
+                  countryCode TEXT,
+                  targetLanguage TEXT,
+                  autoRefreshInterval INTEGER,
+                  maxFeedEpisodes INTEGER,
+                  maxHistoryEpisodes INTEGER,
+                  continuousPlaying INTEGER DEFAULT 1
+                )
+                """,
+                """
+                CREATE TABLE historyEpisode (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  description TEXT,
+                  duration INTEGER,
+                  enclosureUrl TEXT UNIQUE,
+                  pubDate INTEGER,
+                  imageUrl TEXT,
+                  channelTitle TEXT,
+                  rssFeedUrl TEXT,
+                  lastPlayedAt INTEGER
+                )
+                """,
+                """
+                CREATE TABLE translation (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  enclosureUrl TEXT UNIQUE,
+                  status TEXT,
+                  translation TEXT,
+                  language TEXT
+                )
+                """,
+            ] {
                 try db.execute(sql: sql)
             }
             try db.execute(sql: """

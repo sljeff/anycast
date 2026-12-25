@@ -4,7 +4,7 @@ import AnycastKit
 @testable import Anycast
 
 /// ChatConversation state machine (V2 SSE streaming):
-/// - send → "..." streaming placeholder → live delta accumulation → final replace;
+/// - send → empty streaming placeholder ("..." is view-only) → live delta accumulation → final replace;
 /// - chronological V2 `messages[]` construction (up to 30 turns, 4k/turn, 16k total,
 ///   no legacy G13 10-turn quirk);
 /// - non-stop finish indicators (`length`, `idle_timeout`, `aborted`, `error`);
@@ -90,7 +90,7 @@ struct ChatConversationTests {
         await parkUntilParked(transport)
 
         #expect(conversation.isLoading)
-        #expect(conversation.messages.map(\.text) == ["why", "..."])
+        #expect(conversation.messages.map(\.text) == ["why", ""])
         #expect(conversation.messages[1].streamState == .streaming)
 
         transport.emitDelta("the ")
@@ -375,7 +375,7 @@ struct ChatConversationTests {
         await conversation.send("second", enclosureURL: "enc")
 
         #expect(transport.requests.count == 1, "gated send must not reach the transport")
-        #expect(conversation.messages.map(\.text) == ["first", "..."])
+        #expect(conversation.messages.map(\.text) == ["first", ""])
 
         transport.resolve(.reply("r"))
         _ = await sendTask.result
