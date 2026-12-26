@@ -290,10 +290,10 @@ struct L0DatabaseTests {
         }
     }
 
-    @Test("Every frozen bucket and independent v5/v6/v7 listening fixture upgrades directly to schema v9 with exact parity")
+    @Test("Every frozen bucket and independent v5/v6/v7 listening fixture upgrades directly to the latest schema with exact parity")
     func listeningV9UpgradeParity() async throws {
         let freshDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("anycast-fresh-v9-\(UUID().uuidString)")
+            .appendingPathComponent("anycast-fresh-latest-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
         let fresh = try await AppDatabase.openAt(
             freshDirectory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
@@ -313,10 +313,10 @@ struct L0DatabaseTests {
             let version = try await database.queue.read { db in
                 try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             }
-            #expect(version == Schema.version, "\(bucket): upgraded to v9")
+            #expect(version == Schema.version, "\(bucket): upgraded to latest")
             let snapshot = try await schemaSnapshot(database)
             if snapshot != freshSnapshot {
-                Issue.record("\(bucket): v9 schema differs from fresh install")
+                Issue.record("\(bucket): schema differs from fresh install")
             }
             #expect(snapshot == freshSnapshot, "\(bucket): table/index/column parity")
 
@@ -348,7 +348,7 @@ struct L0DatabaseTests {
         }
     }
 
-    @Test("Populated v7 fixture preserves Moments, syncState and playback rows across v8/v9 migration and reopens idempotently")
+    @Test("Populated v7 fixture preserves Moments, syncState and playback rows across v8/v9/v10 migration and reopens idempotently")
     func populatedV7PreservationAndListeningReadWrite() async throws {
         let sandbox = try sandboxURL("listening/v7_populated")
         let url = sandbox.appendingPathComponent("anycast.db")
@@ -1321,6 +1321,700 @@ struct L0DatabaseTests {
         let encoded = SubtitleSegment.encode([SubtitleSegment(start: 130, end: 131.25, text: "a\"b")])
         #expect(encoded == "[{\"start\":130.0,\"end\":131.25,\"text\":\"a\\\"b\"}]")
     }
+
+    // MARK: - Schema v10: Ask AI chat persistence
+
+    @Test("Independent released v9 fixture upgrades to v10 with exact schema parity, preserved rows and chat read/write")
+    func releasedV9FixtureUpgradesToV10() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anycast-released-v9-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("anycast.db")
+        try ReleasedV9Fixture.create(at: url)
+
+        let freshDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anycast-v10-fresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
+        let fresh = try await AppDatabase.openAt(
+            freshDirectory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
+        )
+        let upgraded = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        defer {
+            try? upgraded.queue.close()
+            try? fresh.queue.close()
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: freshDirectory)
+        }
+
+        let version = try await upgraded.queue.read { db in
+            try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+        }
+        #expect(version == 10)
+        #expect(Schema.version == 10)
+        #expect(try await schemaSnapshot(upgraded) == schemaSnapshot(fresh),
+                "upgraded v9 schema must match a fresh v10 install")
+
+        // chatMessage columns, NOT NULL/PK shape and the unique thread-order index.
+        let chatShape = try await upgraded.queue.read { db -> ([String], [String], String?, Bool) in
+            let info = try Row.fetchAll(db, sql: "PRAGMA table_info('chatMessage')")
+            let columnLines = info.map { row -> String in
+                let name: String = row["name"] ?? ""
+                let type: String = row["type"] ?? ""
+                let notNull: Int = row["notnull"] ?? 0
+                let pk: Int = row["pk"] ?? 0
+                return "\(name) \(type) notnull=\(notNull) pk=\(pk)"
+            }
+            let indexColumns = try String.fetchAll(
+                db,
+                sql: """
+                SELECT name FROM pragma_index_info('chatMessage_enclosureUrl_position_idx')
+                ORDER BY seqno
+                """
+            )
+            let indexRow = try Row.fetchOne(
+                db,
+                sql: "SELECT \"unique\" FROM pragma_index_list('chatMessage') WHERE name = 'chatMessage_enclosureUrl_position_idx'"
+            )
+            let unique = (indexRow?["unique"] as Int? ?? 0) == 1
+            return (columnLines, indexColumns, try String.fetchOne(db, sql: "SELECT sql FROM sqlite_master WHERE type='table' AND name='chatMessage'"), unique)
+        }
+        #expect(chatShape.0 == [
+            "id TEXT notnull=1 pk=1",
+            "enclosureUrl TEXT notnull=1 pk=0",
+            "position INTEGER notnull=1 pk=0",
+            "author TEXT notnull=1 pk=0",
+            "createdAt INTEGER notnull=1 pk=0",
+            "text TEXT notnull=1 pk=0",
+            "deliveryState TEXT notnull=1 pk=0",
+            "finish TEXT notnull=0 pk=0",
+            "finishReason TEXT notnull=0 pk=0",
+        ])
+        #expect(chatShape.1 == ["enclosureUrl", "position"])
+        #expect(chatShape.3, "chatMessage_enclosureUrl_position_idx must be UNIQUE")
+        #expect(chatShape.2?.contains("chatMessage") == true)
+        #expect(try await upgraded.chatRepository().count() == 0,
+                "v10 migration creates chatMessage empty")
+
+        // Seed parity with fresh installs.
+        #expect(try await upgraded.playlistRepository().listPlaylists()
+            == fresh.playlistRepository().listPlaylists())
+        #expect(try await upgraded.playerRepository().loadPointer()
+            == fresh.playerRepository().loadPointer())
+        #expect(try await upgraded.settingsRepository().load()
+            == fresh.settingsRepository().load())
+
+        // Rollback journal must stay delete (never WAL).
+        let journalMode = try await upgraded.queue.read { db in
+            try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+        }
+        #expect(journalMode.lowercased() == "delete")
+
+        // Every representative v9 row survives the migration untouched.
+        let preserved = try await upgraded.queue.read { db -> (String?, String?, String?, String?, String?, String?, String?, String?, String?, Int64?) in
+            let guid = try String.fetchOne(db, sql: "SELECT guid FROM feedEpisode WHERE id = 1")
+            let feedTitle = try String.fetchOne(db, sql: "SELECT title FROM subscription WHERE id = 1")
+            let queuePosition = try String.fetchOne(db, sql: "SELECT CAST(position AS TEXT) FROM playlistEpisode WHERE id = 1")
+            let playedAt = try Int64.fetchOne(db, sql: "SELECT lastPlayedAt FROM historyEpisode WHERE id = 1")
+            let subtitle = try String.fetchOne(db, sql: "SELECT engine || ':' || granularity || ':' || payloadVersion || ':' || wordPayloadPath FROM subtitle WHERE id = 1")
+            let translation = try String.fetchOne(db, sql: "SELECT language FROM translation WHERE id = 1")
+            let momentQuote = try String.fetchOne(db, sql: "SELECT quoteText FROM moment WHERE ownerScope = 'uid-v9'")
+            let listeningSeconds = try String.fetchOne(db, sql: "SELECT CAST(audibleSeconds AS TEXT) FROM listeningSession WHERE ownerScope = 'uid-v9'")
+            let syncCursor = try String.fetchOne(db, sql: "SELECT syncCursor FROM feedSyncState WHERE rssFeedUrl = 'https://v9.example/feed.xml'")
+            return (guid, feedTitle, queuePosition, subtitle, translation, momentQuote, listeningSeconds, syncCursor, nil, playedAt)
+        }
+        #expect(preserved.0 == "guid-v9")
+        #expect(preserved.1 == "V9 Show")
+        #expect(preserved.2 == "1.5")
+        #expect(preserved.3 == "cohere-transcribe-2.0:word:2:words/v9.json.gz")
+        #expect(preserved.4 == "zh")
+        #expect(preserved.5 == "V9 quote")
+        #expect(preserved.6 == "90")
+        #expect(preserved.7 == "cursor-v9")
+        #expect(preserved.9 == 1_700_000_001_000)
+
+        // Real chat repository read/write after the v9 -> v10 upgrade.
+        let repository = upgraded.chatRepository()
+        let idA = UUID().uuidString.lowercased()
+        let idB = UUID().uuidString.lowercased()
+        let idC = UUID().uuidString.lowercased()
+        let idD = UUID().uuidString.lowercased()
+        try await repository.apply(upserting: [
+            ChatMessageRow(
+                id: idA, enclosureUrl: "https://v9.example/ep.mp3", position: 0,
+                author: "human", createdAt: 1_700_000_010_000, text: "What is this episode about?",
+                deliveryState: "sent", finish: nil, finishReason: nil
+            ),
+            ChatMessageRow(
+                id: idB, enclosureUrl: "https://v9.example/ep.mp3", position: 1,
+                author: "ai", createdAt: 1_700_000_010_000, text: "An upgraded answer",
+                deliveryState: "sent", finish: "stop", finishReason: "stop"
+            ),
+        ])
+        let loaded = try await repository.loadMessages(enclosureURL: "https://v9.example/ep.mp3")
+        #expect(loaded.map(\.id) == [idA, idB])
+        #expect(loaded.map(\.position) == [0, 1])
+        #expect(loaded[1].finish == "stop" && loaded[1].finishReason == "stop")
+        #expect(try await repository.count(enclosureURL: "https://v9.example/ep.mp3") == 2)
+        #expect(try await repository.count() == 2)
+
+        // Same PK upserts update the existing message in place.
+        var updated = loaded[1]
+        updated.text = "Edited answer"
+        updated.finish = "error"
+        updated.finishReason = "interrupted"
+        try await repository.upsert(updated)
+        let edited = try await repository.loadMessages(enclosureURL: "https://v9.example/ep.mp3")
+        #expect(edited[1].text == "Edited answer")
+        #expect(edited[1].finish == "error" && edited[1].finishReason == "interrupted")
+        #expect(try await repository.count(enclosureURL: "https://v9.example/ep.mp3") == 2)
+
+        // Unique (enclosureUrl, position) rejects a different id at the same slot.
+        await #expect(throws: (any Error).self) {
+            try await repository.upsert(ChatMessageRow(
+                id: idC, enclosureUrl: "https://v9.example/ep.mp3", position: 0,
+                author: "human", createdAt: 1_700_000_020_000, text: "duplicate slot",
+                deliveryState: "sent"
+            ))
+        }
+
+        // Per-episode deletes never touch another episode thread.
+        try await repository.upsert(ChatMessageRow(
+            id: idD, enclosureUrl: "https://v9.example/other.mp3", position: 0,
+            author: "human", createdAt: 1_700_000_030_000, text: "Other episode",
+            deliveryState: "sent"
+        ))
+        try await repository.deleteMessages(enclosureURL: "https://v9.example/ep.mp3")
+        #expect(try await repository.count(enclosureURL: "https://v9.example/ep.mp3") == 0)
+        #expect(try await repository.count(enclosureURL: "https://v9.example/other.mp3") == 1)
+
+        // Reopen is idempotent: no re-migration, rows and journal mode intact.
+        try upgraded.queue.close()
+        let reopened = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        defer { try? reopened.queue.close() }
+        let reopenedVersion = try await reopened.queue.read { db in
+            try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+        }
+        let reopenedMode = try await reopened.queue.read { db in
+            try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+        }
+        #expect(reopenedVersion == 10)
+        #expect(reopenedMode.lowercased() == "delete")
+        #expect(try await schemaSnapshot(reopened) == schemaSnapshot(fresh))
+        #expect(try await reopened.chatRepository().count(enclosureURL: "https://v9.example/ep.mp3") == 0)
+        #expect(try await reopened.chatRepository().count(enclosureURL: "https://v9.example/other.mp3") == 1)
+    }
+
+    @Test("Forced v10 migration failure from released v9 rolls back atomically without chat table or quarantining")
+    func v10MigrationFailureRollsBack() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anycast-v10-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("anycast.db")
+        try ReleasedV9Fixture.create(at: url)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // Pre-create the future v10 index name on another table: v10 CREATE
+        // TABLE succeeds, then CREATE UNIQUE INDEX fails and the transaction
+        // rolls the table creation back.
+        let setup = try DatabaseQueue(path: url.path)
+        try await setup.write { db in
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX chatMessage_enclosureUrl_position_idx
+                ON subscription (id)
+                """)
+        }
+        try setup.close()
+
+        var thrown: Error?
+        do {
+            _ = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+        } catch {
+            thrown = error
+        }
+        let error = try #require(thrown, "v10 migration must fail on the index conflict")
+        let databaseError = try #require(error as? DatabaseError)
+        #expect(databaseError.resultCode.rawValue == 1, "expected SQLITE_ERROR")
+        let message = databaseError.message ?? ""
+        #expect(message.contains("chatMessage_enclosureUrl_position_idx"))
+        #expect(message.lowercased().contains("already exists"))
+
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(!siblings.contains { $0.contains("corrupt") }, "migration failure must not quarantine")
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        let check = try DatabaseQueue(path: url.path)
+        defer { try? check.close() }
+        let state = try await check.read { db -> (Int, Bool, String?, String?, Int, Int) in
+            let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            let chatTable = try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatMessage')"
+            ) ?? true
+            let indexOwner = try String.fetchOne(
+                db,
+                sql: "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='chatMessage_enclosureUrl_position_idx'"
+            )
+            let subscriptionTitle = try String.fetchOne(db, sql: "SELECT title FROM subscription WHERE id = 1")
+            let chatIndexes = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM pragma_index_list('subscription') WHERE name = 'chatMessage_enclosureUrl_position_idx'"
+            ) ?? 0
+            let feedCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM feedEpisode WHERE guid = 'guid-v9'") ?? 0
+            return (version, chatTable, indexOwner, subscriptionTitle, chatIndexes, feedCount)
+        }
+        #expect(state.0 == 9, "user_version stays at 9 after failed v10 migration")
+        #expect(!state.1, "chatMessage table rolled back with the failed v10 step")
+        #expect(state.2 == "subscription", "pre-existing index on another table is untouched")
+        #expect(state.3 == "V9 Show", "existing user rows survive rollback")
+        #expect(state.4 == 1)
+        #expect(state.5 == 1)
+    }
+
+    @Test("Every frozen v3/v4 bucket and independent v5-v8 fixture upgrades to v10 with real chat read/write/reopen, journal delete and preserved seeds")
+    func allReleasedFixturesUpgradeToV10WithChatRoundTrip() async throws {
+        @Sendable func seedSnapshot(_ db: Database) throws -> [String] {
+            let playlists = try String.fetchAll(
+                db,
+                sql: """
+                SELECT COALESCE(CAST(id AS TEXT), '') || '|' || COALESCE(title, '') || '|' ||
+                       COALESCE(CAST(position AS TEXT), '')
+                FROM playlist ORDER BY id
+                """
+            )
+            let players = try String.fetchAll(
+                db,
+                sql: """
+                SELECT COALESCE(CAST(id AS TEXT), '') || '|' ||
+                       COALESCE(CAST(currentPlaylistId AS TEXT), 'NULL')
+                FROM player ORDER BY id
+                """
+            )
+            let settings = try String.fetchAll(
+                db,
+                sql: """
+                SELECT COALESCE(CAST(id AS TEXT), '') || '|' || COALESCE(CAST(darkMode AS TEXT), '') || '|' ||
+                       COALESCE(CAST(speed AS TEXT), '') || '|' || COALESCE(CAST(skipSilence AS TEXT), '') || '|' ||
+                       COALESCE(autoSleepTimer, '') || '|' || COALESCE(CAST(maxCacheCount AS TEXT), '') || '|' ||
+                       COALESCE(countryCode, '') || '|' || COALESCE(targetLanguage, '') || '|' ||
+                       COALESCE(CAST(autoRefreshInterval AS TEXT), '') || '|' ||
+                       COALESCE(CAST(maxFeedEpisodes AS TEXT), '') || '|' ||
+                       COALESCE(CAST(maxHistoryEpisodes AS TEXT), '')
+                FROM settings ORDER BY id
+                """
+            )
+            return playlists + players + settings
+        }
+
+        @Sendable func snapshotSeedsFromDisk(_ url: URL) throws -> [String] {
+            let queue = try DatabaseQueue(path: url.path)
+            defer { try? queue.close() }
+            return try queue.read { db in try seedSnapshot(db) }
+        }
+
+        let frozenBuckets = [
+            "db_v3", "db_light", "db_heavy", "db_dirty", "db_user",
+            "db_device", "db_edge_subs", "db_crashed", "db_smoke",
+        ]
+        let independentBuckets = [
+            "moments/v5_rc45", "moments/v6",
+            "listening/v5_rc45", "listening/v6", "listening/v7_populated",
+        ]
+
+        var cases: [(label: String, url: URL)] = []
+        for bucket in frozenBuckets + independentBuckets {
+            let sandbox = try sandboxURL(bucket)
+            cases.append((bucket, sandbox.appendingPathComponent("anycast.db")))
+        }
+        let v8Directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anycast-released-v8-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: v8Directory, withIntermediateDirectories: true)
+        let v8URL = v8Directory.appendingPathComponent("anycast.db")
+        try ReleasedV8Fixture.create(at: v8URL)
+        cases.append(("released-v8-hardcoded", v8URL))
+
+        for (label, url) in cases {
+            let sandbox = url.deletingLastPathComponent()
+            let seedsBefore = try snapshotSeedsFromDisk(url)
+            #expect(!seedsBefore.isEmpty, "\(label): fixture has seed rows")
+
+            let database = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+            do {
+                let version = try await database.queue.read { db in
+                    try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                }
+                #expect(version == 10, "\(label): upgraded to v10")
+                let journalMode = try await database.queue.read { db in
+                    try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+                }
+                #expect(journalMode.lowercased() == "delete", "\(label): rollback journal")
+                let seedsAfter = try await database.queue.read { db in try seedSnapshot(db) }
+                #expect(seedsAfter == seedsBefore, "\(label): seed rows preserved")
+
+                let repository = database.chatRepository()
+                #expect(try await repository.count() == 0, "\(label): chatMessage starts empty")
+
+                let enclosure = "https://fixture.example/\(label.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "fixture").mp3"
+                let humanID = UUID().uuidString.lowercased()
+                let assistantID = UUID().uuidString.lowercased()
+                try await repository.apply(upserting: [
+                    ChatMessageRow(
+                        id: humanID, enclosureUrl: enclosure, position: 0,
+                        author: "human", createdAt: 1_700_000_100_000,
+                        text: "Question for \(label)", deliveryState: "sent"
+                    ),
+                    ChatMessageRow(
+                        id: assistantID, enclosureUrl: enclosure, position: 1,
+                        author: "ai", createdAt: 1_700_000_100_000,
+                        text: "Partial", deliveryState: "sent",
+                        finish: nil, finishReason: nil
+                    ),
+                ])
+                let written = try await repository.loadMessages(enclosureURL: enclosure)
+                #expect(written.map(\.id) == [humanID, assistantID], "\(label): ordered read")
+                #expect(written.map(\.position) == [0, 1])
+                var terminal = written[1]
+                terminal.text = "Answer for \(label)"
+                terminal.finish = "stop"
+                terminal.finishReason = "stop"
+                try await repository.upsert(terminal)
+
+                try database.queue.close()
+                let reopened = try await AppDatabase.openAt(url, localeIdentifier: "en_US")
+                defer { try? reopened.queue.close() }
+                let reopenedVersion = try await reopened.queue.read { db in
+                    try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                }
+                let reopenedJournal = try await reopened.queue.read { db in
+                    try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+                }
+                #expect(reopenedVersion == 10, "\(label): reopen stays v10")
+                #expect(reopenedJournal.lowercased() == "delete", "\(label): reopen keeps delete journal")
+                let reopenedSeeds = try await reopened.queue.read { db in try seedSnapshot(db) }
+                #expect(reopenedSeeds == seedsBefore, "\(label): seeds intact after reopen")
+                let reloaded = try await reopened.chatRepository().loadMessages(enclosureURL: enclosure)
+                #expect(reloaded.count == 2)
+                #expect(reloaded.map(\.id) == [humanID, assistantID])
+                #expect(reloaded[1].text == "Answer for \(label)")
+                #expect(reloaded[1].finish == "stop")
+                #expect(reloaded[1].finishReason == "stop")
+            } catch {
+                try? database.queue.close()
+                try? FileManager.default.removeItem(at: sandbox)
+                try? FileManager.default.removeItem(at: v8Directory)
+                throw error
+            }
+            try? await database.queue.close()
+            try? FileManager.default.removeItem(at: sandbox)
+        }
+        try? FileManager.default.removeItem(at: v8Directory)
+    }
+}
+
+/// Hard-coded released schema v9 DDL, seeds and representative rows. This is
+/// deliberately independent of the current `Schema.tableCreators`/migrations
+/// so a v10 parity regression cannot be hidden by deriving the fixture from
+/// the code under test.
+private enum ReleasedV9Fixture {
+
+    static let ddl: [String] = [
+        """
+        CREATE TABLE feedEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT,
+          guid TEXT
+        )
+        """,
+        """
+        CREATE TABLE playlistEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT,
+          playlistId INTEGER,
+          position REAL,
+          playedDuration INTEGER
+        )
+        """,
+        """
+        CREATE TABLE subscription (
+          id INTEGER PRIMARY KEY,
+          rssFeedUrl TEXT UNIQUE,
+          title TEXT UNIQUE,
+          description TEXT,
+          imageUrl TEXT,
+          link TEXT,
+          categories TEXT,
+          author TEXT,
+          email TEXT,
+          lastUpdated INTEGER
+        )
+        """,
+        """
+        CREATE TABLE playlist (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          position INTEGER
+        )
+        """,
+        """
+        CREATE TABLE player (
+          id INTEGER PRIMARY KEY,
+          currentPlaylistId INTEGER
+        )
+        """,
+        """
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY,
+          darkMode INTEGER,
+          speed REAL,
+          skipSilence INTEGER,
+          autoSleepTimer TEXT,
+          maxCacheCount INTEGER,
+          countryCode TEXT,
+          targetLanguage TEXT,
+          autoRefreshInterval INTEGER,
+          maxFeedEpisodes INTEGER,
+          maxHistoryEpisodes INTEGER,
+          continuousPlaying INTEGER DEFAULT 1
+        )
+        """,
+        """
+        CREATE TABLE subtitle (
+          id INTEGER PRIMARY KEY,
+          enclosureUrl TEXT UNIQUE,
+          status TEXT,
+          subtitle TEXT,
+          language TEXT,
+          summary TEXT,
+          engine TEXT,
+          granularity TEXT,
+          payloadVersion INTEGER DEFAULT 1,
+          wordPayloadPath TEXT
+        )
+        """,
+        """
+        CREATE TABLE historyEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT,
+          lastPlayedAt INTEGER
+        )
+        """,
+        """
+        CREATE TABLE translation (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          enclosureUrl TEXT UNIQUE,
+          status TEXT,
+          translation TEXT,
+          language TEXT
+        )
+        """,
+        """
+        CREATE TABLE moment (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          episodeTitle TEXT NOT NULL,
+          showTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startMilliseconds INTEGER NOT NULL,
+          endMilliseconds INTEGER NOT NULL,
+          quoteText TEXT NOT NULL,
+          translationText TEXT,
+          note TEXT,
+          source TEXT NOT NULL,
+          createdAt INTEGER NOT NULL,
+          updatedAt INTEGER NOT NULL,
+          deletedAt INTEGER,
+          localRevision INTEGER NOT NULL DEFAULT 1,
+          dirty INTEGER NOT NULL DEFAULT 1,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAt INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX moment_owner_enclosure_deleted_idx
+        ON moment (ownerScope, enclosureUrl, deletedAt)
+        """,
+        """
+        CREATE INDEX moment_owner_pending_idx
+        ON moment (ownerScope, dirty, syncRejected, id)
+        """,
+        """
+        CREATE TABLE syncState (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE listeningSession (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          clearGeneration INTEGER NOT NULL DEFAULT 0,
+          deviceId TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          episodeKey TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          showTitle TEXT NOT NULL,
+          episodeTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startedAtMs INTEGER NOT NULL,
+          endedAtMs INTEGER NOT NULL,
+          timezoneOffsetMinutes INTEGER NOT NULL,
+          localDay TEXT NOT NULL,
+          localHour INTEGER NOT NULL,
+          audibleSeconds INTEGER NOT NULL,
+          playbackRate REAL NOT NULL,
+          startPositionSeconds INTEGER NOT NULL,
+          endPositionSeconds INTEGER NOT NULL,
+          episodeDurationSeconds INTEGER,
+          completed INTEGER NOT NULL DEFAULT 0,
+          createdAtMs INTEGER NOT NULL,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAtMs INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX listeningSession_owner_state_day_idx
+        ON listeningSession (ownerScope, state, localDay)
+        """,
+        """
+        CREATE INDEX listeningSession_owner_pending_idx
+        ON listeningSession (ownerScope, state, syncedAtMs, syncRejected, id)
+        """,
+        """
+        CREATE TABLE feedSyncState (
+          rssFeedUrl TEXT PRIMARY KEY,
+          feedId TEXT NOT NULL,
+          syncCursor TEXT NOT NULL,
+          syncedAt INTEGER NOT NULL
+        )
+        """,
+    ]
+
+    static let seedsAndRows: [String] = [
+        """
+        INSERT INTO playlist (id, title, position) VALUES (1, 'Default', 1)
+        """,
+        """
+        INSERT INTO player (id, currentPlaylistId) VALUES (1, NULL)
+        """,
+        """
+        INSERT INTO settings
+          (id, darkMode, speed, skipSilence, autoSleepTimer, maxCacheCount,
+           countryCode, targetLanguage, autoRefreshInterval, maxFeedEpisodes, maxHistoryEpisodes)
+        VALUES (1, 0, 1.0, 0, '0,0,0', 10, 'US', 'en', 300, 100, 100)
+        """,
+        """
+        INSERT INTO feedEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl, guid)
+        VALUES (1, 'V9 Episode', 'V9 desc', 120000, 'https://v9.example/ep.mp3',
+                1700000000000, 'https://v9.example/img.jpg', 'V9 Show',
+                'https://v9.example/feed.xml', 'guid-v9')
+        """,
+        """
+        INSERT INTO subscription
+          (id, rssFeedUrl, title, description, imageUrl, link, categories, author, email, lastUpdated)
+        VALUES (1, 'https://v9.example/feed.xml', 'V9 Show', 'Feed desc',
+                'https://v9.example/img.jpg', 'https://v9.example', 'Tech',
+                'V9 Author', 'v9@example.test', 1700000000000)
+        """,
+        """
+        INSERT INTO playlistEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl, playlistId, position, playedDuration)
+        VALUES (1, 'Queue V9', 'Queue desc', 60000, 'https://v9.example/q.mp3',
+                1699999999000, 'https://v9.example/q.jpg', 'V9 Show',
+                'https://v9.example/feed.xml', 1, 1.5, 12000)
+        """,
+        """
+        INSERT INTO historyEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl, lastPlayedAt)
+        VALUES (1, 'V9 Episode', 'Hist desc', 120000, 'https://v9.example/ep.mp3',
+                1700000000000, 'https://v9.example/img.jpg', 'V9 Show',
+                'https://v9.example/feed.xml', 1700000001000)
+        """,
+        """
+        INSERT INTO subtitle
+          (id, enclosureUrl, status, subtitle, language, summary, engine,
+           granularity, payloadVersion, wordPayloadPath)
+        VALUES (1, 'https://v9.example/ep.mp3', 'succeeded',
+                '[{"start":0.0,"end":1.5,"text":"Hello V9"}]', 'en', NULL,
+                'cohere-transcribe-2.0', 'word', 2, 'words/v9.json.gz')
+        """,
+        """
+        INSERT INTO translation
+          (id, enclosureUrl, status, translation, language)
+        VALUES (1, 'https://v9.example/ep.mp3', 'succeeded',
+                '[{"start":0.0,"end":1.5,"text":"你好 V9"}]', 'zh')
+        """,
+        """
+        INSERT INTO moment
+          (ownerScope, id, enclosureUrl, rssFeedUrl, episodeTitle, showTitle, artworkUrl,
+           startMilliseconds, endMilliseconds, quoteText, translationText, note, source,
+           createdAt, updatedAt, deletedAt, localRevision, dirty, syncRejected, syncedAt)
+        VALUES
+          ('uid-v9', '11111111-1111-4111-8111-111111111111', 'https://v9.example/ep.mp3',
+           'https://v9.example/feed.xml', 'V9 Episode', 'V9 Show', 'https://v9.example/img.jpg',
+           1000, 2000, 'V9 quote', 'V9 translation', 'V9 note', 'player',
+           1700000002000, 1700000003000, NULL, 2, 1, 0, NULL)
+        """,
+        """
+        INSERT INTO syncState (key, value) VALUES ('v9_keep', 'me')
+        """,
+        """
+        INSERT INTO listeningSession
+          (ownerScope, id, state, clearGeneration, deviceId, enclosureUrl, episodeKey,
+           rssFeedUrl, showTitle, episodeTitle, artworkUrl, startedAtMs, endedAtMs,
+           timezoneOffsetMinutes, localDay, localHour, audibleSeconds, playbackRate,
+           startPositionSeconds, endPositionSeconds, episodeDurationSeconds, completed,
+           createdAtMs, syncRejected, syncedAtMs)
+        VALUES
+          ('uid-v9', '22222222-2222-4222-8222-222222222222', 'finalized', 1,
+           '33333333-3333-4333-8333-333333333333', 'https://v9.example/ep.mp3',
+           'episode-key-v9', 'https://v9.example/feed.xml', 'V9 Show', 'V9 Episode',
+           'https://v9.example/img.jpg', 1700000004000, 1700000094000,
+           480, '2023-11-14', 22, 90, 1.25, 5, 95, 120, 0, 1700000004000, 0, NULL)
+        """,
+        """
+        INSERT INTO feedSyncState (rssFeedUrl, feedId, syncCursor, syncedAt)
+        VALUES ('https://v9.example/feed.xml', 'feed-v9', 'cursor-v9', 1700000009000)
+        """,
+    ]
+
+    static func create(at url: URL) throws {
+        let queue = try DatabaseQueue(path: url.path)
+        defer { try? queue.close() }
+        try queue.write { db in
+            for sql in ddl { try db.execute(sql: sql) }
+            for sql in seedsAndRows { try db.execute(sql: sql) }
+            try db.execute(sql: "PRAGMA user_version = 9")
+        }
+    }
 }
 
 /// Thread-safe quarantine spy (the handler can fire from any executor).
@@ -1334,6 +2028,300 @@ final class QuarantineRecorder: @unchecked Sendable {
             recorder.lock.lock()
             recorder.events.append((url, reason))
             recorder.lock.unlock()
+        }
+    }
+}
+
+
+/// Hard-coded released schema v8 DDL, seeds and representative rows. Every
+/// literal is self-contained and deliberately independent of every other
+/// fixture, the current `Schema.tableCreators` and the current migrations.
+private enum ReleasedV8Fixture {
+
+    static let ddl: [String] = [
+        """
+        CREATE TABLE feedEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT
+        )
+        """,
+        """
+        CREATE TABLE playlistEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT,
+          playlistId INTEGER,
+          position REAL,
+          playedDuration INTEGER
+        )
+        """,
+        """
+        CREATE TABLE subscription (
+          id INTEGER PRIMARY KEY,
+          rssFeedUrl TEXT UNIQUE,
+          title TEXT UNIQUE,
+          description TEXT,
+          imageUrl TEXT,
+          link TEXT,
+          categories TEXT,
+          author TEXT,
+          email TEXT,
+          lastUpdated INTEGER
+        )
+        """,
+        """
+        CREATE TABLE playlist (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          position INTEGER
+        )
+        """,
+        """
+        CREATE TABLE player (
+          id INTEGER PRIMARY KEY,
+          currentPlaylistId INTEGER
+        )
+        """,
+        """
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY,
+          darkMode INTEGER,
+          speed REAL,
+          skipSilence INTEGER,
+          autoSleepTimer TEXT,
+          maxCacheCount INTEGER,
+          countryCode TEXT,
+          targetLanguage TEXT,
+          autoRefreshInterval INTEGER,
+          maxFeedEpisodes INTEGER,
+          maxHistoryEpisodes INTEGER,
+          continuousPlaying INTEGER DEFAULT 1
+        )
+        """,
+        """
+        CREATE TABLE subtitle (
+          id INTEGER PRIMARY KEY,
+          enclosureUrl TEXT UNIQUE,
+          status TEXT,
+          subtitle TEXT,
+          language TEXT,
+          summary TEXT,
+          engine TEXT,
+          granularity TEXT,
+          payloadVersion INTEGER DEFAULT 1,
+          wordPayloadPath TEXT
+        )
+        """,
+        """
+        CREATE TABLE historyEpisode (
+          id INTEGER PRIMARY KEY,
+          title TEXT,
+          description TEXT,
+          duration INTEGER,
+          enclosureUrl TEXT UNIQUE,
+          pubDate INTEGER,
+          imageUrl TEXT,
+          channelTitle TEXT,
+          rssFeedUrl TEXT,
+          lastPlayedAt INTEGER
+        )
+        """,
+        """
+        CREATE TABLE translation (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          enclosureUrl TEXT UNIQUE,
+          status TEXT,
+          translation TEXT,
+          language TEXT
+        )
+        """,
+        """
+        CREATE TABLE moment (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          episodeTitle TEXT NOT NULL,
+          showTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startMilliseconds INTEGER NOT NULL,
+          endMilliseconds INTEGER NOT NULL,
+          quoteText TEXT NOT NULL,
+          translationText TEXT,
+          note TEXT,
+          source TEXT NOT NULL,
+          createdAt INTEGER NOT NULL,
+          updatedAt INTEGER NOT NULL,
+          deletedAt INTEGER,
+          localRevision INTEGER NOT NULL DEFAULT 1,
+          dirty INTEGER NOT NULL DEFAULT 1,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAt INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX moment_owner_enclosure_deleted_idx
+        ON moment (ownerScope, enclosureUrl, deletedAt)
+        """,
+        """
+        CREATE INDEX moment_owner_pending_idx
+        ON moment (ownerScope, dirty, syncRejected, id)
+        """,
+        """
+        CREATE TABLE syncState (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE listeningSession (
+          ownerScope TEXT NOT NULL,
+          id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          clearGeneration INTEGER NOT NULL DEFAULT 0,
+          deviceId TEXT NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          episodeKey TEXT NOT NULL,
+          rssFeedUrl TEXT,
+          showTitle TEXT NOT NULL,
+          episodeTitle TEXT NOT NULL,
+          artworkUrl TEXT,
+          startedAtMs INTEGER NOT NULL,
+          endedAtMs INTEGER NOT NULL,
+          timezoneOffsetMinutes INTEGER NOT NULL,
+          localDay TEXT NOT NULL,
+          localHour INTEGER NOT NULL,
+          audibleSeconds INTEGER NOT NULL,
+          playbackRate REAL NOT NULL,
+          startPositionSeconds INTEGER NOT NULL,
+          endPositionSeconds INTEGER NOT NULL,
+          episodeDurationSeconds INTEGER,
+          completed INTEGER NOT NULL DEFAULT 0,
+          createdAtMs INTEGER NOT NULL,
+          syncRejected INTEGER NOT NULL DEFAULT 0,
+          syncedAtMs INTEGER,
+          PRIMARY KEY (ownerScope, id)
+        )
+        """,
+        """
+        CREATE INDEX listeningSession_owner_state_day_idx
+        ON listeningSession (ownerScope, state, localDay)
+        """,
+        """
+        CREATE INDEX listeningSession_owner_pending_idx
+        ON listeningSession (ownerScope, state, syncedAtMs, syncRejected, id)
+        """,
+    ]
+
+    static let seedsAndRows: [String] = [
+        """
+        INSERT INTO playlist (id, title, position) VALUES (1, 'Default', 1)
+        """,
+        """
+        INSERT INTO player (id, currentPlaylistId) VALUES (1, NULL)
+        """,
+        """
+        INSERT INTO settings
+          (id, darkMode, speed, skipSilence, autoSleepTimer, maxCacheCount,
+           countryCode, targetLanguage, autoRefreshInterval, maxFeedEpisodes, maxHistoryEpisodes)
+        VALUES (1, 0, 1.0, 0, '0,0,0', 10, 'US', 'en', 300, 100, 100)
+        """,
+        """
+        INSERT INTO feedEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl)
+        VALUES (1, 'V8 Episode', 'V8 desc', 120000, 'https://v8.example/ep.mp3',
+                1700000000000, 'https://v8.example/img.jpg', 'V8 Show',
+                'https://v8.example/feed.xml')
+        """,
+        """
+        INSERT INTO subscription
+          (id, rssFeedUrl, title, description, imageUrl, link, categories, author, email, lastUpdated)
+        VALUES (1, 'https://v8.example/feed.xml', 'V8 Show', 'Feed desc',
+                'https://v8.example/img.jpg', 'https://v8.example', 'Tech',
+                'V8 Author', 'v8@example.test', 1700000000000)
+        """,
+        """
+        INSERT INTO playlistEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl, playlistId, position, playedDuration)
+        VALUES (1, 'Queue V8', 'Queue desc', 60000, 'https://v8.example/q.mp3',
+                1699999999000, 'https://v8.example/q.jpg', 'V8 Show',
+                'https://v8.example/feed.xml', 1, 1.5, 12000)
+        """,
+        """
+        INSERT INTO historyEpisode
+          (id, title, description, duration, enclosureUrl, pubDate, imageUrl,
+           channelTitle, rssFeedUrl, lastPlayedAt)
+        VALUES (1, 'V8 Episode', 'Hist desc', 120000, 'https://v8.example/ep.mp3',
+                1700000000000, 'https://v8.example/img.jpg', 'V8 Show',
+                'https://v8.example/feed.xml', 1700000001000)
+        """,
+        """
+        INSERT INTO subtitle
+          (id, enclosureUrl, status, subtitle, language, summary, engine,
+           granularity, payloadVersion, wordPayloadPath)
+        VALUES (1, 'https://v8.example/ep.mp3', 'succeeded',
+                '[{"start":0.0,"end":1.5,"text":"Hello V8"}]', 'en', NULL,
+                'cohere-transcribe-2.0', 'word', 2, 'words/v8.json.gz')
+        """,
+        """
+        INSERT INTO translation
+          (id, enclosureUrl, status, translation, language)
+        VALUES (1, 'https://v8.example/ep.mp3', 'succeeded',
+                '[{"start":0.0,"end":1.5,"text":"你好 V8"}]', 'zh')
+        """,
+        """
+        INSERT INTO moment
+          (ownerScope, id, enclosureUrl, rssFeedUrl, episodeTitle, showTitle, artworkUrl,
+           startMilliseconds, endMilliseconds, quoteText, translationText, note, source,
+           createdAt, updatedAt, deletedAt, localRevision, dirty, syncRejected, syncedAt)
+        VALUES
+          ('uid-v8', '11111111-1111-4111-8111-111111111111', 'https://v8.example/ep.mp3',
+           'https://v8.example/feed.xml', 'V8 Episode', 'V8 Show', 'https://v8.example/img.jpg',
+           1000, 2000, 'V8 quote', 'V8 translation', 'V8 note', 'player',
+           1700000002000, 1700000003000, NULL, 2, 1, 0, NULL)
+        """,
+        """
+        INSERT INTO syncState (key, value) VALUES ('v8_keep', 'me')
+        """,
+        """
+        INSERT INTO listeningSession
+          (ownerScope, id, state, clearGeneration, deviceId, enclosureUrl, episodeKey,
+           rssFeedUrl, showTitle, episodeTitle, artworkUrl, startedAtMs, endedAtMs,
+           timezoneOffsetMinutes, localDay, localHour, audibleSeconds, playbackRate,
+           startPositionSeconds, endPositionSeconds, episodeDurationSeconds, completed,
+           createdAtMs, syncRejected, syncedAtMs)
+        VALUES
+          ('uid-v8', '22222222-2222-4222-8222-222222222222', 'finalized', 1,
+           '33333333-3333-4333-8333-333333333333', 'https://v8.example/ep.mp3',
+           'episode-key-v8', 'https://v8.example/feed.xml', 'V8 Show', 'V8 Episode',
+           'https://v8.example/img.jpg', 1700000004000, 1700000094000,
+           480, '2023-11-14', 22, 90, 1.25, 5, 95, 120, 0, 1700000004000, 0, NULL)
+        """,
+    ]
+
+    static func create(at url: URL) throws {
+        let queue = try DatabaseQueue(path: url.path)
+        defer { try? queue.close() }
+        try queue.write { db in
+            for sql in ddl { try db.execute(sql: sql) }
+            for sql in seedsAndRows { try db.execute(sql: sql) }
+            try db.execute(sql: "PRAGMA user_version = 8")
         }
     }
 }

@@ -279,6 +279,7 @@ final class ChatInputBar: UIView {
     }
 
     private var isSending = false
+    private var isInteractionEnabled = true
 
     /// Current composer text.
     var text: String { textView.text }
@@ -309,6 +310,15 @@ final class ChatInputBar: UIView {
         refreshSendState()
     }
 
+    /// Hydration gate: no composing/sending until the episode thread has
+    /// finished loading (or when loading failed).
+    func setInteractionEnabled(_ enabled: Bool) {
+        isInteractionEnabled = enabled
+        textView.isUserInteractionEnabled = enabled
+        sendButton.isUserInteractionEnabled = enabled
+        refreshSendState()
+    }
+
     /// Dart Composer InputClearMode.always: the field clears whenever a
     /// send is submitted.
     func clearText() {
@@ -322,6 +332,7 @@ final class ChatInputBar: UIView {
     }
 
     private func submit() {
+        guard isInteractionEnabled else { return }
         if isSending {
             onStop?()
             return
@@ -337,7 +348,7 @@ final class ChatInputBar: UIView {
 
     private func refreshSendState() {
         let showStop = isSending
-        let isVisible = showStop || hasText || quote != nil
+        let isVisible = isInteractionEnabled && (showStop || hasText || quote != nil)
         let glyphName = showStop ? "stop.fill" : "arrow.up"
         sendButton.setImage(UIImage(systemName: glyphName), for: .normal)
         sendButton.accessibilityLabel = showStop ? "Stop generating" : "Send message"

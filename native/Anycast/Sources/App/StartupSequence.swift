@@ -196,7 +196,12 @@ final class StartupSequence {
                 auth: auth
             )
             momentsSync.onConfirmedAccountDeletion = { [weak listeningSync] uid in
-                try await listeningSync?.purgeForConfirmedAccountDeletion(uid: uid)
+                try await AccountDeletionLocalCleanup.purgeForConfirmedDeletion(
+                    uid: uid,
+                    database: database,
+                    listeningSync: listeningSync,
+                    chatThreads: .shared
+                )
             }
             self.listeningSync = listeningSync
             await listeningSync.start()

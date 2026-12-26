@@ -174,11 +174,9 @@ enum AccountDeletionFlow {
 
         if phase == .confirmedPurging || phase == .confirmedCleanup {
             do {
-                try await context.listeningSync?.purgeForConfirmedAccountDeletion(
-                    uid: capturedUID, generation: capturedGeneration
-                )
                 try await sync.confirmAndPurgeAccountDeletion(
-                    uid: capturedUID, generation: capturedGeneration
+                    uid: capturedUID,
+                    generation: capturedGeneration
                 )
             } catch {
                 return .cleanupFailure
@@ -205,11 +203,9 @@ enum AccountDeletionFlow {
             switch result {
             case .deleted:
                 do {
-                    try await context.listeningSync?.purgeForConfirmedAccountDeletion(
-                        uid: capturedUID, generation: capturedGeneration
-                    )
                     try await sync.confirmAndPurgeAccountDeletion(
-                        uid: capturedUID, generation: capturedGeneration
+                        uid: capturedUID,
+                        generation: capturedGeneration
                     )
                 } catch {
                     return .cleanupFailure
@@ -225,11 +221,9 @@ enum AccountDeletionFlow {
             case .error(let v2Error):
                 if v2Error.code == "ACCOUNT_DELETING" {
                     do {
-                        try await context.listeningSync?.purgeForConfirmedAccountDeletion(
-                            uid: capturedUID, generation: capturedGeneration
-                        )
                         try await sync.confirmAndPurgeAccountDeletion(
-                            uid: capturedUID, generation: capturedGeneration
+                            uid: capturedUID,
+                            generation: capturedGeneration
                         )
                     } catch {
                         return .cleanupFailure
@@ -272,16 +266,43 @@ enum AccountDeletionFlow {
     }
 
     private static func syncController(for context: UIContext) -> MomentsSyncController {
+        let controller: MomentsSyncController
         if let existing = context.momentsSync {
-            return existing
+            controller = existing
+        } else {
+            controller = MomentsSyncController(
+                database: context.database,
+                api: context.api,
+                auth: context.auth,
+                momentsDirectory: context.paths.momentsDirectoryURL,
+                importGate: context.momentsImportGate
+            )
         }
-        return MomentsSyncController(
-            database: context.database,
-            api: context.api,
-            auth: context.auth,
-            momentsDirectory: context.paths.momentsDirectoryURL,
-            importGate: context.momentsImportGate
-        )
+        installDefaultCleanupHookIfNeeded(on: controller, context: context)
+        return controller
+    }
+
+    /// Every deletion path persists `confirmed_purging` first and then invokes
+    /// this single hook once. Production controllers already have the hook
+    /// wired by StartupSequence; a fallback controller (or a test-supplied
+    /// controller without one) gets the same unified cleanup entry here so
+    /// listening and chat local stores are covered exactly once.
+    private static func installDefaultCleanupHookIfNeeded(
+        on controller: MomentsSyncController,
+        context: UIContext
+    ) {
+        guard controller.onConfirmedAccountDeletion == nil else { return }
+        let database = context.database
+        let chatThreads = context.chatThreads
+        let listeningSync = context.listeningSync
+        controller.onConfirmedAccountDeletion = { uid in
+            try await AccountDeletionLocalCleanup.purgeForConfirmedDeletion(
+                uid: uid,
+                database: database,
+                listeningSync: listeningSync,
+                chatThreads: chatThreads
+            )
+        }
     }
 
     private static func presentErrorSignal(

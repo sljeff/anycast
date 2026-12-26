@@ -264,6 +264,72 @@ struct ChatVisualSmokeTests {
         try await Task.sleep(for: .milliseconds(300))
     }
 
+    @Test("New chat is hidden and inert while history is loading or failed")
+    func newChatHiddenUntilHydrated() async throws {
+        guard let context = await Self.liveUIContext() else {
+            print("App environment not ready; skipping chat hydration UI test")
+            return
+        }
+
+        // Loading/idle: a repository-backed thread that has not hydrated yet.
+        let loadingConversation = ChatConversation(
+            transport: InstantReplyTransport(),
+            repository: context.database.chatRepository(),
+            enclosureURL: "demo://hydration-loading-\(UUID().uuidString)"
+        )
+        let loadingController = ChatViewController(
+            context: context,
+            episodeTitle: "Demo",
+            enclosureURL: "demo://hydration-loading",
+            conversation: loadingConversation
+        )
+        loadingController.loadViewIfNeeded()
+        let loadingNewChat = try #require(
+            Self.button(labeled: "New chat", in: loadingController.view)
+        )
+        #expect(loadingNewChat.isHidden, "New chat must not show before hydration")
+        #expect(!loadingNewChat.isUserInteractionEnabled)
+        loadingNewChat.sendActions(for: .touchUpInside)
+        #expect(loadingConversation.isClearingThread == false)
+        #expect(loadingConversation.messages.isEmpty)
+
+        // Failed hydration: also never treated as an empty disposable thread.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-ui-failed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let database = try await AppDatabase.openAt(
+            directory.appendingPathComponent("anycast.db"), localeIdentifier: "en_US"
+        )
+        defer {
+            try? database.queue.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try await database.queue.write { db in
+            try db.execute(sql: "DROP TABLE chatMessage")
+        }
+        let failedConversation = ChatConversation(
+            transport: InstantReplyTransport(),
+            repository: database.chatRepository(),
+            enclosureURL: "demo://hydration-failed"
+        )
+        #expect(await failedConversation.waitForHydration() == false)
+        let failedController = ChatViewController(
+            context: context,
+            episodeTitle: "Demo",
+            enclosureURL: "demo://hydration-failed",
+            conversation: failedConversation
+        )
+        failedController.loadViewIfNeeded()
+        let failedNewChat = try #require(
+            Self.button(labeled: "New chat", in: failedController.view)
+        )
+        #expect(failedNewChat.isHidden, "New chat must not show after hydration failure")
+        #expect(!failedNewChat.isUserInteractionEnabled)
+        failedNewChat.sendActions(for: .touchUpInside)
+        #expect(failedConversation.hydrationState == .failed)
+        #expect(failedConversation.isClearingThread == false)
+    }
+
     // MARK: - Helpers
 
     private static func firstDescendant<T: UIView>(of view: UIView, ofType type: T.Type) -> T? {

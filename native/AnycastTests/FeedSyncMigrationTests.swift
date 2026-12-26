@@ -3,7 +3,7 @@ import GRDB
 import Testing
 @testable import AnycastKit
 
-/// Schema v9: Inbox episode GUIDs plus per-feed sync cursors. Fresh installs
+/// Schema v9 additions to the latest schema: Inbox episode GUIDs plus per-feed sync cursors. Fresh installs
 /// and every supported historical schema (frozen v3/v4 fixtures and
 /// hard-coded v5/v6/v7/v8 shapes) must land on the exact same schema without
 /// touching existing rows.
@@ -12,7 +12,7 @@ struct FeedSyncMigrationTests {
 
     // MARK: - Fresh install
 
-    @Test("Fresh install is schema v9 with feedEpisode.guid and feedSyncState")
+    @Test("Fresh install is the latest schema with feedEpisode.guid and feedSyncState")
     func freshInstallIsSchema9() async throws {
         let (database, directory) = try await makeFresh()
         defer { SandboxCleanup.remove(directory, closing: [database.queue]) }
@@ -20,8 +20,8 @@ struct FeedSyncMigrationTests {
         let version = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
-        #expect(version == 9)
-        #expect(Schema.version == 9)
+        #expect(version == 10)
+        #expect(Schema.version == 10)
 
         let shape = try await database.queue.read { db -> (Bool, [String], [String], [String]) in
             let feedColumns = try String.fetchAll(
@@ -53,7 +53,7 @@ struct FeedSyncMigrationTests {
 
     // MARK: - Frozen fixtures
 
-    @Test("Frozen db_v3 and db_light fixtures upgrade to v9 with exact schema parity")
+    @Test("Frozen db_v3 and db_light fixtures upgrade to the latest schema with exact parity")
     func frozenFixturesUpgradeToV9() async throws {
         let (fresh, freshDirectory) = try await makeFresh()
         defer { SandboxCleanup.remove(freshDirectory, closing: [fresh.queue]) }
@@ -69,7 +69,7 @@ struct FeedSyncMigrationTests {
             let version = try await database.queue.read { db in
                 try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             }
-            #expect(version == 9, "\(bucket): upgraded to v9")
+            #expect(version == 10, "\(bucket): upgraded to v10")
             #expect(try await schemaSnapshot(database) == freshSnapshot, "\(bucket): schema parity")
 
             let guidState = try await database.queue.read { db -> (Bool, Int) in
@@ -94,7 +94,7 @@ struct FeedSyncMigrationTests {
 
     // MARK: - Hard-coded historical v5...v8
 
-    @Test("Hard-coded v5, v6, v7 and v8 databases upgrade to v9 with parity and rows preserved")
+    @Test("Hard-coded v5, v6, v7 and v8 databases upgrade to the latest schema with parity and rows preserved")
     func historicalV5ThroughV8Upgrade() async throws {
         let (fresh, freshDirectory) = try await makeFresh()
         defer { SandboxCleanup.remove(freshDirectory, closing: [fresh.queue]) }
@@ -113,7 +113,7 @@ struct FeedSyncMigrationTests {
             let migratedVersion = try await database.queue.read { db in
                 try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             }
-            #expect(migratedVersion == 9, "v\(version): upgraded to v9")
+            #expect(migratedVersion == 10, "v\(version): upgraded to v10")
             #expect(try await schemaSnapshot(database) == freshSnapshot, "v\(version): schema parity")
 
             let after = try await HistoricalSchema.snapshot(database: database, version: version)
@@ -144,7 +144,7 @@ struct FeedSyncMigrationTests {
             let reopenedVersion = try await reopened.queue.read { db in
                 try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             }
-            #expect(reopenedVersion == 9, "v\(version): reopen stays v9")
+            #expect(reopenedVersion == 10, "v\(version): reopen stays v10")
             let state = try await reopened.feedSyncStateRepository()
                 .get(rssFeedURL: "https://old.example/feed.xml")
             #expect(state?.feedId == "feed-old")
@@ -226,7 +226,7 @@ struct FeedSyncMigrationTests {
         let version = try await second.queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
-        #expect(version == 9)
+        #expect(version == 10)
         #expect(try await second.feedRepository().listAll() == firstRows)
         let state = try await second.feedSyncStateRepository()
             .get(rssFeedURL: "https://old.example/feed.xml")

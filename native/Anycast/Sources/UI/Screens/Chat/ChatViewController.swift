@@ -88,7 +88,10 @@ final class ChatViewController: UIViewController {
         if let conversation {
             self.conversation = conversation
         } else if !url.isEmpty {
-            self.conversation = ChatThreadStore.shared.conversation(for: url) {
+            self.conversation = context.chatThreads.conversation(
+                for: url,
+                repository: context.database.chatRepository()
+            ) {
                 APIClientChatTransport(api: context.api)
             }
         } else {
@@ -125,10 +128,15 @@ final class ChatViewController: UIViewController {
         conversation.onError = { [weak self] presentation in
             self?.presentError(presentation)
         }
-        refreshBottomChrome(animated: false)
-        if !conversation.messages.isEmpty {
-            reloadWithoutAnimation()
+        conversation.onHydrationChanged = { [weak self] state in
+            self?.applyHydrationState(state)
         }
+        conversation.onPersistenceError = { [weak self] _ in
+            self?.refreshBottomChrome(animated: false)
+        }
+        applyHydrationState(conversation.hydrationState)
+        refreshBottomChrome(animated: false)
+        reloadWithoutAnimation()
         if let quote {
             inputBar.setQuote(quote)
         }
@@ -402,16 +410,39 @@ final class ChatViewController: UIViewController {
     /// Empty thread: example questions, no "New chat" button, bare episode
     /// title. Otherwise the button appears and the subtitle leads with the
     /// question count.
+    private func applyHydrationState(_ state: ChatConversation.HydrationState) {
+        inputBar.setInteractionEnabled(conversation.canInteract)
+        if state == .loaded {
+            reloadWithoutAnimation()
+        } else {
+            refreshBottomChrome(animated: false)
+        }
+        if state == .failed {
+            refreshBottomChrome(animated: false)
+            if view.window != nil {
+                showToast("Couldn't load chat history.")
+            }
+        }
+    }
+
     private func refreshBottomChrome(animated: Bool) {
-        let isEmpty = conversation.messages.isEmpty
+        let hasLoaded = conversation.hydrationState == .loaded
+        let isEmpty = conversation.messages.isEmpty && hasLoaded
+        let showNewChat = hasLoaded
+            && !conversation.messages.isEmpty
+            && !conversation.isAccountDeletionBlocked
         let questions = conversation.messages.filter { $0.author == .human }.count
         let count = "\(questions) \(questions == 1 ? "question" : "questions")"
-        titleLabel.text = isEmpty ? titleText : [count, titleText].filter { !$0.isEmpty }.joined(separator: " · ")
+        titleLabel.text = (isEmpty || !hasLoaded)
+            ? titleText
+            : [count, titleText].filter { !$0.isEmpty }.joined(separator: " · ")
         let apply = {
             self.emptyState.isHidden = !isEmpty
-            self.newChatButton.isHidden = isEmpty
-            self.newChatButton.alpha = isEmpty ? 0 : 1
+            self.newChatButton.isHidden = !showNewChat
+            self.newChatButton.alpha = showNewChat ? 1 : 0
+            self.newChatButton.isUserInteractionEnabled = showNewChat
             self.inputBar.placeholder = isEmpty ? "Ask about this episode" : "Ask a follow-up"
+            self.inputBar.setInteractionEnabled(self.conversation.canInteract)
         }
         guard animated, view.window != nil else {
             apply()
@@ -443,6 +474,11 @@ final class ChatViewController: UIViewController {
     }
 
     private func startNewChat() {
+        guard conversation.hydrationState == .loaded,
+              !conversation.messages.isEmpty,
+              !conversation.isAccountDeletionBlocked,
+              !conversation.isClearingThread
+        else { return }
         view.endEditing(true)
         conversation.clear()
     }
@@ -470,19 +506,32 @@ final class ChatViewController: UIViewController {
     private func send(_ text: String) {
         // Dart force-unwrapped the enclosure URL (chat.dart:64); a missing
         // episode simply cannot chat — no crash (K4 family).
-        guard let enclosureURL = resolvedEnclosureURL else { return }
+        guard let enclosureURL = resolvedEnclosureURL,
+              conversation.canInteract
+        else { return }
         let conversation = self.conversation
         Task { await conversation.send(text, enclosureURL: enclosureURL) }
     }
 
     private func resend(_ messageID: UUID) {
-        guard let enclosureURL = resolvedEnclosureURL else { return }
+        guard let enclosureURL = resolvedEnclosureURL,
+              conversation.canInteract
+        else { return }
         let conversation = self.conversation
         Task { await conversation.resend(messageID: messageID, enclosureURL: enclosureURL) }
     }
 
+    private func retryInterrupted(_ messageID: UUID) {
+        guard let enclosureURL = resolvedEnclosureURL,
+              conversation.canInteract
+        else { return }
+        let conversation = self.conversation
+        Task { await conversation.retryInterrupted(messageID: messageID, enclosureURL: enclosureURL) }
+    }
+
     /// Sends the example question for `prompt` (one of `ChatExamplePrompts`).
     func sendExampleQuestion(_ prompt: String) {
+        guard conversation.canInteract else { return }
         view.endEditing(true)
         send(ChatExamplePrompts.question(for: prompt, currentLine: currentLineProvider?()))
     }
@@ -644,6 +693,7 @@ extension ChatViewController: UICollectionViewDataSource {
             let message = conversation.messages[indexPath.item]
             cell.customView.configure(with: message)
             cell.customView.onResend = { [weak self] in self?.resend(message.id) }
+            cell.customView.onRetry = { [weak self] in self?.retryInterrupted(message.id) }
             cell.customView.onJump = { [weak self] milliseconds in self?.jump(to: milliseconds) }
             cell.delegate = cell.customView
         }

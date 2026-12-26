@@ -106,7 +106,7 @@ struct HistoryMigrationTests {
         }
     }
 
-    @Test("Independent v5/v6 and populated v7 listening fixtures upgrade to v9 keeping history rows")
+    @Test("Independent v5/v6 and populated v7 listening fixtures upgrade to the latest schema keeping history rows")
     func listeningFixturesHistorySurvive() async throws {
         for (bucket, expectedURL, expectedLastPlayed) in [
             ("listening/v5_rc45", "https://listening.example.test/v5-episode.mp3", Int64(1_710_000_005_600)),
@@ -266,11 +266,78 @@ struct HistoryMigrationTests {
     private func writeVersion4Database(at url: URL) throws {
         let queue = try DatabaseQueue(path: url.path)
         try queue.write { db in
-            for sql in Schema.tableCreators
-            where !sql.contains("historyEpisode")
-                && !sql.contains("CREATE TABLE IF NOT EXISTS subtitle (")
-                && !sql.contains("CREATE TABLE IF NOT EXISTS feedEpisode (")
-                && !sql.contains("CREATE TABLE feedSyncState") {
+            // Hard-coded released v4 DDL (independent of the current
+            // Schema.tableCreators; v7+/v10 tables are created by upgrades).
+            for sql in [
+                """
+                CREATE TABLE playlistEpisode (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  description TEXT,
+                  duration INTEGER,
+                  enclosureUrl TEXT UNIQUE,
+                  pubDate INTEGER,
+                  imageUrl TEXT,
+                  channelTitle TEXT,
+                  rssFeedUrl TEXT,
+                  playlistId INTEGER,
+                  position REAL,
+                  playedDuration INTEGER
+                )
+                """,
+                """
+                CREATE TABLE subscription (
+                  id INTEGER PRIMARY KEY,
+                  rssFeedUrl TEXT UNIQUE,
+                  title TEXT UNIQUE,
+                  description TEXT,
+                  imageUrl TEXT,
+                  link TEXT,
+                  categories TEXT,
+                  author TEXT,
+                  email TEXT,
+                  lastUpdated INTEGER
+                )
+                """,
+                """
+                CREATE TABLE playlist (
+                  id INTEGER PRIMARY KEY,
+                  title TEXT,
+                  position INTEGER
+                )
+                """,
+                """
+                CREATE TABLE player (
+                  id INTEGER PRIMARY KEY,
+                  currentPlaylistId INTEGER
+                )
+                """,
+                """
+                CREATE TABLE settings (
+                  id INTEGER PRIMARY KEY,
+                  darkMode INTEGER,
+                  speed REAL,
+                  skipSilence INTEGER,
+                  autoSleepTimer TEXT,
+                  maxCacheCount INTEGER,
+                  countryCode TEXT,
+                  targetLanguage TEXT,
+                  autoRefreshInterval INTEGER,
+                  maxFeedEpisodes INTEGER,
+                  maxHistoryEpisodes INTEGER,
+                  continuousPlaying INTEGER DEFAULT 1
+                )
+                """,
+                """
+                CREATE TABLE translation (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  enclosureUrl TEXT UNIQUE,
+                  status TEXT,
+                  translation TEXT,
+                  language TEXT
+                )
+                """,
+            ] {
                 try db.execute(sql: sql)
             }
             try db.execute(sql: """
