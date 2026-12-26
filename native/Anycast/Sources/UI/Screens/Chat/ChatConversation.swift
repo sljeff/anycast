@@ -396,9 +396,11 @@ final class ChatConversation {
     private var writeTail: Task<Void, Never>?
     private var writeRevision = 0
 
-    /// Coalesces streaming delta persistence: at most one scheduled flush reads
-    /// the newest in-memory text; terminal writes are queued behind it.
-    private var streamingFlushScheduled = false
+    /// Per-assistant-message coalescing state: at most one scheduled flush per
+    /// streaming message. A flush clears only its own id before writing the
+    /// newest in-memory text for that message; terminal/clear invalidation
+    /// removes the id as well.
+    private var streamingFlushesPending = Set<UUID>()
     private var hydrationTask: Task<Void, Never>?
 
     private(set) var persistenceError: Error?
@@ -427,6 +429,9 @@ final class ChatConversation {
     /// tests can interleave account-deletion purge deterministically.
     var hydrationRecoveryPauseBeforeEnqueueForTesting: (@MainActor () async -> Void)?
     var hydrationRecoveryPauseBeforeApplyForTesting: (@MainActor () async -> Void)?
+    /// Invoked by the ordered writer before each operation so tests can hold
+    /// the queue and interleave streaming deltas with pending flushes.
+    var writePauseBeforeOperationForTesting: (@MainActor () async -> Void)?
 
     /// K8 error surface: fires only when the placeholder has been removed;
     /// never carries message content.
@@ -658,6 +663,10 @@ final class ChatConversation {
         writeTail = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, self.generation == expectedGeneration else { return }
+            if let pause = self.writePauseBeforeOperationForTesting {
+                await pause()
+                guard self.generation == expectedGeneration else { return }
+            }
             do {
                 try await operation()
             } catch {
@@ -711,11 +720,11 @@ final class ChatConversation {
     }
 
     private func scheduleStreamingFlush(id: UUID, expectedGeneration: Int) {
-        guard repository != nil, !streamingFlushScheduled else { return }
-        streamingFlushScheduled = true
+        guard repository != nil, !streamingFlushesPending.contains(id) else { return }
+        streamingFlushesPending.insert(id)
         enqueueWrite(generation: expectedGeneration) { [weak self] in
             guard let self else { return }
-            self.streamingFlushScheduled = false
+            self.streamingFlushesPending.remove(id)
             guard self.generation == expectedGeneration,
                   let message = self.messages.first(where: { $0.id == id }),
                   let row = self.row(for: message)
@@ -828,6 +837,7 @@ final class ChatConversation {
                 // User stopped before first token arrived: remove empty placeholder.
                 messages.remove(at: index)
                 positions.removeValue(forKey: placeholderID)
+                streamingFlushesPending.remove(placeholderID)
                 currentAiMessageID = nil
                 onMessagesChanged?(.removed(index: index))
                 enqueueWrite(generation: generationAtSend) { [weak self] in
@@ -841,6 +851,7 @@ final class ChatConversation {
             if reply.isEmpty && finish != .stop {
                 messages.remove(at: index)
                 positions.removeValue(forKey: placeholderID)
+                streamingFlushesPending.remove(placeholderID)
                 currentAiMessageID = nil
                 onMessagesChanged?(.removed(index: index))
                 var updatedHuman: ChatMessage?
@@ -872,6 +883,7 @@ final class ChatConversation {
             messages[index].finish = machineFinish
             messages[index].finishReason = finishReason
             messages[index].streamState = finalState
+            streamingFlushesPending.remove(placeholderID)
             currentAiMessageID = nil
             onMessagesChanged?(.replaced(index: index))
             if let finalRow = row(for: messages[index]) {
@@ -885,6 +897,7 @@ final class ChatConversation {
             else { return }
             messages.remove(at: index)
             positions.removeValue(forKey: placeholderID)
+            streamingFlushesPending.remove(placeholderID)
             currentAiMessageID = nil
             onMessagesChanged?(.removed(index: index))
             // The question stays visible, marked failed, so it can be resent.
@@ -908,6 +921,9 @@ final class ChatConversation {
     /// Cancels an active SSE stream. Any tokens already received stay on screen
     /// marked "Stopped".
     func stopStreaming() {
+        if let id = currentAiMessageID {
+            streamingFlushesPending.remove(id)
+        }
         activeStreamTask?.cancel()
     }
 
@@ -926,6 +942,7 @@ final class ChatConversation {
         let text = messages[index].text
         messages.remove(at: index)
         positions.removeValue(forKey: messageID)
+        streamingFlushesPending.remove(messageID)
         onMessagesChanged?(.removed(index: index))
         await performSend(
             text,
@@ -957,9 +974,11 @@ final class ChatConversation {
         ]
         messages.remove(at: assistantIndex)
         positions.removeValue(forKey: messageID)
+        streamingFlushesPending.remove(messageID)
         onMessagesChanged?(.removed(index: assistantIndex))
         messages.remove(at: humanIndex)
         positions.removeValue(forKey: humanID)
+        streamingFlushesPending.remove(humanID)
         onMessagesChanged?(.removed(index: humanIndex))
         // Keep stable removals even if a prior placeholder row somehow exists.
         deletingIDs = Array(Set(deletingIDs)).sorted()
@@ -983,7 +1002,7 @@ final class ChatConversation {
         activeStreamTask = nil
         currentAiMessageID = nil
         isLoading = false
-        streamingFlushScheduled = false
+        streamingFlushesPending.removeAll()
         persistenceError = nil
         clearFailure = nil
         let snapshotMessages = messages
@@ -1041,7 +1060,7 @@ final class ChatConversation {
         activeStreamTask = nil
         currentAiMessageID = nil
         isLoading = false
-        streamingFlushScheduled = false
+        streamingFlushesPending.removeAll()
         isClearingThread = false
     }
 
@@ -1052,7 +1071,7 @@ final class ChatConversation {
         activeStreamTask = nil
         currentAiMessageID = nil
         isLoading = false
-        streamingFlushScheduled = false
+        streamingFlushesPending.removeAll()
     }
 
     /// Clears in-memory state after the shared table deletion commits.
@@ -1060,6 +1079,7 @@ final class ChatConversation {
         let hadMessages = !messages.isEmpty
         messages.removeAll()
         positions.removeAll()
+        streamingFlushesPending.removeAll()
         clearFailure = nil
         persistenceError = nil
         isClearingThread = false

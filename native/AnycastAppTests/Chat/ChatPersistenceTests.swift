@@ -215,6 +215,72 @@ struct ChatPersistenceTests {
         #expect(relaunchedTransport.requests.isEmpty, "hydration never auto-sends a request")
     }
 
+    @Test("two delayed streaming flushes do not coalesce across turns and partial text survives reopen")
+    func delayedStreamingFlushesStayPerMessageAndSurviveReopen() async throws {
+        let (database, directory, repository) = try await makeDatabase()
+        defer { cleanup(database, directory) }
+        let url = "https://chat.example/ep-two-turn-flush.mp3"
+        let transport = ScriptedChatTransport()
+        let conversation = ChatConversation(
+            transport: transport, repository: repository, enclosureURL: url
+        )
+        #expect(await conversation.waitForHydration())
+
+        let writerPaused = AsyncGate()
+        let releaseWriter = AsyncGate()
+        var pausedFirstWrite = false
+        conversation.writePauseBeforeOperationForTesting = {
+            if !pausedFirstWrite {
+                pausedFirstWrite = true
+                writerPaused.open()
+                await releaseWriter.wait()
+            }
+        }
+
+        // Turn A: hold the first writer before it applies, queue an A delta
+        // flush, then finalize A while that flush is still waiting in the queue.
+        let sendA = Task { await conversation.send("question A", enclosureURL: url) }
+        await transport.waitUntilParked()
+        await writerPaused.wait()
+        transport.emitDelta("A partial")
+        #expect(conversation.messages[1].text == "A partial")
+        transport.resolve(.reply("A final", finish: .stop, finishReason: "stop", rawFinish: "stop"))
+        _ = await sendA.result
+        #expect(conversation.messages[1].text == "A final")
+        #expect(try await repository.count(enclosureURL: url) == 0)
+
+        // Turn B starts while A's queued flush is still blocked behind the
+        // paused initial write. B's first delta arrives before A's flush runs.
+        let sendB = Task { await conversation.send("question B", enclosureURL: url) }
+        await transport.waitUntilParked()
+        transport.emitDelta("B partial")
+        #expect(conversation.messages[3].text == "B partial")
+        #expect(conversation.messages[3].streamState == .streaming)
+        #expect(try await repository.count(enclosureURL: url) == 0)
+
+        // Release the queue: B has no further tokens, so only its per-message
+        // scheduled flush can persist the visible partial text.
+        releaseWriter.open()
+        await conversation.waitForPersistence()
+        let stored = try await repository.loadMessages(enclosureURL: url)
+        #expect(stored.map(\.text) == ["question A", "A final", "question B", "B partial"])
+        #expect(stored[3].finish == nil && stored[3].finishReason == nil)
+
+        let reopened = ChatConversation(
+            transport: ScriptedChatTransport(), repository: repository, enclosureURL: url
+        )
+        #expect(await reopened.waitForHydration())
+        #expect(reopened.messages.map(\.text) == ["question A", "A final", "question B", "B partial"])
+        #expect(reopened.messages[3].streamState == .interrupted)
+        #expect(reopened.messages[3].finish == "error")
+        #expect(reopened.messages[3].finishReason == "interrupted")
+
+        // Let the still-streaming original request settle cleanly.
+        transport.resolve(.reply("B partial", finish: .stop, finishReason: "stop", rawFinish: "stop"))
+        _ = await sendB.result
+        await conversation.waitForPersistence()
+    }
+
     @Test("machine finish and finishReason survive relaunch for non-stop replies")
     func preservesNonStopFinishAndReasonAcrossRelaunch() async throws {
         let (database, directory, repository) = try await makeDatabase()
