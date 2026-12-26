@@ -185,9 +185,8 @@ extension LyricGapMarkerTests {
         let descriptor = V2AudioAlignmentDescriptor(version: 1, algorithm: sidecar.algorithm, transcriptRevision: revision,
             sha256: SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined(), byteLength: body.count)
         let engine = Engine()
-        let memoryURL = try #require(URL(string: "file::memory:"))
-        #expect(memoryURL.path == ":memory:")
-        let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+        let database = try await AppDatabase.openInMemory(localeIdentifier: "en_US")
+        #expect(database.queue.path == ":memory:")
         let paths = ApplicationPaths(documents: directory, applicationSupport: directory,
                                      temporary: directory, caches: directory)
         let settings = AppSettings.defaults(localeIdentifier: "en_US")

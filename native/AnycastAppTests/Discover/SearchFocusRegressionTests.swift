@@ -16,9 +16,8 @@ struct SearchFocusRegressionTests {
     }
 
     private static func makeFixture() async throws -> Fixture {
-        let memoryURL = try #require(URL(string: "file::memory:"))
-        #expect(memoryURL.path == ":memory:")
-        let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+        let database = try await AppDatabase.openInMemory(localeIdentifier: "en_US")
+        #expect(database.queue.path == ":memory:")
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("search-focus-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

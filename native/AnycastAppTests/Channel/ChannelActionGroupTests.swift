@@ -224,9 +224,8 @@ struct ChannelActionGroupTests {
 @MainActor
 enum ShowListTestContext {
     static func make() async throws -> (UIContext, URL) {
-        // SQLite's literal memory path; fileURLWithPath would absolutize it.
-        let memoryURL = try #require(URL(string: "file::memory:"))
-        let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+        let database = try await AppDatabase.openInMemory(localeIdentifier: "en_US")
+        #expect(database.queue.path == ":memory:")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let paths = ApplicationPaths(documents: directory, applicationSupport: directory,

@@ -272,9 +272,8 @@ struct InboxActionGroupTests {
         }
 
         static func make(count: Int, variedText: Bool = false, chrome: Bool = false) async throws -> Host {
-            let memoryURL = try #require(URL(string: "file::memory:"))
-            #expect(memoryURL.path == ":memory:")
-            let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+            let database = try await AppDatabase.openInMemory(localeIdentifier: "en_US")
+            #expect(database.queue.path == ":memory:")
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let paths = ApplicationPaths(documents: directory, applicationSupport: directory,

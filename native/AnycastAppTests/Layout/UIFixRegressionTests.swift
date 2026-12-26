@@ -962,9 +962,8 @@ struct UIFixRegressionTests {
         // Deterministic, isolated fixture: in-memory SQLite + temporary
         // directory + its own window. Never reads or writes the live app
         // container, and always has two visible cards for the neighbor probe.
-        let memoryURL = try #require(URL(string: "file::memory:"))
-        #expect(memoryURL.path == ":memory:")
-        let database = try await AppDatabase.openAt(memoryURL, localeIdentifier: "en_US")
+        let database = try await AppDatabase.openInMemory(localeIdentifier: "en_US")
+        #expect(database.queue.path == ":memory:")
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("uifix-inbox-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
