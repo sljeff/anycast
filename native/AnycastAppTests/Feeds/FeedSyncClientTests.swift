@@ -769,12 +769,10 @@ struct FeedSyncClientTests {
         #expect(WireProtocol.rssRecords().isEmpty)
     }
 
-    @Test("Auth switch, cancellation and page timeouts stop paging without full direct fallback")
-    func pagingStopsOnAuthCancelAndTimeout() async throws {
+    @Test("Auth switch before page 2 stops paging without full direct fallback")
+    func authSwitchBeforePage2StopsPaging() async throws {
         let a = "https://a.example/feed.xml"
         let b = "https://b.example/feed.xml"
-
-        // Auth switch before page 2.
         let authContext = try await makeContext(
             subscriptions: [
                 SubscriptionRow(rssFeedUrl: a, title: "A"),
@@ -789,17 +787,24 @@ struct FeedSyncClientTests {
             }
         )
         defer { cleanup(authContext) }
+        let observedPages = Locked<[Int]>([])
         authContext.client.beforePageRequestHookForTesting = { pageIndex, _ in
+            observedPages.update { $0 + [pageIndex] }
             if pageIndex == 1 { authContext.auth.setCurrentUID("uid-b") }
         }
         let authOutcome = await authContext.client.performSync()
+        #expect(observedPages.get() == [0, 1])
         #expect(WireProtocol.apiRecords().count == 1)
         #expect(try await cursor(authContext, a) == "cursor-a1")
         #expect(try await cursor(authContext, b) == "cursor-old")
         #expect(WireProtocol.rssRecords().isEmpty)
         _ = authOutcome
+    }
 
-        // Task cancellation before page 2.
+    @Test("Task cancellation before page 2 stops paging without cancelling the test task")
+    func taskCancellationBeforePage2StopsPaging() async throws {
+        let a = "https://a.example/feed.xml"
+        let b = "https://b.example/feed.xml"
         let cancelContext = try await makeContext(
             subscriptions: [
                 SubscriptionRow(rssFeedUrl: a, title: "A"),
@@ -814,19 +819,33 @@ struct FeedSyncClientTests {
             }
         )
         defer { cleanup(cancelContext) }
+        let observedPages = Locked<[Int]>([])
+        let cancelIssued = Locked(false)
         cancelContext.client.beforePageRequestHookForTesting = { pageIndex, _ in
+            observedPages.update { $0 + [pageIndex] }
             if pageIndex == 1 {
+                cancelIssued.set(true)
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
-        let cancelOutcome = await cancelContext.client.performSync()
+        // Cancellation runs in an isolated child task, never in the Swift
+        // Testing task itself (which would mark the test cancelled/skipped).
+        let cancelTask = Task { @MainActor in
+            await cancelContext.client.performSync()
+        }
+        _ = await cancelTask.result
+        #expect(!Task.isCancelled, "the outer test task must not be cancelled")
+        #expect(cancelIssued.get())
+        #expect(observedPages.get() == [0, 1], "the pageIndex == 1 hook must run")
         #expect(WireProtocol.apiRecords().count == 1)
         #expect(try await cursor(cancelContext, a) == "cursor-a1")
         #expect(try await cursor(cancelContext, b) == "cursor-old")
         #expect(WireProtocol.rssRecords().isEmpty)
-        _ = cancelOutcome
+    }
 
-        // Second page timeout: page 1 cursor is kept; no full direct fetch; no breaker.
+    @Test("Second page timeout stops paging with the page 1 cursor and no direct fallback")
+    func secondPageTimeoutStopsPaging() async throws {
+        let a = "https://a.example/feed.xml"
         let timeoutCalls = Locked(0)
         let timeoutContext = try await makeContext(
             subscriptions: [SubscriptionRow(rssFeedUrl: a, title: "A")],
@@ -844,6 +863,7 @@ struct FeedSyncClientTests {
         )
         defer { cleanup(timeoutContext) }
         let timeoutOutcome = await timeoutContext.client.performSync()
+        #expect(timeoutCalls.get() == 2)
         #expect(timeoutOutcome.responseReceived)
         #expect(!timeoutOutcome.usedDirectFetch)
         #expect(WireProtocol.apiRecords().count == 2)

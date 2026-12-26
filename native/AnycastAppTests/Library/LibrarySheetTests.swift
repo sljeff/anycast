@@ -151,6 +151,21 @@ struct LibrarySheetTests {
         }
     }
 
+    /// Self-sizing list rows can grow `contentSize` as they are realised; keep
+    /// scrolling until the offset reaches the settled end.
+    private static func scrollToBottom(_ grid: UICollectionView) async throws {
+        for _ in 0..<6 {
+            grid.layoutIfNeeded()
+            let maxOffsetY = max(
+                -grid.adjustedContentInset.top,
+                grid.contentSize.height - grid.bounds.height + grid.adjustedContentInset.bottom
+            )
+            if abs(grid.contentOffset.y - maxOffsetY) < 0.5 { return }
+            grid.setContentOffset(CGPoint(x: grid.contentOffset.x, y: maxOffsetY), animated: false)
+            try await Task.sleep(for: .milliseconds(120))
+        }
+    }
+
     // MARK: - Library
 
     @Test("Library: Shows, Moments and Recently played in order, on the 16 + 16 edge")
@@ -168,9 +183,9 @@ struct LibrarySheetTests {
         Self.capture(fixture.window, name: "library-sheet")
 
         let grid = try #require(Self.collectionView(in: sheet))
-        // Scroll to the end so every row is realised, then look again.
-        grid.setContentOffset(CGPoint(x: 0, y: grid.contentSize.height - grid.bounds.height + grid.contentInset.bottom), animated: false)
-        try await Task.sleep(for: .milliseconds(500))
+        // Scroll to the end so every row is realised, including the trailing
+        // "All history" link once the self-sizing list settles on iOS 18.
+        try await Self.scrollToBottom(grid)
         sheet.view.layoutIfNeeded()
         Self.capture(fixture.window, name: "library-sheet-end")
         let texts = Self.texts(in: sheet.view)

@@ -66,12 +66,27 @@ public final class AppDatabase: Sendable {
 
     // MARK: - Open / validate / migrate
 
+    /// Opens an isolated in-memory database with the latest schema and default
+    /// rows. Tests use this instead of relying on how Foundation parses the
+    /// `file::memory:` URL path, which differs across iOS releases.
+    @concurrent
+    public static func openInMemory(localeIdentifier: String? = nil) async throws -> AppDatabase {
+        let locale = localeIdentifier ?? defaultLocaleIdentifier()
+        let queue = try DatabaseQueue()
+        try await prepare(queue: queue, localeIdentifier: locale)
+        return AppDatabase(queue: queue)
+    }
+
     private static func performOpen(url: URL, localeIdentifier: String) async throws -> DatabaseQueue {
         // DatabaseQueue opens with create flags; an absent path yields an
         // empty database (user_version 0, no tables) which the fresh-create
         // branch below handles — mirroring sqflite's onCreate.
         let queue = try DatabaseQueue(path: url.path)
+        try await prepare(queue: queue, localeIdentifier: localeIdentifier)
+        return queue
+    }
 
+    private static func prepare(queue: DatabaseQueue, localeIdentifier: String) async throws {
         let version = try await queue.read { db in
             try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
         }
@@ -123,8 +138,6 @@ public final class AppDatabase: Sendable {
             try insertDefaultRows(in: db, localeIdentifier: localeIdentifier)
             try recoverListeningDrafts(in: db)
         }
-
-        return queue
     }
 
     /// Resolve the fresh-install locale: language from the first preferred
