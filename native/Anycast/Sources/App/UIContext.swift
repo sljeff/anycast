@@ -84,6 +84,9 @@ final class UIContext {
     let listeningSync: ListeningSyncController?
     /// Shared Inbox feed-sync client.
     let feedSync: FeedSyncClient
+    /// Per-episode Ask AI thread store (shared by default so sheet lifetime
+    /// never owns chat persistence).
+    let chatThreads: ChatThreadStore
 
     // Navigation.
     let tabs: TabNavigation
@@ -110,7 +113,8 @@ final class UIContext {
         momentsSync: MomentsSyncController? = nil,
         momentsImportGate: MomentsImportGate? = nil,
         listeningSync: ListeningSyncController? = nil,
-        feedSync: FeedSyncClient? = nil
+        feedSync: FeedSyncClient? = nil,
+        chatThreads: ChatThreadStore? = nil
     ) {
         self.database = database
         let repository = database.momentRepository()
@@ -148,6 +152,7 @@ final class UIContext {
             auth: auth,
             fetcher: RSSFetcher(client: HTTPClient(), userAgent: AppConfiguration.rssUserAgent)
         )
+        self.chatThreads = chatThreads ?? .shared
         self.palette = PaletteService.shared
         self.tabs = TabNavigation()
         self.loginPrompt = LoginPromptCoordinator()

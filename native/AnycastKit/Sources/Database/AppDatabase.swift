@@ -279,6 +279,7 @@ public final class AppDatabase: Sendable {
     public func listeningSessionRepository() -> ListeningSessionRepository {
         ListeningSessionRepository(database: self)
     }
+    public func chatRepository() -> ChatRepository { ChatRepository(database: self) }
 }
 
 // MARK: - Errors

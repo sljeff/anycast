@@ -25,6 +25,8 @@ final class ChatBubbleView: UIView {
 
     /// Called when the failed-message button is tapped.
     var onResend: (() -> Void)?
+    /// Called when Retry is tapped under an interrupted assistant reply.
+    var onRetry: (() -> Void)?
     /// Called with the cited moment (milliseconds) when an inline timestamp is tapped.
     var onJump: ((Int) -> Void)?
 
@@ -39,6 +41,7 @@ final class ChatBubbleView: UIView {
     /// The listener's bubble is capped; the assistant's flush text spans the
     /// full content width.
     private var isHuman = true
+    private var isAssistantInterrupted = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -81,7 +84,17 @@ final class ChatBubbleView: UIView {
         resendButton.configuration = buttonConfig
         resendButton.titleLabel?.adjustsFontForContentSizeCategory = true
         resendButton.isHidden = true
-        resendButton.addAction(UIAction { [weak self] _ in self?.onResend?() }, for: .touchUpInside)
+        resendButton.addAction(
+            UIAction { [weak self] _ in
+                guard let self else { return }
+                if self.isAssistantInterrupted {
+                    self.onRetry?()
+                } else {
+                    self.onResend?()
+                }
+            },
+            for: .touchUpInside
+        )
 
         streamStatusLabel.font = TypographyV2.meta.font()
         streamStatusLabel.adjustsFontForContentSizeCategory = true
@@ -124,6 +137,8 @@ final class ChatBubbleView: UIView {
     func configure(with message: ChatMessage) {
         let isHuman = message.author == .human
         self.isHuman = isHuman
+        let isInterrupted = message.streamState == .interrupted
+        self.isAssistantInterrupted = isInterrupted
         updateWidthCap()
         let isFailed = message.deliveryState == .failed
         bubble.backgroundColor = isHuman ? Self.humanFill : .clear
@@ -137,34 +152,62 @@ final class ChatBubbleView: UIView {
             : .zero
         stack.alignment = isHuman ? .trailing : .leading
         bubble.alpha = isFailed ? Metrics.failedAlpha : 1
-        resendButton.isHidden = !isFailed
+        resendButton.isHidden = !(isFailed || isInterrupted)
+        updateResendButtonTitle(isInterrupted ? "Retry" : "Not sent · Tap to resend")
 
+        // The model/DB store an empty assistant text until the first token;
+        // "..." is purely the view-layer streaming placeholder.
+        let displayText = message.streamState == .streaming && message.text.isEmpty
+            ? "..."
+            : message.text
         if isHuman {
             textView.attributedText = NSAttributedString(
-                string: message.text,
+                string: displayText,
                 attributes: [
                     .font: TypographyV2.body.font(),
                     .foregroundColor: Theme.playerText,
                 ]
             )
         } else {
-            let rendered = ChatMarkdownRenderer.render(message.text)
+            let rendered = ChatMarkdownRenderer.render(displayText)
             textView.attributedText = EpisodeChapters.linkingTimestamps(in: rendered)
         }
         textView.invalidateIntrinsicContentSize()
 
-        if case .truncated(let reason) = message.streamState {
+        switch message.streamState {
+        case .truncated(let reason):
             streamStatusLabel.text = reason
             streamStatusLabel.isHidden = false
-        } else {
+        case .interrupted:
+            streamStatusLabel.text = ChatInterruption.note
+            streamStatusLabel.isHidden = false
+        case .complete, .streaming:
             streamStatusLabel.text = nil
             streamStatusLabel.isHidden = true
         }
-        textView.accessibilityLabel = "\(ChatConversation.displayName(for: message.author)): \(message.text)"
+        textView.accessibilityLabel = "\(ChatConversation.displayName(for: message.author)): \(displayText)"
+    }
+
+    private func updateResendButtonTitle(_ title: String) {
+        var config = resendButton.configuration ?? UIButton.Configuration.plain()
+        config.attributedTitle = AttributedString(
+            title,
+            attributes: AttributeContainer([.font: TypographyV2.meta.font()])
+        )
+        resendButton.configuration = config
     }
 }
 
 extension ChatBubbleView: UITextViewDelegate {
+
+    /// Handles an inline timestamp link tap (also exercised directly by the
+    /// restored-history timestamp click test).
+    @discardableResult
+    func handleLink(_ url: URL) -> Bool {
+        guard let target = EpisodeChapters.seekTarget(of: url) else { return false }
+        onJump?(target)
+        return true
+    }
 
     func textView(
         _ textView: UITextView,
@@ -172,10 +215,8 @@ extension ChatBubbleView: UITextViewDelegate {
         defaultAction: UIAction
     ) -> UIAction? {
         if case .link(let url) = textItem.content,
-           let target = EpisodeChapters.seekTarget(of: url) {
-            return UIAction { [weak self] _ in
-                self?.onJump?(target)
-            }
+           handleLink(url) {
+            return UIAction { _ in }
         }
         return defaultAction
     }
@@ -185,6 +226,7 @@ extension ChatBubbleView: ContainerCollectionViewCellDelegate {
 
     func prepareForReuse() {
         onResend = nil
+        onRetry = nil
         onJump = nil
     }
 

@@ -2274,6 +2274,291 @@ struct MomentsSyncControllerTests {
         ) == nil)
     }
 
+    // MARK: - Account deletion: chat history purge
+
+    private func seedChatRows(
+        _ database: AppDatabase,
+        episodes: [(url: String, question: String, answer: String?)]
+    ) async throws {
+        var rows: [ChatMessageRow] = []
+        for (index, episode) in episodes.enumerated() {
+            let base = index * 2
+            rows.append(ChatMessageRow(
+                id: UUID().uuidString.lowercased(),
+                enclosureUrl: episode.url,
+                position: base,
+                author: "human",
+                createdAt: 1_700_000_000_000 + Int64(index),
+                text: episode.question,
+                deliveryState: "sent"
+            ))
+            if let answer = episode.answer {
+                rows.append(ChatMessageRow(
+                    id: UUID().uuidString.lowercased(),
+                    enclosureUrl: episode.url,
+                    position: base + 1,
+                    author: "ai",
+                    createdAt: 1_700_000_000_000 + Int64(index),
+                    text: answer,
+                    deliveryState: "sent",
+                    finish: "stop",
+                    finishReason: "stop"
+                ))
+            }
+        }
+        try await database.chatRepository().apply(upserting: rows)
+    }
+
+    @Test("Confirmed deletion clears every chat row including episodes never loaded in memory")
+    func confirmedDeletionClearsAllChatHistory() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory
+        )
+        let chatStore = ChatThreadStore()
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/loaded.mp3", question: "Loaded question", answer: "Loaded answer"),
+            (url: "https://chat.example/unloaded.mp3", question: "Unloaded question", answer: nil),
+        ])
+        #expect(try await database.chatRepository().count() == 3)
+
+        SyncProtocol.reset { record in
+            if record.method == "DELETE" {
+                return .response(body: Data(#"{"deleted":true,"cleanup_status":"completed"}"#.utf8))
+            }
+            return MomentsSyncControllerTests.response(changes: [], nextCursor: 1)
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: controller, directory: directory, chatThreads: chatStore
+        )
+        let outcome = await AccountDeletionFlow.deleteAccount(
+            context: context,
+            capturedUID: "uid-A",
+            capturedGeneration: auth.authGeneration
+        )
+        #expect(outcome == .deleted)
+        #expect(auth.currentUID == nil)
+        #expect(try await database.chatRepository().count() == 0)
+        #expect(try await controller.repository.accountDeletionPhase(for: "uid-A") == nil)
+    }
+
+    @Test("Forced chat purge failure reports cleanupFailure, keeps marker, and retry clears then completes")
+    func forcedChatPurgeFailureRetriesToCompletion() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory
+        )
+        let chatStore = ChatThreadStore()
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/fail-purge.mp3", question: "Keep until retry", answer: "Answer"),
+        ])
+        try await database.queue.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER fail_chat_purge
+                BEFORE DELETE ON chatMessage
+                BEGIN
+                  SELECT RAISE(ABORT, 'forced chat purge failure');
+                END
+                """)
+        }
+        SyncProtocol.reset { record in
+            if record.method == "DELETE" {
+                return .response(body: Data(#"{"deleted":true,"cleanup_status":"completed"}"#.utf8))
+            }
+            return MomentsSyncControllerTests.response(changes: [], nextCursor: 1)
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: controller, directory: directory, chatThreads: chatStore
+        )
+        let outcome = await AccountDeletionFlow.deleteAccount(
+            context: context,
+            capturedUID: "uid-A",
+            capturedGeneration: auth.authGeneration
+        )
+        #expect(outcome == .cleanupFailure)
+        #expect(auth.currentUID == "uid-A", "cleanup failure must not sign out")
+        #expect(try await database.chatRepository().count() == 2)
+        #expect(try await controller.repository.accountDeletionPhase(for: "uid-A") == .confirmedPurging,
+                "confirmed_purging is persisted before local cleanup runs")
+
+        try await database.queue.write { db in
+            try db.execute(sql: "DROP TRIGGER fail_chat_purge")
+        }
+        // Simulate a new session/restart: cleanup completes from the durable
+        // confirmed_purging marker without sending DELETE again.
+        let restartedAuth = makeAuth(uid: "uid-B")
+        let restartedApi = makeClient(auth: restartedAuth)
+        let restarted = MomentsSyncController(
+            database: database, api: restartedApi, auth: restartedAuth, momentsDirectory: directory
+        )
+        restarted.onConfirmedAccountDeletion = { uid in
+            try await AccountDeletionLocalCleanup.purgeForConfirmedDeletion(
+                uid: uid,
+                database: database,
+                listeningSync: nil,
+                chatThreads: chatStore
+            )
+        }
+        SyncProtocol.reset { _ in
+            .response(status: 500)
+        }
+        try await restarted.reconcilePendingAccountDeletions()
+        #expect(SyncProtocol.records().filter { $0.method == "DELETE" }.isEmpty,
+                "restart cleanup must not resend DELETE")
+        #expect(SyncProtocol.count() == 0, "confirmed_purging cleanup needs no network")
+        #expect(try await database.chatRepository().count() == 0)
+        #expect(try await restarted.repository.accountDeletionPhase(for: "uid-A") == nil)
+        #expect(restartedAuth.currentUID == "uid-B", "another session is never signed out")
+        restartedAuth.setCurrentUID(nil)
+    }
+
+    @Test("Successful deletion invokes the single cleanup hook exactly once")
+    func successfulDeletionInvokesCleanupHookOnce() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory
+        )
+        let chatStore = ChatThreadStore()
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/once.mp3", question: "Once", answer: "Answer"),
+        ])
+        let hookCalls = LockedBox(0)
+        controller.onConfirmedAccountDeletion = { uid in
+            hookCalls.set(hookCalls.get() + 1)
+            try await AccountDeletionLocalCleanup.purgeForConfirmedDeletion(
+                uid: uid,
+                database: database,
+                listeningSync: nil,
+                chatThreads: chatStore
+            )
+        }
+        SyncProtocol.reset { record in
+            if record.method == "DELETE" {
+                return .response(body: Data(#"{"deleted":true,"cleanup_status":"completed"}"#.utf8))
+            }
+            return MomentsSyncControllerTests.response(changes: [], nextCursor: 1)
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: controller, directory: directory, chatThreads: chatStore
+        )
+        let outcome = await AccountDeletionFlow.deleteAccount(
+            context: context,
+            capturedUID: "uid-A",
+            capturedGeneration: auth.authGeneration
+        )
+        #expect(outcome == .deleted)
+        #expect(hookCalls.get() == 1, "local cleanup must run exactly once through the single hook")
+        #expect(try await database.chatRepository().count() == 0)
+        #expect(try await controller.repository.accountDeletionPhase(for: "uid-A") == nil)
+        #expect(auth.currentUID == nil)
+    }
+
+    @Test("Fallback controller created by AccountDeletionFlow installs the unified cleanup hook")
+    func fallbackControllerCleansChatHistory() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let chatStore = ChatThreadStore()
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/fallback.mp3", question: "Fallback", answer: "Answer"),
+        ])
+        SyncProtocol.reset { record in
+            if record.method == "DELETE" {
+                return .response(body: Data(#"{"deleted":true,"cleanup_status":"completed"}"#.utf8))
+            }
+            return MomentsSyncControllerTests.response(changes: [], nextCursor: 1)
+        }
+        let context = await makeContext(
+            database: database, api: api, auth: auth,
+            momentsSync: nil, directory: directory, chatThreads: chatStore
+        )
+        let outcome = await AccountDeletionFlow.deleteAccount(
+            context: context,
+            capturedUID: "uid-A",
+            capturedGeneration: auth.authGeneration
+        )
+        #expect(outcome == .deleted)
+        #expect(try await database.chatRepository().count() == 0)
+        #expect(try await database.momentRepository().accountDeletionPhase(for: "uid-A") == nil)
+        #expect(auth.currentUID == nil)
+    }
+
+    @Test("Restart reconciliation uses the unified cleanup entry to purge chat rows")
+    func restartReconciliationClearsChatRowsThroughUnifiedEntry() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        let api = makeClient(auth: auth)
+        let controller = MomentsSyncController(
+            database: database, api: api, auth: auth, momentsDirectory: directory
+        )
+        let chatStore = ChatThreadStore()
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/recovered-a.mp3", question: "Recovered A", answer: "A answer"),
+            (url: "https://chat.example/recovered-b.mp3", question: "Recovered B", answer: nil),
+        ])
+        try await controller.repository.setAccountDeletionPhase(.confirmedPurging, for: "uid-A")
+        controller.onConfirmedAccountDeletion = { uid in
+            try await AccountDeletionLocalCleanup.purgeForConfirmedDeletion(
+                uid: uid,
+                database: database,
+                listeningSync: nil,
+                chatThreads: chatStore
+            )
+        }
+        SyncProtocol.reset { _ in
+            MomentsSyncControllerTests.response(changes: [], nextCursor: 1)
+        }
+        try await controller.reconcilePendingAccountDeletions()
+        #expect(try await database.chatRepository().count() == 0)
+        #expect(try await controller.repository.accountDeletionPhase(for: "uid-A") == nil)
+    }
+
+    @Test("Ordinary sign-out leaves chat history untouched")
+    func ordinarySignOutPreservesChatHistory() async throws {
+        let (database, directory) = try await makeDatabase()
+        let auth = makeAuth(uid: "uid-A")
+        defer {
+            cleanup(database, directory)
+            auth.setCurrentUID(nil)
+        }
+        try await seedChatRows(database, episodes: [
+            (url: "https://chat.example/signout.mp3", question: "Keep me", answer: "Kept"),
+        ])
+        #expect(try await database.chatRepository().count() == 2)
+        await auth.signOut(purchases: RevenueCatController())
+        #expect(auth.currentUID == nil)
+        #expect(try await database.chatRepository().count() == 2)
+    }
+
     // MARK: - Write queue, claim, import gate
 
     @Test("Delayed sign-in during an anonymous write preserves queue order so the row is claimed")
@@ -2734,8 +3019,9 @@ struct MomentsSyncControllerTests {
         database: AppDatabase,
         api: APIClient,
         auth: AuthController,
-        momentsSync: MomentsSyncController,
-        directory: URL
+        momentsSync: MomentsSyncController?,
+        directory: URL,
+        chatThreads: ChatThreadStore? = nil
     ) async -> UIContext {
         let paths = ApplicationPaths(
             documents: directory, applicationSupport: directory,
@@ -2768,7 +3054,7 @@ struct MomentsSyncControllerTests {
             database: database, api: api, paths: paths, playback: playback, cacheStore: cache,
             sleepTimer: SleepTimerController(), subtitles: subtitles, translations: translations,
             settingsBox: SettingsBox(settings), auth: auth, purchases: RevenueCatController(),
-            momentsSync: momentsSync
+            momentsSync: momentsSync, chatThreads: chatThreads
         )
     }
 

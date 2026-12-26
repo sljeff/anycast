@@ -8,7 +8,7 @@ public enum Schema {
 
     /// `PRAGMA user_version` — the database schema version, not the app
     /// version (AGENTS.md).
-    public static let version = 9
+    public static let version = 10
 
     /// Historical migration steps, ported from `migrations` in helper.dart.
     /// Keys are target schema versions; released steps are append-only.
@@ -44,6 +44,10 @@ public enum Schema {
         // The CREATE TABLE deliberately omits IF NOT EXISTS so a
         // pre-existing table fails the step and rolls back atomically.
         9: feedSyncSchemaStatements,
+        // 9 -> 10. Device-local per-episode Ask AI message history. The
+        // CREATE statements deliberately omit IF NOT EXISTS so a conflicting
+        // table or index fails the whole step and rolls back atomically.
+        10: chatSchemaStatements,
     ]
 
     /// Schema v7 additions shared byte-for-byte by fresh installs and the
@@ -146,6 +150,30 @@ public enum Schema {
           syncCursor TEXT NOT NULL,
           syncedAt INTEGER NOT NULL
         )
+        """,
+    ]
+
+    /// Schema v10 additions: one UUID-keyed chat message table shared by
+    /// fresh installs and the 9 -> 10 migration. `position` is the stable
+    /// per-episode sequence; the unique index guarantees one message per
+    /// `(enclosureUrl, position)` without any episode foreign key or cascade.
+    private static let chatSchemaStatements: [String] = [
+        """
+        CREATE TABLE chatMessage (
+          id TEXT PRIMARY KEY NOT NULL,
+          enclosureUrl TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          author TEXT NOT NULL,
+          createdAt INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          deliveryState TEXT NOT NULL,
+          finish TEXT,
+          finishReason TEXT
+        )
+        """,
+        """
+        CREATE UNIQUE INDEX chatMessage_enclosureUrl_position_idx
+        ON chatMessage (enclosureUrl, position)
         """,
     ]
 
@@ -270,7 +298,7 @@ public enum Schema {
           syncedAt INTEGER NOT NULL
         )
         """,
-    ]
+    ] + chatSchemaStatements
 
     /// Locale → (country, language) default derivation, ported from
     /// settingsTableCreator (settings.dart:24-32). Dart's
